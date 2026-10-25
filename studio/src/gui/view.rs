@@ -31,6 +31,10 @@ const ACTION_HEIGHT: f32 = 34.0;
 const NUMBER_WIDTH: f32 = 64.0;
 const LIST_WIDTH: f32 = 220.0;
 const MAX_LEVELS: u32 = 10;
+/// Tile rows or columns the Advanced tab offers.
+const MAX_TILES: usize = 64;
+/// Cells read per cell computed above which tiles are flagged as small for their context.
+const HIGH_READ_RATIO: f64 = 3.0;
 const CARD_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 8.0;
 const INLINE_GAP: f32 = 10.0;
@@ -41,6 +45,8 @@ const SCENARIO_ROW_HEIGHT: f32 = 28.0;
 /// narrower windows give that setting its own labelled row.
 const DISPERSAL_ROW_WIDTH: f32 = 500.0;
 const SPATIAL_ROW_WIDTH: f32 = 600.0;
+
+const CONTEXT_HELP: &str = "Each tile also reads this far beyond its edges, so cells near the edges see the same neighbourhood as in a whole-raster run: (outer window + 4) × largest resolution level, as in the eco-connectivity Python package.";
 
 const REACH_HELP: &str = "Approximate one-sided reach at the raster centre: outer window × largest resolution level × base-cell size. A range shows east–west to north–south reach when the two differ.";
 
@@ -639,6 +645,23 @@ fn value_chip(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
+/// A thin bar of the tiles a tiled run has finished.
+fn progress_bar(ui: &mut egui::Ui, done: usize, total: usize, p: &Palette) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let fraction = done as f32 / total.max(1) as f32;
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::ProgressIndicator,
+            true,
+            format!("{done} of {total} tiles"),
+        )
+    });
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3, p.track);
+    let fill = Rect::from_min_size(rect.min, vec2(rect.width() * fraction, rect.height()));
+    painter.rect_filled(fill, 3, p.accent);
+}
+
 fn status_icon(ui: &mut egui::Ui, tone: Tone, p: &Palette) {
     if tone == Tone::Busy {
         ui.add(egui::Spinner::new().size(16.0).color(p.accent_text));
@@ -763,6 +786,10 @@ impl Studio {
 
     fn action_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         centered(ui, |ui| {
+            if let Some((done, total)) = self.progress {
+                progress_bar(ui, done, total, p);
+                ui.add_space(8.0);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let run_label = if self.running.is_some() {
                     "Running…"
@@ -775,22 +802,7 @@ impl Studio {
                 let validate =
                     egui::Button::new("Validate inputs").min_size(vec2(0.0, ACTION_HEIGHT));
                 if ui.add(validate).clicked() {
-                    match self
-                        .spec()
-                        .and_then(|spec| check_memory(&spec).map_err(|e| format!("{e:#}")))
-                    {
-                        Ok(check) => {
-                            let tone = if check.exceeds_available() {
-                                Tone::Warning
-                            } else {
-                                Tone::Success
-                            };
-                            self.set_status(tone, format!("Inputs are valid · {}", check.summary()))
-                        }
-                        Err(error) => {
-                            self.set_status(Tone::Error, format!("Check inputs: {error}"))
-                        }
-                    }
+                    self.validate();
                 }
                 ui.add_space(16.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -812,6 +824,18 @@ impl Studio {
                         let seconds = started.elapsed().as_secs();
                         let elapsed = format!("{}:{:02}", seconds / 60, seconds % 60);
                         ui.label(RichText::new(elapsed).monospace().color(p.muted));
+                    }
+                    if let Some(tiling) = self.suggestion
+                        && self.running.is_none()
+                    {
+                        let text = format!("Use {} × {} tiles", tiling.rows, tiling.cols);
+                        if ui
+                            .button(text)
+                            .on_hover_text("Turn on tiled processing with this layout")
+                            .clicked()
+                        {
+                            self.use_suggestion();
+                        }
                     }
                 });
             });
@@ -1059,17 +1083,102 @@ impl Studio {
 
     fn advanced_tab(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx());
+        let max_level = 1usize << self.level_count.saturating_sub(1);
+        let preview = if self.tiled {
+            self.tile_preview()
+        } else {
+            Err(String::new())
+        };
         card(
             ui,
             None,
-            "Advanced options",
-            "Settings beyond the standard workflow.",
+            "Tiled processing",
+            "Analyse a raster too large for memory in balanced tiles, one at a time.",
             |ui| {
+                field(ui, "Processing", false, |ui| {
+                    segmented(
+                        ui,
+                        &mut self.tiled,
+                        &[(false, "Whole raster"), (true, "Tiles")],
+                        &[
+                            "Analyse the whole raster at once",
+                            "Analyse balanced tiles one at a time to lower peak memory",
+                        ],
+                        FORM_SEGMENTS,
+                    );
+                });
+                if !self.tiled {
+                    note(
+                        ui,
+                        "Validate inputs estimates the memory a run needs and suggests tiles when it may not fit.",
+                        p.muted,
+                    );
+                    return;
+                }
+                field(ui, "Tile layout", false, |ui| {
+                    ui.horizontal(|ui| {
+                        number(
+                            ui,
+                            egui::DragValue::new(&mut self.tile_rows).range(1..=MAX_TILES),
+                        )
+                        .on_hover_text("Rows of tiles");
+                        unit(ui, "rows ×");
+                        number(
+                            ui,
+                            egui::DragValue::new(&mut self.tile_cols).range(1..=MAX_TILES),
+                        )
+                        .on_hover_text("Tiles in each row");
+                        unit(ui, "columns");
+                        ui.add_space(INLINE_GAP);
+                        let count = self.tile_rows * self.tile_cols;
+                        value_chip(
+                            ui,
+                            &format!("{count} {}", if count == 1 { "tile" } else { "tiles" }),
+                        );
+                    });
+                });
+                field(ui, "Context per tile", false, |ui| {
+                    ui.horizontal(|ui| match &preview {
+                        Ok(preview) => {
+                            let km = km_range(preview.context_km);
+                            value_chip(ui, &format!("{} cells · {km} km", preview.context_px))
+                                .on_hover_text(CONTEXT_HELP);
+                        }
+                        Err(_) => {
+                            unit(ui, "—").on_hover_text(
+                                "Choose a habitat raster to see the context each tile reads.",
+                            );
+                        }
+                    });
+                });
+                match &preview {
+                    Ok(preview) if preview.read_ratio > HIGH_READ_RATIO => note(
+                        ui,
+                        &format!(
+                            "Tiles read about {:.1} times the cells they compute because of their context; fewer, larger tiles read less.",
+                            preview.read_ratio
+                        ),
+                        p.warning,
+                    ),
+                    Err(error) if !error.is_empty() => note(ui, error, p.danger),
+                    _ => {}
+                }
                 note(
                     ui,
-                    "Raster scaling and larger datasets will follow tiled processing.",
+                    &format!(
+                        "Tile edges fall on the {max_level}-cell grid of the coarsest level and are balanced by valid habitat cells. Each finished row of tiles is written to the output, and results match a whole-raster run to float32 precision."
+                    ),
                     p.muted,
                 );
+            },
+        );
+        card(
+            ui,
+            None,
+            "Input scaling",
+            "Dividing raster values into [0, 1].",
+            |ui| {
+                note(ui, "Scaling controls will follow.", p.muted);
             },
         );
     }

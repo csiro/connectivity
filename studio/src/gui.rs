@@ -2,7 +2,8 @@ mod theme;
 mod view;
 
 use eco_connectivity::{
-    HabitatOutput, Indicator, RunSpec, approximate_radius_reach_km, check_memory, run,
+    HabitatOutput, Indicator, MemoryCheck, Progress, RunSpec, TilePreview, Tiling,
+    approximate_radius_reach_km, check_memory, preview_tiles, run_with_progress, suggest_tiling,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,12 @@ enum PathField {
     Output,
 }
 
+/// What the analysis worker reports.
+enum JobEvent {
+    Progress(Progress),
+    Done(Result<PathBuf, String>),
+}
+
 /// A future climate scenario; only selected ones are run.
 struct FutureClimate {
     path: PathBuf,
@@ -79,13 +86,24 @@ struct Studio {
     habitat_output: HabitatOutput,
     pa_to_pa: bool,
     threads: String,
+    tiled: bool,
+    tile_rows: usize,
+    tile_cols: usize,
     status: String,
     tone: Tone,
+    /// A layout the status suggests for a run that may not fit in memory.
+    suggestion: Option<Tiling>,
     started: Option<Instant>,
-    running: Option<Receiver<Result<PathBuf, String>>>,
+    running: Option<Receiver<JobEvent>>,
+    /// Finished and total tiles of a tiled run once its tiles are planned.
+    progress: Option<(usize, usize)>,
+    /// A memory warning kept beside a tiled run's changing status.
+    run_note: String,
     dialog: Option<(PathField, Receiver<Vec<PathBuf>>)>,
     reach_key: Option<(String, usize, i32)>,
     reach_label: String,
+    tile_key: Option<(String, Tiling, usize, i32)>,
+    tile_preview: Result<TilePreview, String>,
 }
 
 impl Studio {
@@ -109,19 +127,35 @@ impl Studio {
             habitat_output: HabitatOutput::SquareRoot,
             pa_to_pa: false,
             threads: String::new(),
+            tiled: false,
+            tile_rows: 2,
+            tile_cols: 2,
             status: "Ready · Choose a habitat condition GeoTIFF".into(),
             tone: Tone::Neutral,
+            suggestion: None,
             started: None,
             running: None,
+            progress: None,
+            run_note: String::new(),
             dialog: None,
             reach_key: None,
             reach_label: "—".into(),
+            tile_key: None,
+            tile_preview: Err(String::new()),
         }
     }
 
     fn set_status(&mut self, tone: Tone, text: impl Into<String>) {
         self.tone = tone;
         self.status = text.into();
+        self.suggestion = None;
+    }
+
+    fn tiling(&self) -> Tiling {
+        Tiling {
+            rows: self.tile_rows,
+            cols: self.tile_cols,
+        }
     }
 
     /// Levels are continuous powers of two from 1, so a count defines them.
@@ -139,31 +173,28 @@ impl Studio {
         if self.reach_key.as_ref() != Some(&key) {
             self.reach_label =
                 approximate_radius_reach_km(&PathBuf::from(path), max_level, self.outer_window)
-                    .map(|(east_west, north_south)| {
-                        let low = east_west.min(north_south);
-                        let high = east_west.max(north_south);
-                        if high - low <= high * 0.02 {
-                            if high < 1.0 {
-                                format!("≈{high:.2}")
-                            } else if high < 10.0 {
-                                format!("≈{high:.1}")
-                            } else {
-                                format!("≈{high:.0}")
-                            }
-                        } else {
-                            if high < 1.0 {
-                                format!("≈{low:.2}–{high:.2}")
-                            } else if high < 10.0 {
-                                format!("≈{low:.1}–{high:.1}")
-                            } else {
-                                format!("≈{low:.0}–{high:.0}")
-                            }
-                        }
-                    })
+                    .map(km_range)
                     .unwrap_or_else(|_| "—".into());
             self.reach_key = Some(key);
         }
         self.reach_label.clone()
+    }
+
+    /// The tile preview for the current habitat raster and settings; `Err("")` without a raster.
+    fn tile_preview(&mut self) -> Result<TilePreview, String> {
+        let path = self.habitat.trim();
+        if path.is_empty() {
+            return Err(String::new());
+        }
+        let max_level = 1 << self.level_count.saturating_sub(1);
+        let key = (path.to_owned(), self.tiling(), max_level, self.outer_window);
+        if self.tile_key.as_ref() != Some(&key) {
+            self.tile_preview =
+                preview_tiles(Path::new(path), self.tiling(), max_level, self.outer_window)
+                    .map_err(|e| format!("{e:#}"));
+            self.tile_key = Some(key);
+        }
+        self.tile_preview.clone()
     }
 
     fn parse_list<T: std::str::FromStr>(text: &str, name: &str) -> Result<Vec<T>, String> {
@@ -213,10 +244,31 @@ impl Studio {
             },
             threads,
             pa_to_pa: self.pa_to_pa,
+            tiling: self.tiled.then(|| self.tiling()),
             ..RunSpec::default()
         };
         spec.validate().map_err(|e| e.to_string())?;
         Ok(spec)
+    }
+
+    /// Checks the inputs and estimates the run's memory, suggesting tiles when it may not fit.
+    fn validate(&mut self) {
+        let spec = match self.spec() {
+            Ok(spec) => spec,
+            Err(error) => return self.set_status(Tone::Error, format!("Check inputs: {error}")),
+        };
+        match check_memory(&spec) {
+            Ok(check) if check.exceeds_available() => {
+                let (advice, suggestion) = memory_advice(&spec, &check);
+                self.set_status(Tone::Warning, format!("Inputs are valid · {advice}"));
+                self.suggestion = suggestion;
+            }
+            Ok(check) => self.set_status(
+                Tone::Success,
+                format!("Inputs are valid · {}", check.summary()),
+            ),
+            Err(error) => self.set_status(Tone::Error, format!("Check inputs: {error:#}")),
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -233,22 +285,73 @@ impl Studio {
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         // A memory warning never blocks; input errors are left for the run to report
+        self.run_note.clear();
         match check_memory(&spec) {
-            Ok(check) if check.exceeds_available() => self.set_status(
-                Tone::Warning,
-                format!("Running analysis… · {}", check.summary()),
-            ),
+            Ok(check) if check.exceeds_available() => {
+                let (advice, _) = memory_advice(&spec, &check);
+                self.run_note = format!(" · {advice}");
+                self.set_status(Tone::Warning, format!("Running analysis…{}", self.run_note));
+            }
             _ => self.set_status(Tone::Busy, "Running analysis…"),
         }
         self.started = Some(Instant::now());
         self.running = Some(receiver);
+        self.progress = None;
         std::thread::spawn(move || {
-            let result = run(&spec)
-                .map(|()| spec.output.clone())
-                .map_err(|e| format!("{e:#}"));
-            let _ = sender.send(result);
+            let result = run_with_progress(&spec, |progress| {
+                let _ = sender.send(JobEvent::Progress(progress));
+                repaint.request_repaint();
+            })
+            .map(|()| spec.output.clone())
+            .map_err(|e| format!("{e:#}"));
+            let _ = sender.send(JobEvent::Done(result));
             repaint.request_repaint();
         });
+    }
+
+    /// Shows a tiled run's stage and keeps its memory warning, updated once tiles are planned.
+    fn show_progress(&mut self, progress: Progress) {
+        let text = match progress {
+            Progress::Planning => "Balancing tiles…".to_owned(),
+            Progress::Planned { tiles, memory } => {
+                self.progress = Some((0, tiles));
+                self.run_note = if memory.exceeds_available() {
+                    format!(" · Largest tile: {}", memory.summary())
+                } else {
+                    String::new()
+                };
+                self.tone = if memory.exceeds_available() {
+                    Tone::Warning
+                } else {
+                    Tone::Busy
+                };
+                format!("Running tile 1 of {tiles}…")
+            }
+            Progress::Tiles { done, total } => {
+                self.progress = Some((done, total));
+                if done < total {
+                    format!("Running tile {} of {total}…", done + 1)
+                } else {
+                    "Writing output…".to_owned()
+                }
+            }
+        };
+        self.status = format!("{text}{}", self.run_note);
+    }
+
+    /// Turns tiled processing on with the suggested layout.
+    fn use_suggestion(&mut self) {
+        if let Some(tiling) = self.suggestion {
+            self.tiled = true;
+            (self.tile_rows, self.tile_cols) = (tiling.rows, tiling.cols);
+            self.set_status(
+                Tone::Neutral,
+                format!(
+                    "Tiled processing on with {} × {} tiles · see Advanced",
+                    tiling.rows, tiling.cols
+                ),
+            );
+        }
     }
 
     /// The text of a single-path field; `None` for the future-climate list.
@@ -324,19 +427,67 @@ impl Studio {
     }
 
     fn poll_job(&mut self) {
-        let Some(receiver) = &self.running else {
-            return;
-        };
-        let (tone, status) = match receiver.try_recv() {
-            Ok(Ok(path)) => (Tone::Success, format!("Completed · {}", path.display())),
-            Ok(Err(error)) => (Tone::Error, format!("Analysis failed: {error}")),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                (Tone::Error, "Analysis worker stopped unexpectedly".into())
+        while let Some(receiver) = &self.running {
+            let event = match receiver.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    JobEvent::Done(Err("Analysis worker stopped unexpectedly".into()))
+                }
+            };
+            let result = match event {
+                JobEvent::Progress(progress) => {
+                    self.show_progress(progress);
+                    continue;
+                }
+                JobEvent::Done(result) => result,
+            };
+            match result {
+                Ok(path) => {
+                    self.set_status(Tone::Success, format!("Completed · {}", path.display()))
+                }
+                Err(error) => self.set_status(Tone::Error, format!("Analysis failed: {error}")),
             }
-            Err(mpsc::TryRecvError::Empty) => return,
-        };
-        self.set_status(tone, status);
-        self.running = None;
-        self.started = None;
+            self.running = None;
+            self.started = None;
+            self.progress = None;
+        }
+    }
+}
+
+/// The status advice for a run whose estimate exceeds free memory, with a tile layout that
+/// would fit when one does and differs from the run's own.
+fn memory_advice(spec: &RunSpec, check: &MemoryCheck) -> (String, Option<Tiling>) {
+    let summary = check.summary();
+    match suggest_tiling(spec) {
+        Ok(Some((tiling, tiled))) if spec.tiling != Some(tiling) => (
+            format!(
+                "{summary} · {} × {} tiles would need {}",
+                tiling.rows,
+                tiling.cols,
+                tiled.needed_text()
+            ),
+            Some(tiling),
+        ),
+        _ => (summary, None),
+    }
+}
+
+/// Kilometres rounded for display, as a low–high range when the two differ by more than 2%.
+fn km_range((a, b): (f64, f64)) -> String {
+    let (low, high) = (a.min(b), a.max(b));
+    let one = |v: f64| {
+        if high < 1.0 {
+            format!("{v:.2}")
+        } else if high < 10.0 {
+            format!("{v:.1}")
+        } else {
+            format!("{v:.0}")
+        }
+    };
+    if high - low <= high * 0.02 {
+        format!("≈{}", one(high))
+    } else {
+        format!("≈{}–{}", one(low), one(high))
     }
 }

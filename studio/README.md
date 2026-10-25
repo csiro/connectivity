@@ -22,13 +22,50 @@ cargo run --release -- --cli habitat.tif result.tif
 
 Headless PARC and BERI runs are also available through `--parc <habitat> <pa> <output>` and `--beri <habitat> <current-climate> [future-climate ...] <output>`.
 
+## Large rasters
+
+A run analyses the whole raster at once by default. For a raster too large for memory, choose **Tiles** in the **Advanced** tab, or put `--tiles <rows>x<cols>` before a headless command:
+
+```sh
+cargo run --release -- --tiles 3x3 --beri habitat.tif current.tif future.tif result.tif
+```
+
+Tiles follow the eco-connectivity Python package's balanced tiles, `make_tiles(balanced=True)` aligned to the largest level with `io_weight` 0.1. One pass over the habitat raster costs each block of the coarsest level by its valid cells; tile rows split those costs evenly, then each tile row is split into tiles by its own costs, so tiles over mostly empty areas are larger. The app counts valid cells exactly where Python averages a GDAL mask, so tile edges can sit a block or two from Python's; results do not depend on them.
+
+Each tile reads the context Python's `read_raster` reads, (outer window + 4) × largest level cells beyond each inner edge, and computes only its own cells. The exception is **Count only protected destinations**, where the core also reads the mask as protected-area membership, so protected cells in the context are computed too, as in Python. Tiles run one at a time on all threads. Each finished row of tiles is appended to the output, so no tile files are written and one row of results waits in memory. The window shows a bar of finished tiles at the bottom; the command line prints a line per tile.
+
+**Validate inputs** and the command line estimate peak memory from the raster headers. When the estimate exceeds free RAM, they suggest the fewest equal tiles, up to 16 × 16, whose estimate fits in 75% of it; the window offers a button to use them. Header estimates for tiles assume equal tiles, so a tiled run estimates again once its balanced tiles are planned and warns if the largest may not fit.
+
+Context makes small tiles costly: with the default 6 levels and outer window 9, a tile reads 416 cells beyond each inner edge. Use the fewest tiles that fit; the Advanced tab warns when tiles read more than three times the cells they compute.
+
+On macOS the system allocator keeps freed large allocations for reuse and counts them against the process, so a tiled run would hold earlier tiles' arrays besides the current one's. The allocator reads `MallocLargeCache` only at start-up, so on macOS the application restarts itself once with `MallocLargeCache=0` unless that variable is already set.
+
+On Tasmania rasters upsampled six times (3528 × 3096 cells), BERI with the current climate and one future scenario (19 bands each), default settings, 12 threads, macOS 27.0.1:
+
+| Run | Peak memory | Estimate | Time |
+| --- | ---: | ---: | ---: |
+| Whole raster | 3.8 GB | 4.2 GB | 30 s |
+| 2 × 2 tiles | 1.9 GB | 2.2 GB | 32 s |
+| 3 × 3 tiles | 1.4 GB | 1.7 GB | 33 s |
+| 4 × 4 tiles | 1.2 GB | 1.4 GB | 36 s |
+
+Peaks are the process's peak memory footprint; tile estimates are those of the planned balanced tiles. Before the restart, the 4 × 4 run peaked at 3.4 GB.
+
 ## Current limits
 
 - Inputs must have the same dimensions, transform and recognized EPSG CRS. Geographic coordinates must use degrees; projected coordinates must use metres. There is no automatic reprojection or resampling.
-- The current implementation loads each raster whole into memory. There is no fixed size cap: a run can use all the RAM the machine has. Memory grows with cell count and, for BERI, with bands × scenarios at 4 bytes per climate value. A run larger than free RAM will slow down as the system swaps, and the system may stop it. **Validate inputs** shows the estimated peak memory from the raster headers, and both the window and the command line warn when that estimate exceeds free RAM; the warning never stops a run. On upsampled Tasmania BERI runs of 0.7–5.4 GB, the estimate was about 5% above the measured peak. Tiled processing and streamed result assembly are the next development step.
-- The analysis output is a standard compressed GeoTIFF. COG conversion, input scaling controls in the GUI, run cancellation and installer packaging remain to be developed.
+- Without tiles, each raster is loaded whole into memory. There is no fixed size cap: a run can use all the RAM the machine has. Memory grows with cell count and, for BERI, with bands × scenarios at 4 bytes per climate value. A run larger than free RAM will slow down as the system swaps, and the system may stop it. **Validate inputs** shows the estimated peak memory from the raster headers, and both the window and the command line warn when that estimate exceeds free RAM; the warning never stops a run. On the upsampled Tasmania runs above, estimates were 10–20% above the measured peaks. Tiles bound memory by the largest tile and its context, plus one row of results; a tile layout cannot go below that context.
+- The analysis output is a standard compressed GeoTIFF. COG conversion, input scaling controls in the GUI, run cancellation (tiles would allow stopping between them) and installer packaging remain to be developed.
 - Output paths must not already exist; the application will not replace a file.
 
 ## Verification
 
 On the Connectivity repository's Tasmania fixtures, Connected Habitat, PARC, BERI current-only and BERI with three future climates matched the existing Python workflows **bit for bit** on every finite float32 cell, with identical NaN masks. This was checked on macOS with `connectivity-core =0.1.0` and `terrio =0.4.2` on 25 October 2026. The external fixtures stay in the Connectivity checkout and are not copied into this project.
+
+On the same fixtures, tiled runs matched whole-raster runs bit for bit, with identical NaN masks, for Connected Habitat, PARC, PARC counting only protected destinations, BERI with and without future climates, and a resistance surface, in layouts from 1 × 1 to 4 × 4 and with default and short windows. Tile breaks match the Python package's `_balanced_breaks` given exact valid-cell costs, and read windows match its `read_raster`. On the six-times upsampled rasters, about 20 of 10.9 million cells differed from the whole-raster run in the last bit of their float32 value, at most 9 × 10⁻⁸, away from tile edges, most likely because each tile's coordinates are computed from its own origin, as in the Python package. Checked on 26 October 2026.
+
+The checks against these fixtures run when `CONNECTIVITY_DATA_DIR` points at the Connectivity checkout's `connectivity/data` directory:
+
+```sh
+CONNECTIVITY_DATA_DIR=../connectivity/connectivity/data cargo test --release
+```

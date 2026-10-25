@@ -1,4 +1,4 @@
-//! A short manual for the indicators, inputs and settings, after the method
+//! A short manual for the indicators, inputs, settings and tiled processing, after the method
 //! of Valavi et al. (2026).
 
 use super::*;
@@ -265,6 +265,51 @@ fn settings(ui: &mut egui::Ui) {
     );
 }
 
+fn tiles(ui: &mut egui::Ui) {
+    card(
+        ui,
+        None,
+        "Large rasters",
+        "Tiled processing, in the Advanced tab.",
+        |ui| {
+            ui.spacing_mut().item_spacing.y = ENTRY_GAP;
+            paragraph(
+                ui,
+                "By default the whole raster is analysed at once, which needs memory for every \
+                 input and its coarser levels together. Validate inputs estimates that peak; when \
+                 it is more than the free memory, the status suggests a tile layout that would \
+                 fit.",
+            );
+            entry(ui, "Tiles", |ui| {
+                paragraph(
+                    ui,
+                    "Tiled processing computes one tile at a time, as the eco-connectivity Python \
+                     package does. Rows of tiles are balanced by their valid habitat cells, then \
+                     each row is split into tiles the same way, so tiles over mostly empty areas \
+                     are larger. Tile edges fall on the grid of the coarsest level.",
+                );
+            });
+            entry(ui, "Context", |ui| {
+                paragraph(
+                    ui,
+                    "Each tile also reads the raster around it, (outer window + 4) × largest \
+                     level cells beyond each edge, so its cells see the same neighbourhood as in \
+                     a whole-raster run, and the results match it to float32 precision. Many \
+                     small tiles therefore read the same cells many times: use the fewest tiles \
+                     that fit.",
+                );
+            });
+            entry(ui, "Progress and output", |ui| {
+                paragraph(
+                    ui,
+                    "A bar at the bottom counts finished tiles. Each finished row of tiles is \
+                     written straight to the output, so only one row of results waits in memory.",
+                );
+            });
+        },
+    );
+}
+
 fn reference(ui: &mut egui::Ui) {
     card(ui, None, "Reference", "Cite the method as:", |ui| {
         paragraph(
@@ -286,5 +331,6 @@ pub(super) fn show(ui: &mut egui::Ui) {
     indicators(ui);
     inputs(ui);
     settings(ui);
+    tiles(ui);
     reference(ui);
 }

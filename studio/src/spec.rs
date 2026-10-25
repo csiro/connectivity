@@ -18,6 +18,13 @@ pub enum Indicator {
     Beri,
 }
 
+/// Balanced tiles in `rows` rows of `cols` tiles, computed one at a time to bound memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tiling {
+    pub rows: usize,
+    pub cols: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct RunSpec {
     pub indicator: Indicator,
@@ -39,6 +46,8 @@ pub struct RunSpec {
     pub threads: Option<usize>,
     pub habitat_scale: f32,
     pub resistance_scale: f32,
+    /// `None` runs the whole raster at once.
+    pub tiling: Option<Tiling>,
 }
 
 impl Default for RunSpec {
@@ -63,6 +72,7 @@ impl Default for RunSpec {
             threads: None,
             habitat_scale: 1.0,
             resistance_scale: 1.0,
+            tiling: None,
         }
     }
 }
@@ -165,6 +175,10 @@ impl RunSpec {
         ensure!(
             self.protected_areas_scale.is_finite() && self.protected_areas_scale > 0.0,
             "Protected-area scale must be positive and finite"
+        );
+        ensure!(
+            self.tiling.is_none_or(|t| t.rows > 0 && t.cols > 0),
+            "Tile rows and columns must be positive"
         );
         if let Some(parent) = self.output.parent() {
             ensure!(

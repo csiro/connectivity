@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use connectivity_core::ndarray::{Array2, Array3};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use terrio::raster::{CrsInfo, RasterData};
 use terrio::{
     DataType, GeoTiffWriter, LazyRaster, Raster, RasterDataset, RasterWriteOptions, Window,
@@ -104,12 +104,11 @@ pub(crate) fn open_raster(path: &Path) -> Result<(LazyRaster, Grid)> {
     Ok((reader, grid))
 }
 
-pub(crate) fn read_multiband_f32(reader: &mut LazyRaster) -> Result<Array3<f32>> {
-    let (width, height, bands) = (reader.width(), reader.height(), reader.band_count());
+pub(crate) fn read_multiband_f32(reader: &mut LazyRaster, window: Window) -> Result<Array3<f32>> {
+    let (width, height, bands) = (window.width, window.height, reader.band_count());
     let cells = width
         .checked_mul(height)
         .ok_or_else(|| anyhow::anyhow!("Raster dimensions overflow"))?;
-    let window = Window::full(width, height);
     let mask = reader.read_mask(window, None)?;
     let dataset = reader.read_window(window, &WindowOptions::default())?;
     let nodata = dataset.nodata();
@@ -150,9 +149,8 @@ pub(crate) fn matching_grid(name: &str, expected: &Grid, actual: &Grid) -> Resul
     Ok(())
 }
 
-pub(crate) fn read_f32(reader: &mut LazyRaster, scale: f32) -> Result<Array2<f32>> {
-    let (width, height) = (reader.width(), reader.height());
-    let window = Window::full(width, height);
+pub(crate) fn read_f32(reader: &mut LazyRaster, window: Window, scale: f32) -> Result<Array2<f32>> {
+    let (width, height) = (window.width, window.height);
     let mask = reader.read_mask(window, None)?;
     let dataset = reader.read_window(
         window,
@@ -201,45 +199,85 @@ fn output_header(grid: &Grid) -> RasterDataset {
     RasterDataset::new(raster, true)
 }
 
-pub(crate) fn write_output(path: &Path, grid: &Grid, values: Array2<f32>) -> Result<()> {
-    let partial = path.with_extension("partial.tif");
-    ensure!(
-        !partial.exists(),
-        "Temporary output already exists: {}",
-        partial.display()
-    );
-    let header = output_header(grid);
-    let options = RasterWriteOptions {
-        compression: Some("DEFLATE".into()),
-        tile_size: Some(256),
-        ..Default::default()
-    };
-    let mut writer = GeoTiffWriter::create(&partial.to_string_lossy(), &header, &options)
-        .with_context(|| format!("Creating {}", partial.display()))?;
-    let (buffer, offset) = values.into_raw_vec_and_offset();
-    ensure!(
-        offset.is_none_or(|n| n == 0),
-        "Unexpected output array offset"
-    );
-    let result = writer
-        .write_rows(&RasterData::F32(buffer), grid.height, None)
-        .and_then(|_| writer.finish());
-    if let Err(error) = result {
-        let _ = fs::remove_file(&partial);
-        return Err(error.into());
-    }
-    // Keep a file that appeared after validation intact. Both paths are in the same directory.
-    fs::hard_link(&partial, path).with_context(|| {
-        format!(
-            "Finalizing {} without replacing an existing file",
-            path.display()
-        )
-    })?;
-    if let Err(error) = fs::remove_file(&partial) {
-        eprintln!(
-            "Warning: output was saved, but could not remove {}: {error}",
+/// Rows given to the GeoTIFF writer at once, matching its 256-pixel tiles.
+const WRITE_ROWS: usize = 256;
+
+/// A float32 GeoTIFF written top to bottom into a partial file, which `finish` links to the
+/// output path without replacing an existing file. Dropping it unfinished removes the partial.
+pub(crate) struct OutputWriter {
+    writer: Option<GeoTiffWriter>,
+    partial: PathBuf,
+    path: PathBuf,
+    width: usize,
+}
+
+impl OutputWriter {
+    pub fn create(path: &Path, grid: &Grid) -> Result<Self> {
+        let partial = path.with_extension("partial.tif");
+        ensure!(
+            !partial.exists(),
+            "Temporary output already exists: {}",
             partial.display()
         );
+        let header = output_header(grid);
+        let options = RasterWriteOptions {
+            compression: Some("DEFLATE".into()),
+            tile_size: Some(WRITE_ROWS as u32),
+            ..Default::default()
+        };
+        let writer = GeoTiffWriter::create(&partial.to_string_lossy(), &header, &options)
+            .with_context(|| format!("Creating {}", partial.display()))?;
+        Ok(Self {
+            writer: Some(writer),
+            partial,
+            path: path.to_owned(),
+            width: grid.width,
+        })
     }
-    Ok(())
+
+    /// Appends whole rows, given row after row.
+    pub fn write(&mut self, values: &[f32]) -> Result<()> {
+        ensure!(values.len() % self.width == 0, "Output rows must be whole");
+        let writer = self.writer.as_mut().expect("an unfinished output");
+        // Small chunks keep the writer's copies of pending rows small
+        for chunk in values.chunks(WRITE_ROWS * self.width) {
+            writer.write_rows(
+                &RasterData::F32(chunk.to_vec()),
+                chunk.len() / self.width,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        let writer = self.writer.take().expect("an unfinished output");
+        if let Err(error) = writer.finish() {
+            let _ = fs::remove_file(&self.partial);
+            return Err(error.into());
+        }
+        // Keep a file that appeared after validation intact. Both paths are in the same directory.
+        fs::hard_link(&self.partial, &self.path).with_context(|| {
+            format!(
+                "Finalizing {} without replacing an existing file",
+                self.path.display()
+            )
+        })?;
+        if let Err(error) = fs::remove_file(&self.partial) {
+            eprintln!(
+                "Warning: output was saved, but could not remove {}: {error}",
+                self.partial.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OutputWriter {
+    fn drop(&mut self) {
+        // Close the file before removing it
+        if self.writer.take().is_some() {
+            let _ = fs::remove_file(&self.partial);
+        }
+    }
 }
