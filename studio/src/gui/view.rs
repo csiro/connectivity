@@ -28,9 +28,14 @@ const INDICATORS: [(Indicator, &str, &str); 3] = [
 const ACTION_HEIGHT: f32 = 34.0;
 const NUMBER_WIDTH: f32 = 64.0;
 const LIST_WIDTH: f32 = 220.0;
+const MAX_LEVELS: u32 = 10;
 const CARD_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 8.0;
 const INLINE_GAP: f32 = 10.0;
+/// Control-column widths needed to keep a second setting on the same row;
+/// narrower windows give that setting its own labelled row.
+const DISPERSAL_ROW_WIDTH: f32 = 500.0;
+const SPATIAL_ROW_WIDTH: f32 = 600.0;
 
 const REACH_HELP: &str = "Approximate one-sided reach at the raster centre: outer window × largest resolution level × base-cell size. A range shows east–west to north–south reach when the two differ.";
 
@@ -220,6 +225,51 @@ fn inline_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
 fn unit(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let p = theme::palette(ui.ctx());
     ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.muted)).selectable(false))
+}
+
+fn control_width(ui: &egui::Ui) -> f32 {
+    ui.available_width() - theme::LABEL_WIDTH - ui.spacing().item_spacing.x
+}
+
+/// Window sizes are odd so the window centres on a cell; an even entry moves
+/// on to the next odd value in the direction of the change. Range ends must be odd.
+fn odd_cells(
+    ui: &mut egui::Ui,
+    value: &mut i32,
+    range: std::ops::RangeInclusive<i32>,
+) -> egui::Response {
+    let before = *value;
+    let response = number(
+        ui,
+        egui::DragValue::new(value)
+            .range(range.clone())
+            .update_while_editing(false),
+    );
+    if *value % 2 == 0 {
+        *value += if *value < before { -1 } else { 1 };
+    }
+    *value = (*value).clamp(*range.start(), *range.end());
+    response
+}
+
+fn max_cost_input(ui: &mut egui::Ui, max_cost: &mut f32) {
+    number(
+        ui,
+        egui::DragValue::new(max_cost).speed(0.1).range(1.0..=100.0),
+    );
+}
+
+fn threads_input(ui: &mut egui::Ui, threads: &mut String) {
+    ui.add(text_field(threads, "Auto", NUMBER_WIDTH))
+        .on_hover_text("Leave empty to use all available cores.");
+}
+
+fn reach_value(ui: &mut egui::Ui, radius_reach: &str) {
+    if radius_reach == "—" {
+        unit(ui, "—").on_hover_text("Choose a habitat raster to estimate the reach.");
+    } else {
+        value_chip(ui, &format!("{radius_reach} km")).on_hover_text(REACH_HELP);
+    }
 }
 
 fn tint_border(ui: &mut egui::Ui, color: Color32) {
@@ -422,12 +472,21 @@ fn status_icon(ui: &mut egui::Ui, tone: Tone, p: &Palette) {
         Tone::Success => {
             painter.circle_filled(c, 8.0, p.accent);
             painter.line(
-                vec![c + vec2(-3.6, 0.2), c + vec2(-1.1, 2.8), c + vec2(3.8, -2.6)],
+                vec![
+                    c + vec2(-3.6, 0.2),
+                    c + vec2(-1.1, 2.8),
+                    c + vec2(3.8, -2.6),
+                ],
                 Stroke::new(1.8_f32, Color32::WHITE),
             );
         }
-        Tone::Error => {
-            painter.circle_filled(c, 8.0, p.danger);
+        Tone::Warning | Tone::Error => {
+            let fill = if tone == Tone::Warning {
+                p.warning
+            } else {
+                p.danger
+            };
+            painter.circle_filled(c, 8.0, fill);
             painter.line_segment(
                 [c + vec2(0.0, -4.2), c + vec2(0.0, 1.0)],
                 Stroke::new(1.8_f32, p.chrome),
@@ -530,9 +589,17 @@ impl Studio {
                 let validate =
                     egui::Button::new("Validate inputs").min_size(vec2(0.0, ACTION_HEIGHT));
                 if ui.add(validate).clicked() {
-                    match self.spec() {
-                        Ok(_) => {
-                            self.set_status(Tone::Success, "Inputs are valid for this workflow")
+                    match self
+                        .spec()
+                        .and_then(|spec| check_memory(&spec).map_err(|e| format!("{e:#}")))
+                    {
+                        Ok(check) => {
+                            let tone = if check.exceeds_available() {
+                                Tone::Warning
+                            } else {
+                                Tone::Success
+                            };
+                            self.set_status(tone, format!("Inputs are valid · {}", check.summary()))
                         }
                         Err(error) => {
                             self.set_status(Tone::Error, format!("Check inputs: {error}"))
@@ -541,10 +608,17 @@ impl Studio {
                 }
                 ui.add_space(16.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    status_icon(ui, self.tone, p);
+                    // A run that started with a warning keeps its spinner
+                    let icon = if self.running.is_some() {
+                        Tone::Busy
+                    } else {
+                        self.tone
+                    };
+                    status_icon(ui, icon, p);
                     let color = match self.tone {
                         Tone::Neutral => p.secondary,
                         Tone::Busy | Tone::Success => p.text,
+                        Tone::Warning => p.warning,
                         Tone::Error => p.danger,
                     };
                     ui.add(egui::Label::new(RichText::new(&self.status).color(color)).wrap());
@@ -650,21 +724,24 @@ impl Studio {
             "Connectivity settings",
             "Dispersal distances and movement cost.",
             |ui| {
+                let inline = control_width(ui) >= DISPERSAL_ROW_WIDTH;
                 field(ui, "Dispersal scales", false, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.add(text_field(&mut self.lambdas, "e.g. 2, 20, 200", LIST_WIDTH))
                             .on_hover_text("Comma-separated dispersal scales in kilometres.");
                         unit(ui, "km");
-                        ui.add_space(INLINE_GAP * 2.0);
-                        inline_label(ui, "Maximum traversal cost");
-                        number(
-                            ui,
-                            egui::DragValue::new(&mut self.max_cost)
-                                .speed(0.1)
-                                .range(1.0..=100.0),
-                        );
+                        if inline {
+                            ui.add_space(INLINE_GAP * 2.0);
+                            inline_label(ui, "Maximum traversal cost");
+                            max_cost_input(ui, &mut self.max_cost);
+                        }
                     });
                 });
+                if !inline {
+                    field(ui, "Maximum traversal cost", false, |ui| {
+                        max_cost_input(ui, &mut self.max_cost);
+                    });
+                }
                 if self.indicator == Indicator::ConnectedHabitat {
                     field(ui, "Habitat output", false, |ui| {
                         egui::ComboBox::from_id_salt("habitat-output")
@@ -703,20 +780,37 @@ impl Studio {
             "Multi-resolution and spatial window",
             "Overview levels, threads and moving-window extents.",
             |ui| {
+                let inline = control_width(ui) >= SPATIAL_ROW_WIDTH;
                 field(ui, "Multi-resolution levels", false, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(text_field(&mut self.levels, "e.g. 1, 2, 4, 8", LIST_WIDTH))
-                            .on_hover_text(
-                                "Comma-separated levels. Overviews are computed by connectivity-core; output is a standard GeoTIFF.",
-                            );
-                        ui.add_space(INLINE_GAP * 2.0);
-                        inline_label(ui, "CPU threads");
-                        ui.add(text_field(&mut self.threads, "Auto", NUMBER_WIDTH))
-                            .on_hover_text("Leave empty to use all available cores.");
+                    ui.horizontal(|ui| {
+                        number(
+                            ui,
+                            egui::DragValue::new(&mut self.level_count).range(1..=MAX_LEVELS),
+                        )
+                        .on_hover_text("Number of resolution levels, each twice the previous one.");
+                        let levels = self
+                            .levels()
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        value_chip(ui, &levels).on_hover_text(
+                            "Overviews are computed by connectivity-core; output is a standard GeoTIFF.",
+                        );
+                        if inline {
+                            ui.add_space(INLINE_GAP * 2.0);
+                            inline_label(ui, "CPU threads");
+                            threads_input(ui, &mut self.threads);
+                        }
                     });
                 });
+                if !inline {
+                    field(ui, "CPU threads", false, |ui| {
+                        threads_input(ui, &mut self.threads)
+                    });
+                }
                 field(ui, "Spatial windows", false, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         segmented(
                             ui,
                             &mut self.square_window,
@@ -726,25 +820,28 @@ impl Studio {
                         );
                         ui.add_space(INLINE_GAP);
                         inline_label(ui, "Local");
-                        number(ui, egui::DragValue::new(&mut self.window_size).range(1..=99))
-                            .on_hover_text("Local window size in cells");
+                        odd_cells(ui, &mut self.window_size, 1..=99)
+                            .on_hover_text("Local window size in cells; odd numbers only");
+                        self.outer_window = self.outer_window.max(self.window_size);
                         inline_label(ui, "Outer");
-                        number(
-                            ui,
-                            egui::DragValue::new(&mut self.outer_window).range(1..=199),
-                        )
-                        .on_hover_text("Outer window size in cells");
+                        odd_cells(ui, &mut self.outer_window, self.window_size..=199)
+                            .on_hover_text(
+                                "Outer window size in cells; odd and at least the local window",
+                            );
                         unit(ui, "cells");
-                        ui.add_space(INLINE_GAP);
-                        inline_label(ui, "Reach").on_hover_text(REACH_HELP);
-                        if radius_reach == "—" {
-                            unit(ui, "—")
-                                .on_hover_text("Choose a habitat raster to estimate the reach.");
-                        } else {
-                            value_chip(ui, &format!("{radius_reach} km")).on_hover_text(REACH_HELP);
+                        if inline {
+                            ui.add_space(INLINE_GAP);
+                            inline_label(ui, "Reach").on_hover_text(REACH_HELP);
+                            reach_value(ui, radius_reach);
                         }
                     });
                 });
+                if !inline {
+                    field(ui, "Radius reach", false, |ui| {
+                        ui.horizontal(|ui| reach_value(ui, radius_reach));
+                    })
+                    .on_hover_text(REACH_HELP);
+                }
             },
         );
         card(
@@ -780,7 +877,6 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        shot::hook(self, ctx);
         self.poll_job();
         let radius_reach = self.radius_reach_label();
         if self.running.is_some() {

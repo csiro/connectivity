@@ -2,7 +2,7 @@
 
 mod gui;
 
-use eco_connectivity::{Indicator, RunSpec, run};
+use eco_connectivity::{Indicator, RunSpec, check_memory, run};
 use std::path::PathBuf;
 
 fn main() {
@@ -47,6 +47,12 @@ fn main() {
             ..RunSpec::default()
         }
     };
+    // Warn without stopping; input errors are left for the run to report
+    if let Ok(check) = check_memory(&spec)
+        && check.exceeds_available()
+    {
+        eprintln!("Warning: {}", check.summary());
+    }
     if let Err(error) = run(&spec) {
         eprintln!("Analysis failed: {error:#}");
         std::process::exit(1);

@@ -25,11 +25,9 @@ Headless PARC and BERI runs are also available through `--parc <habitat> <pa> <o
 ## Current limits
 
 - Inputs must have the same dimensions, transform and recognized EPSG CRS. Geographic coordinates must use degrees; projected coordinates must use metres. There is no automatic reprojection or resampling.
-- The current implementation loads each raster into memory and limits the habitat to 25 million cells. BERI also limits climate samples to 25 million across all scenarios. Tiled processing and streamed result assembly are the next development step.
+- The current implementation loads each raster whole into memory. There is no fixed size cap: a run can use all the RAM the machine has. Memory grows with cell count and, for BERI, with bands × scenarios at 4 bytes per climate value. A run larger than free RAM will slow down as the system swaps, and the system may stop it. **Validate inputs** shows the estimated peak memory from the raster headers, and both the window and the command line warn when that estimate exceeds free RAM; the warning never stops a run. On upsampled Tasmania BERI runs of 0.7–5.4 GB, the estimate was about 5% above the measured peak. Tiled processing and streamed result assembly are the next development step.
 - The analysis output is a standard compressed GeoTIFF. COG conversion, input scaling controls in the GUI, run cancellation and installer packaging remain to be developed.
 - Output paths must not already exist; the application will not replace a file.
-
-The [implementation plan](IMPLEMENTATION_PLAN.md) records the intended tile strategy and verification gates.
 
 ## Verification
 

@@ -1,18 +1,22 @@
 mod theme;
 mod view;
-mod shot;
 
-use eco_connectivity::{HabitatOutput, Indicator, RunSpec, approximate_radius_reach_km, run};
+use eco_connectivity::{
+    HabitatOutput, Indicator, RunSpec, approximate_radius_reach_km, check_memory, run,
+};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 pub fn launch() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("the bundled icon is a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("org.eco-connectivity.studio")
             .with_title("Eco-Connectivity")
+            .with_icon(icon)
             .with_inner_size([1120.0, 800.0])
             .with_min_inner_size([760.0, 580.0]),
         ..Default::default()
@@ -29,6 +33,7 @@ enum Tone {
     Neutral,
     Busy,
     Success,
+    Warning,
     Error,
 }
 
@@ -48,7 +53,7 @@ struct Studio {
     future_climates: String,
     output: String,
     lambdas: String,
-    levels: String,
+    level_count: u32,
     max_cost: f32,
     window_size: i32,
     outer_window: i32,
@@ -77,9 +82,9 @@ impl Studio {
             future_climates: String::new(),
             output: "connected_habitat.tif".into(),
             lambdas: "2, 20, 200".into(),
-            levels: "1, 2, 4, 8, 16, 32".into(),
+            level_count: 6,
             max_cost: 2.0,
-            window_size: 3,
+            window_size: 5,
             outer_window: 9,
             square_window: false,
             habitat_output: HabitatOutput::SquareRoot,
@@ -99,13 +104,13 @@ impl Studio {
         self.status = text.into();
     }
 
+    /// Levels are continuous powers of two from 1, so a count defines them.
+    fn levels(&self) -> Vec<usize> {
+        (0..self.level_count).map(|i| 1 << i).collect()
+    }
+
     fn radius_reach_label(&mut self) -> String {
-        let Ok(levels) = Self::parse_list::<usize>(&self.levels, "Multi-resolution levels") else {
-            return "—".into();
-        };
-        let Some(max_level) = levels.into_iter().max() else {
-            return "—".into();
-        };
+        let max_level = 1 << self.level_count.saturating_sub(1);
         let path = self.habitat.trim();
         if path.is_empty() || self.outer_window <= 0 {
             return "—".into();
@@ -176,7 +181,7 @@ impl Studio {
                 .collect(),
             output: PathBuf::from(self.output.trim()),
             habitat_output: self.habitat_output,
-            levels: Self::parse_list(&self.levels, "Multi-resolution levels")?,
+            levels: self.levels(),
             lambdas_km: Self::parse_list(&self.lambdas, "Dispersal scales")?,
             max_cost: self.max_cost,
             window_size: self.window_size,
@@ -207,7 +212,14 @@ impl Studio {
         };
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
-        self.set_status(Tone::Busy, "Running analysis…");
+        // A memory warning never blocks; input errors are left for the run to report
+        match check_memory(&spec) {
+            Ok(check) if check.exceeds_available() => self.set_status(
+                Tone::Warning,
+                format!("Running analysis… · {}", check.summary()),
+            ),
+            _ => self.set_status(Tone::Busy, "Running analysis…"),
+        }
         self.started = Some(Instant::now());
         self.running = Some(receiver);
         std::thread::spawn(move || {

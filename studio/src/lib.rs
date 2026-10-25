@@ -2,8 +2,10 @@
 //! The numerical engine is the published `connectivity-core` crate.
 
 mod geo_io;
+mod memory;
 mod spec;
 
+pub use memory::{MemoryCheck, check_memory};
 pub use spec::{HabitatOutput, Indicator, RunSpec};
 
 use anyhow::{Result, bail, ensure};
@@ -41,13 +43,10 @@ pub fn approximate_radius_reach_km(
 pub fn run(spec: &RunSpec) -> Result<()> {
     spec.validate()?;
     let (mut habitat, grid) = open_single_band(&spec.habitat)?;
-    let cells = grid
-        .width
-        .checked_mul(grid.height)
-        .ok_or_else(|| anyhow::anyhow!("Raster dimensions overflow"))?;
+    // Memory is bounded only by the machine; the core indexes rows and columns as i32.
     ensure!(
-        cells <= 25_000_000,
-        "This first implementation supports at most 25 million cells; tiled processing is next"
+        i32::try_from(grid.width).is_ok() && i32::try_from(grid.height).is_ok(),
+        "Raster rows and columns must each be below 2^31"
     );
     let mut condition = read_f32(&mut habitat, spec.habitat_scale)?;
     for &value in condition.iter().filter(|v| v.is_finite()) {
@@ -101,10 +100,6 @@ pub fn run(spec: &RunSpec) -> Result<()> {
             let (mut reader, climate_grid) = open_raster(path)?;
             matching_grid("Climate", &grid, &climate_grid)?;
             let bands = reader.band_count();
-            ensure!(
-                bands <= 64,
-                "Climate raster has too many bands for this whole-raster implementation"
-            );
             if let Some(expected) = expected_bands {
                 ensure!(
                     bands == expected,
@@ -112,14 +107,6 @@ pub fn run(spec: &RunSpec) -> Result<()> {
                 );
             }
             expected_bands = Some(bands);
-            let total_samples = cells
-                .checked_mul(bands)
-                .and_then(|n| n.checked_mul(spec.future_climates.len() + 1))
-                .ok_or_else(|| anyhow::anyhow!("Climate raster size overflows"))?;
-            ensure!(
-                total_samples <= 25_000_000,
-                "Climate scenarios exceed this first implementation's memory limit; tiled processing is next"
-            );
             transgrids.push(read_multiband_f32(&mut reader)?);
         }
     }
