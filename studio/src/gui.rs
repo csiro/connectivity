@@ -41,6 +41,7 @@ enum Tone {
 enum Tab {
     Analysis,
     Advanced,
+    Guide,
 }
 
 /// A path field that a file dialog can fill.
@@ -54,6 +55,12 @@ enum PathField {
     Output,
 }
 
+/// A future climate scenario; only selected ones are run.
+struct FutureClimate {
+    path: PathBuf,
+    selected: bool,
+}
+
 struct Studio {
     tab: Tab,
     indicator: Indicator,
@@ -61,7 +68,7 @@ struct Studio {
     resistance: String,
     protected_areas: String,
     current_climate: String,
-    future_climates: String,
+    future_climates: Vec<FutureClimate>,
     output: String,
     lambdas: String,
     level_count: u32,
@@ -91,7 +98,7 @@ impl Studio {
             resistance: String::new(),
             protected_areas: String::new(),
             current_climate: String::new(),
-            future_climates: String::new(),
+            future_climates: Vec::new(),
             output: "connected_habitat.tif".into(),
             lambdas: "2, 20, 200".into(),
             level_count: 6,
@@ -188,9 +195,9 @@ impl Studio {
                 .then(|| PathBuf::from(self.current_climate.trim())),
             future_climates: self
                 .future_climates
-                .lines()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| PathBuf::from(s.trim()))
+                .iter()
+                .filter(|scenario| scenario.selected)
+                .map(|scenario| scenario.path.clone())
                 .collect(),
             output: PathBuf::from(self.output.trim()),
             habitat_output: self.habitat_output,
@@ -244,14 +251,15 @@ impl Studio {
         });
     }
 
-    fn path_mut(&mut self, field: PathField) -> &mut String {
+    /// The text of a single-path field; `None` for the future-climate list.
+    fn path_mut(&mut self, field: PathField) -> Option<&mut String> {
         match field {
-            PathField::Habitat => &mut self.habitat,
-            PathField::Resistance => &mut self.resistance,
-            PathField::ProtectedAreas => &mut self.protected_areas,
-            PathField::CurrentClimate => &mut self.current_climate,
-            PathField::FutureClimates => &mut self.future_climates,
-            PathField::Output => &mut self.output,
+            PathField::Habitat => Some(&mut self.habitat),
+            PathField::Resistance => Some(&mut self.resistance),
+            PathField::ProtectedAreas => Some(&mut self.protected_areas),
+            PathField::CurrentClimate => Some(&mut self.current_climate),
+            PathField::FutureClimates => None,
+            PathField::Output => Some(&mut self.output),
         }
     }
 
@@ -263,8 +271,8 @@ impl Studio {
             return;
         }
         let mut dialog = rfd::FileDialog::new().add_filter("GeoTIFF", &["tif", "tiff"]);
-        if field != PathField::FutureClimates
-            && let Some(directory) = Path::new(self.path_mut(field).trim())
+        if let Some(value) = self.path_mut(field)
+            && let Some(directory) = Path::new(value.trim())
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty() && dir.is_dir())
         {
@@ -295,16 +303,23 @@ impl Studio {
             Err(mpsc::TryRecvError::Empty) => return,
         };
         self.dialog = None;
-        let value = self.path_mut(field);
-        if field == PathField::FutureClimates {
-            for path in paths {
-                if !value.is_empty() {
-                    value.push('\n');
-                }
-                value.push_str(&path.to_string_lossy());
+        if let Some(value) = self.path_mut(field) {
+            if let Some(path) = paths.into_iter().next() {
+                *value = path.to_string_lossy().into_owned();
             }
-        } else if let Some(path) = paths.into_iter().next() {
-            *value = path.to_string_lossy().into_owned();
+        } else {
+            for path in paths {
+                if !self
+                    .future_climates
+                    .iter()
+                    .any(|scenario| scenario.path == path)
+                {
+                    self.future_climates.push(FutureClimate {
+                        path,
+                        selected: true,
+                    });
+                }
+            }
         }
     }
 

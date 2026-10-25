@@ -10,7 +10,7 @@ Requires Rust 1.90 or newer. From this directory:
 cargo run --release
 ```
 
-The window accepts local GeoTIFF rasters. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData.
+The window accepts local GeoTIFF rasters. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData. The **Guide** tab briefly explains the method, indicators, inputs and settings, following Valavi et al. (2026).
 
 The Spatial windows row shows the approximate radius reach in kilometres after a habitat raster is selected. It uses the outer window and largest resolution level; geographic rasters show an east–west to north–south range at the raster centre.
 

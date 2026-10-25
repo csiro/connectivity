@@ -1,3 +1,5 @@
+mod guide;
+
 use super::*;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
@@ -32,6 +34,9 @@ const MAX_LEVELS: u32 = 10;
 const CARD_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 8.0;
 const INLINE_GAP: f32 = 10.0;
+/// Future-climate rows shown before the list scrolls.
+const SCENARIO_ROWS: f32 = 3.0;
+const SCENARIO_ROW_HEIGHT: f32 = 28.0;
 /// Control-column widths needed to keep a second setting on the same row;
 /// narrower windows give that setting its own labelled row.
 const DISPERSAL_ROW_WIDTH: f32 = 500.0;
@@ -298,14 +303,23 @@ fn path_input(
         )),
         _ => None,
     };
+    // The stable `ui.id()` is shared by every field; focus only needs a per-frame unique id
+    let id = ui.unique_id().with("path-input");
+    // A valid path rests as its file name; editing or a problem shows the full path
+    let summarize =
+        problem.is_none() && path.file_name().is_some() && !ui.memory(|m| m.has_focus(id));
     let clicked = ui
         .horizontal(|ui| {
             let width = ui.available_width() - SIDE_BUTTON_WIDTH - ui.spacing().item_spacing.x;
             ui.scope(|ui| {
-                if let Some((color, _)) = problem {
-                    tint_border(ui, color);
+                if summarize {
+                    path_summary(ui, id, value, width);
+                } else {
+                    if let Some((color, _)) = problem {
+                        tint_border(ui, color);
+                    }
+                    ui.add(text_field(value, hint, width).id(id));
                 }
-                ui.add(text_field(value, hint, width));
             });
             let label = match kind {
                 PathKind::Input => "Browse…",
@@ -318,6 +332,180 @@ fn path_input(
         note(ui, message, color);
     }
     clicked
+}
+
+/// A path field at rest: the file name, then its folder in muted text, with the
+/// full path on hover. Clicking or tabbing in hands focus to the text field
+/// sharing `id`, with the cursor at the end.
+fn path_summary(ui: &mut egui::Ui, id: egui::Id, value: &str, width: f32) {
+    let p = theme::palette(ui.ctx());
+    let (_, rect) = ui.allocate_space(vec2(width, CONTROL_HEIGHT));
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_text(value.trim())
+        .on_hover_cursor(egui::CursorIcon::Text);
+    let visuals = ui.style().interact(&response);
+    ui.painter().rect(
+        rect,
+        visuals.corner_radius,
+        ui.visuals().text_edit_bg_color(),
+        visuals.bg_stroke,
+        StrokeKind::Inside,
+    );
+
+    let text_rect = rect.shrink2(vec2(10.0, 0.0));
+    let galley = path_galley(ui, Path::new(value.trim()), text_rect.width(), p.text);
+    let top = rect.center().y - galley.size().y / 2.0;
+    ui.painter()
+        .galley(pos2(text_rect.left(), top), galley, p.text);
+
+    if response.clicked() || response.gained_focus() {
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let end = egui::text::CCursor::new(value.chars().count());
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(end)));
+        egui::TextEdit::store_state(ui.ctx(), id, state);
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// One line for `path`: its file name, then as much of its folder as fits in
+/// muted text, dropping leading folders first.
+fn path_galley(
+    ui: &egui::Ui,
+    path: &Path,
+    max_width: f32,
+    name_color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let p = theme::palette(ui.ctx());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let layout = |folder: &str| {
+        let mut job = LayoutJob::default();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        job.append(&name, 0.0, TextFormat::simple(font, name_color));
+        job.append(
+            folder,
+            10.0,
+            TextFormat::simple(FontId::proportional(13.0), p.muted),
+        );
+        job.wrap.max_width = max_width;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        ui.painter().layout_job(job)
+    };
+    // Drop leading folders until the row fits, then the folder entirely
+    let mut text = folder.display().to_string();
+    let mut rest = folder.components();
+    loop {
+        let galley = layout(&text);
+        if !galley.elided || text.is_empty() {
+            return galley;
+        }
+        rest.next();
+        text = if rest.as_path().as_os_str().is_empty() {
+            String::new()
+        } else {
+            format!("…{}{}", std::path::MAIN_SEPARATOR, rest.as_path().display())
+        };
+    }
+}
+
+/// Future scenarios as ticked rows inside a field-styled box; more than
+/// `SCENARIO_ROWS` rows scroll.
+fn scenario_list(ui: &mut egui::Ui, scenarios: &mut Vec<FutureClimate>) {
+    let p = theme::palette(ui.ctx());
+    let frame = egui::Frame::new()
+        .fill(ui.visuals().text_edit_bg_color())
+        .stroke(ui.visuals().widgets.inactive.bg_stroke)
+        .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+        .inner_margin(Margin::symmetric(10, 1));
+    if scenarios.is_empty() {
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), CONTROL_HEIGHT - 2.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("Optional · add one or more future scenarios")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                },
+            );
+        });
+        return;
+    }
+    let mut removed = None;
+    frame.show(ui, |ui| {
+        let spacing = ui.spacing_mut();
+        spacing.item_spacing.y = 0.0;
+        spacing.interact_size.y = SCENARIO_ROW_HEIGHT;
+        // A faded text-colour handle: the theme's widget fill matches the field background
+        spacing.scroll = egui::style::ScrollStyle {
+            foreground_color: true,
+            dormant_handle_opacity: 0.3,
+            active_handle_opacity: 0.45,
+            interact_handle_opacity: 0.6,
+            dormant_background_opacity: 0.0,
+            active_background_opacity: 0.0,
+            interact_background_opacity: 0.0,
+            ..egui::style::ScrollStyle::thin()
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("future-climates")
+            .max_height(SCENARIO_ROWS * SCENARIO_ROW_HEIGHT)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (index, scenario) in scenarios.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        let found = scenario.path.is_file();
+                        let spacing = ui.spacing();
+                        let label_width = ui.available_width()
+                            - spacing.icon_width
+                            - spacing.icon_spacing
+                            - SCENARIO_ROW_HEIGHT
+                            - spacing.item_spacing.x;
+                        let color = if found { p.text } else { p.danger };
+                        let galley = path_galley(ui, &scenario.path, label_width, color);
+                        let tip = if found {
+                            scenario.path.display().to_string()
+                        } else {
+                            format!("File not found: {}", scenario.path.display())
+                        };
+                        ui.checkbox(&mut scenario.selected, galley)
+                            .on_hover_text(tip);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let remove = egui::Button::new(RichText::new("×").size(16.0))
+                                .frame(false)
+                                .min_size(vec2(SCENARIO_ROW_HEIGHT, SCENARIO_ROW_HEIGHT));
+                            if ui.add(remove).on_hover_text("Remove").clicked() {
+                                removed = Some(index);
+                            }
+                        });
+                    });
+                }
+            });
+    });
+    if let Some(index) = removed {
+        scenarios.remove(index);
+    }
+    if scenarios.len() > 1 {
+        let selected = scenarios.iter().filter(|s| s.selected).count();
+        let mut all = selected == scenarios.len();
+        ui.horizontal(|ui| {
+            let select_all = egui::Checkbox::new(&mut all, "Select all")
+                .indeterminate(selected > 0 && selected < scenarios.len());
+            if ui.add(select_all).changed() {
+                for scenario in scenarios.iter_mut() {
+                    scenario.selected = all;
+                }
+            }
+            unit(ui, &format!("{selected} of {} selected", scenarios.len()));
+        });
+    }
 }
 
 fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: Rect, radius: u8, p: &Palette) {
@@ -539,7 +727,11 @@ impl Studio {
                 });
                 ui.add_space(24.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for (tab, label) in [(Tab::Analysis, "Analysis"), (Tab::Advanced, "Advanced")] {
+                for (tab, label) in [
+                    (Tab::Analysis, "Analysis"),
+                    (Tab::Advanced, "Advanced"),
+                    (Tab::Guide, "Guide"),
+                ] {
                     if tab_button(ui, self.tab == tab, label).clicked() {
                         self.tab = tab;
                     }
@@ -705,14 +897,11 @@ impl Studio {
                             let width = ui.available_width()
                                 - SIDE_BUTTON_WIDTH
                                 - ui.spacing().item_spacing.x;
-                            let margin = Margin::symmetric(10, 7);
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.future_climates)
-                                    .hint_text("Optional · one future scenario per line")
-                                    .margin(margin)
-                                    .desired_rows(2)
-                                    .desired_width(width - margin.sum().x),
-                            );
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                scenario_list(ui, &mut self.future_climates);
+                            });
                             if side_button(ui, can_browse, "Add files…").clicked() {
                                 self.browse(ui.ctx(), PathField::FutureClimates);
                             }
@@ -921,6 +1110,7 @@ impl eframe::App for Studio {
                             match self.tab {
                                 Tab::Analysis => self.analysis_tab(ui, &radius_reach),
                                 Tab::Advanced => self.advanced_tab(ui),
+                                Tab::Guide => guide::show(ui),
                             }
                         });
                         ui.add_space(12.0);
