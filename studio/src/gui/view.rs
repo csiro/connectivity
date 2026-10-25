@@ -1,0 +1,822 @@
+use super::*;
+use eframe::egui::text::{LayoutJob, TextFormat};
+use eframe::egui::{
+    Align, Align2, FontId, Layout, Margin, Rect, Sense, Stroke, StrokeKind, ThemePreference, pos2,
+    vec2,
+};
+use std::path::Path;
+use theme::{CONTROL_HEIGHT, Palette, SIDE_BUTTON_WIDTH};
+
+const INDICATORS: [(Indicator, &str, &str); 3] = [
+    (
+        Indicator::ConnectedHabitat,
+        "Connected habitat",
+        "Connectivity adjusted by habitat condition",
+    ),
+    (
+        Indicator::Parc,
+        "PARC-connectedness",
+        "Connectivity to protected areas",
+    ),
+    (
+        Indicator::Beri,
+        "BERI",
+        "Change in connectivity through time",
+    ),
+];
+
+const ACTION_HEIGHT: f32 = 34.0;
+const NUMBER_WIDTH: f32 = 64.0;
+const LIST_WIDTH: f32 = 220.0;
+const CARD_GAP: f32 = 10.0;
+const ROW_GAP: f32 = 8.0;
+const INLINE_GAP: f32 = 10.0;
+
+const REACH_HELP: &str = "Approximate one-sided reach at the raster centre: outer window × largest resolution level × base-cell size. A range shows east–west to north–south reach when the two differ.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    Input,
+    Output,
+}
+
+#[derive(Clone, Copy)]
+struct Segments {
+    height: f32,
+    font_size: f32,
+    /// Stretch the segments to fill the available width.
+    fill: bool,
+    /// Mark the selected segment in the accent colour.
+    accent: bool,
+}
+
+const INDICATOR_SEGMENTS: Segments = Segments {
+    height: CONTROL_HEIGHT + 2.0,
+    font_size: 13.5,
+    fill: true,
+    accent: true,
+};
+
+const FORM_SEGMENTS: Segments = Segments {
+    height: CONTROL_HEIGHT,
+    font_size: 13.0,
+    fill: false,
+    accent: false,
+};
+
+const HEADER_SEGMENTS: Segments = Segments {
+    height: 28.0,
+    font_size: 12.5,
+    fill: false,
+    accent: false,
+};
+
+/// Lays out `add_contents` in a centred column no wider than the page content width.
+fn centered<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let available = ui.available_rect_before_wrap();
+    let width = (available.width() - 2.0 * theme::PAGE_MARGIN).clamp(0.0, theme::CONTENT_WIDTH);
+    let left = available.left() + (available.width() - width) / 2.0;
+    let rect = Rect::from_x_y_ranges(left..=left + width, available.y_range());
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+        add_contents,
+    )
+    .inner
+}
+
+fn logo(ui: &mut egui::Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8, p.accent);
+    let at = |x: f32, y: f32| rect.lerp_inside(vec2(x, y));
+    let nodes = [at(0.27, 0.67), at(0.5, 0.3), at(0.74, 0.62)];
+    let link = Stroke::new(1.6_f32, Color32::from_white_alpha(160));
+    painter.line_segment([nodes[0], nodes[1]], link);
+    painter.line_segment([nodes[1], nodes[2]], link);
+    painter.line_segment([nodes[0], nodes[2]], link);
+    for (node, radius) in nodes.into_iter().zip([3.1, 4.0, 3.1]) {
+        painter.circle_filled(node, radius, Color32::WHITE);
+    }
+}
+
+fn card(
+    ui: &mut egui::Ui,
+    step: Option<u8>,
+    title: &str,
+    subtitle: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let p = theme::palette(ui.ctx());
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(18, 12))
+        .shadow(theme::card_shadow(&p))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = ROW_GAP;
+            let header = vec2(ui.available_width(), 20.0);
+            ui.allocate_ui_with_layout(header, Layout::left_to_right(Align::Center), |ui| {
+                if let Some(step) = step {
+                    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(rect.center(), 10.0, p.accent_soft);
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        step.to_string(),
+                        theme::medium_font(11.5),
+                        p.accent_text,
+                    );
+                    ui.add_space(2.0);
+                }
+                let mut job = LayoutJob::default();
+                job.append(
+                    title,
+                    0.0,
+                    TextFormat::simple(theme::medium_font(14.5), p.text),
+                );
+                job.append(
+                    subtitle,
+                    12.0,
+                    TextFormat::simple(FontId::proportional(12.5), p.muted),
+                );
+                ui.add(egui::Label::new(job).truncate().selectable(false));
+            });
+            ui.add_space(2.0);
+            body(ui);
+        });
+}
+
+/// A form row: fixed-width label column, control column filling the rest.
+fn field(
+    ui: &mut egui::Ui,
+    label: &str,
+    required: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let p = theme::palette(ui.ctx());
+    let mut job = LayoutJob::default();
+    let font = FontId::proportional(13.5);
+    job.append(label, 0.0, TextFormat::simple(font.clone(), p.secondary));
+    if required {
+        job.append(" *", 0.0, TextFormat::simple(font, p.danger));
+    }
+    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+        let label = ui
+            .allocate_ui_with_layout(
+                vec2(theme::LABEL_WIDTH, CONTROL_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(vec2(theme::LABEL_WIDTH, CONTROL_HEIGHT));
+                    ui.add(egui::Label::new(job).selectable(false))
+                },
+            )
+            .inner;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            body(ui);
+        });
+        label
+    })
+    .inner
+}
+
+fn note(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.label(RichText::new(text).size(12.5).color(color));
+}
+
+/// `width` is the outer width, including the text margin.
+fn text_field<'a>(value: &'a mut String, hint: &str, width: f32) -> egui::TextEdit<'a> {
+    let margin = Margin::symmetric(10, 0);
+    egui::TextEdit::singleline(value)
+        .hint_text(hint)
+        .margin(margin)
+        .desired_width(width - margin.sum().x)
+        .min_size(vec2(0.0, CONTROL_HEIGHT))
+        .vertical_align(Align::Center)
+}
+
+fn side_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(text).min_size(vec2(SIDE_BUTTON_WIDTH, CONTROL_HEIGHT)),
+    )
+}
+
+fn number(ui: &mut egui::Ui, value: egui::DragValue<'_>) -> egui::Response {
+    ui.add_sized([NUMBER_WIDTH, CONTROL_HEIGHT], value)
+}
+
+/// A secondary label inside the control column, for a row holding several settings.
+fn inline_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = theme::palette(ui.ctx());
+    ui.add(egui::Label::new(RichText::new(text).size(13.5).color(p.secondary)).selectable(false))
+}
+
+fn unit(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = theme::palette(ui.ctx());
+    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.muted)).selectable(false))
+}
+
+fn tint_border(ui: &mut egui::Ui, color: Color32) {
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.bg_stroke.color = color;
+    widgets.hovered.bg_stroke.color = color;
+}
+
+fn path_input(ui: &mut egui::Ui, value: &mut String, hint: &str, kind: PathKind) {
+    let p = theme::palette(ui.ctx());
+    let path = Path::new(value.trim());
+    let problem = match kind {
+        PathKind::Input if !value.trim().is_empty() && !path.is_file() => {
+            Some((p.danger, "File not found"))
+        }
+        PathKind::Output if !value.trim().is_empty() && path.exists() => Some((
+            p.warning,
+            "A file already exists at this path; choose a new name",
+        )),
+        _ => None,
+    };
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_dir())
+        .map(Path::to_path_buf);
+    ui.horizontal(|ui| {
+        let width = ui.available_width() - SIDE_BUTTON_WIDTH - ui.spacing().item_spacing.x;
+        ui.scope(|ui| {
+            if let Some((color, _)) = problem {
+                tint_border(ui, color);
+            }
+            ui.add(text_field(value, hint, width));
+        });
+        let label = match kind {
+            PathKind::Input => "Browse…",
+            PathKind::Output => "Save as…",
+        };
+        if side_button(ui, true, label).clicked() {
+            let mut dialog = rfd::FileDialog::new().add_filter("GeoTIFF", &["tif", "tiff"]);
+            if let Some(directory) = directory {
+                dialog = dialog.set_directory(directory);
+            }
+            let chosen = match kind {
+                PathKind::Input => dialog.pick_file(),
+                PathKind::Output => dialog.save_file(),
+            };
+            if let Some(path) = chosen {
+                *value = path.to_string_lossy().into_owned();
+            }
+        }
+    });
+    if let Some((color, message)) = problem {
+        note(ui, message, color);
+    }
+}
+
+fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: Rect, radius: u8, p: &Palette) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            radius + 2,
+            Stroke::new(2.0_f32, p.accent.gamma_multiply(0.6)),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+/// A segmented choice; `tooltips` is either empty or one entry per option.
+fn segmented<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    tooltips: &[&str],
+    style: Segments,
+) -> egui::Response {
+    let p = theme::palette(ui.ctx());
+    let inset = 3.0;
+    let galleys: Vec<_> = options
+        .iter()
+        .map(|(_, label)| {
+            ui.painter().layout_no_wrap(
+                label.to_string(),
+                theme::medium_font(style.font_size),
+                Color32::PLACEHOLDER,
+            )
+        })
+        .collect();
+    let segment = if style.fill {
+        (ui.available_width() - 2.0 * inset) / options.len() as f32
+    } else {
+        galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + style.height
+    };
+    let size = vec2(segment * options.len() as f32 + 2.0 * inset, style.height);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(
+        rect,
+        7,
+        p.track,
+        Stroke::new(1.0_f32, p.border),
+        StrokeKind::Inside,
+    );
+    for (index, ((option, label), galley)) in options.iter().zip(galleys).enumerate() {
+        let segment_rect = Rect::from_min_size(
+            pos2(
+                rect.left() + inset + index as f32 * segment,
+                rect.top() + inset,
+            ),
+            vec2(segment, style.height - 2.0 * inset),
+        );
+        let selected = *value == *option;
+        let mut segment_response =
+            ui.interact(segment_rect, response.id.with(index), Sense::click());
+        if let Some(tooltip) = tooltips.get(index) {
+            segment_response = segment_response.on_hover_text(*tooltip);
+        }
+        if segment_response.clicked() && !selected {
+            *value = *option;
+            response.mark_changed();
+        }
+        segment_response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, *label)
+        });
+        let hovered = segment_response.hovered();
+        let painter = ui.painter();
+        if selected {
+            let (fill, stroke) = if style.accent {
+                (p.accent_soft, Stroke::new(1.0_f32, p.accent))
+            } else {
+                (p.raised, Stroke::new(1.0_f32, p.control_border))
+            };
+            painter.rect(segment_rect, 5, fill, stroke, StrokeKind::Inside);
+        } else if hovered {
+            painter.rect_filled(segment_rect, 5, p.hover);
+        }
+        focus_ring(ui, &segment_response, segment_rect, 5, &p);
+        let color = match (selected, style.accent) {
+            (true, true) => p.accent_text,
+            (true, false) => p.text,
+            (false, _) if hovered => p.text,
+            (false, _) => p.secondary,
+        };
+        let pos = segment_rect.center() - galley.size() / 2.0;
+        painter.galley(pos, galley, color);
+    }
+    response
+}
+
+fn tab_button(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    let p = theme::palette(ui.ctx());
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        theme::medium_font(13.5),
+        Color32::PLACEHOLDER,
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 24.0, 30.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, text)
+    });
+    let painter = ui.painter();
+    let color = if selected {
+        painter.rect_filled(rect, 6, p.accent_soft);
+        p.accent_text
+    } else if response.hovered() {
+        painter.rect_filled(rect, 6, p.hover);
+        p.text
+    } else {
+        p.secondary
+    };
+    focus_ring(ui, &response, rect, 6, &p);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+    response
+}
+
+fn value_chip(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = theme::palette(ui.ctx());
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), theme::medium_font(13.5), p.accent_text);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(galley.size().x + 20.0, 26.0), Sense::hover());
+    ui.painter().rect_filled(rect, 6, p.accent_soft);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, p.accent_text);
+    response
+}
+
+fn status_icon(ui: &mut egui::Ui, tone: Tone, p: &Palette) {
+    if tone == Tone::Busy {
+        ui.add(egui::Spinner::new().size(16.0).color(p.accent_text));
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let painter = ui.painter();
+    match tone {
+        Tone::Neutral => {
+            painter.circle_filled(c, 4.0, p.muted);
+        }
+        Tone::Success => {
+            painter.circle_filled(c, 8.0, p.accent);
+            painter.line(
+                vec![c + vec2(-3.6, 0.2), c + vec2(-1.1, 2.8), c + vec2(3.8, -2.6)],
+                Stroke::new(1.8_f32, Color32::WHITE),
+            );
+        }
+        Tone::Error => {
+            painter.circle_filled(c, 8.0, p.danger);
+            painter.line_segment(
+                [c + vec2(0.0, -4.2), c + vec2(0.0, 1.0)],
+                Stroke::new(1.8_f32, p.chrome),
+            );
+            painter.circle_filled(c + vec2(0.0, 3.8), 1.1, p.chrome);
+        }
+        Tone::Busy => {}
+    }
+}
+
+fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let p = theme::palette(ui.ctx());
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.noninteractive.weak_bg_fill = p.accent;
+        widgets.inactive.weak_bg_fill = p.accent;
+        widgets.hovered.weak_bg_fill = p.accent_hover;
+        widgets.active.weak_bg_fill = p.accent_pressed;
+        for state in [
+            &mut widgets.noninteractive,
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.bg_stroke = Stroke::NONE;
+        }
+        let label = RichText::new(text)
+            .font(theme::medium_font(14.0))
+            .color(Color32::WHITE);
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(label).min_size(vec2(148.0, ACTION_HEIGHT)),
+        )
+    })
+    .inner
+}
+
+impl Studio {
+    fn header(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        centered(ui, |ui| {
+            ui.horizontal(|ui| {
+                logo(ui, p);
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(
+                        RichText::new("Eco-Connectivity")
+                            .font(theme::medium_font(16.0))
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("Landscape connectivity indicators")
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                });
+                ui.add_space(24.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (tab, label) in [(Tab::Analysis, "Analysis"), (Tab::Advanced, "Advanced")] {
+                    if tab_button(ui, self.tab == tab, label).clicked() {
+                        self.tab = tab;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let mut preference = ui.ctx().options(|o| o.theme_preference);
+                    let options = [
+                        (ThemePreference::System, "Auto"),
+                        (ThemePreference::Light, "Light"),
+                        (ThemePreference::Dark, "Dark"),
+                    ];
+                    if segmented(ui, &mut preference, &options, &[], HEADER_SEGMENTS)
+                        .on_hover_text("Appearance")
+                        .changed()
+                    {
+                        theme::apply_preference(ui.ctx(), preference);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                });
+            });
+        });
+    }
+
+    fn action_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        centered(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let run_label = if self.running.is_some() {
+                    "Running…"
+                } else {
+                    "Run analysis"
+                };
+                if primary_button(ui, run_label, self.running.is_none()).clicked() {
+                    self.start(ui.ctx());
+                }
+                let validate =
+                    egui::Button::new("Validate inputs").min_size(vec2(0.0, ACTION_HEIGHT));
+                if ui.add(validate).clicked() {
+                    match self.spec() {
+                        Ok(_) => {
+                            self.set_status(Tone::Success, "Inputs are valid for this workflow")
+                        }
+                        Err(error) => {
+                            self.set_status(Tone::Error, format!("Check inputs: {error}"))
+                        }
+                    }
+                }
+                ui.add_space(16.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    status_icon(ui, self.tone, p);
+                    let color = match self.tone {
+                        Tone::Neutral => p.secondary,
+                        Tone::Busy | Tone::Success => p.text,
+                        Tone::Error => p.danger,
+                    };
+                    ui.add(egui::Label::new(RichText::new(&self.status).color(color)).wrap());
+                    if let Some(started) = self.started {
+                        let seconds = started.elapsed().as_secs();
+                        let elapsed = format!("{}:{:02}", seconds / 60, seconds % 60);
+                        ui.label(RichText::new(elapsed).monospace().color(p.muted));
+                    }
+                });
+            });
+        });
+    }
+
+    fn analysis_tab(&mut self, ui: &mut egui::Ui, radius_reach: &str) {
+        let description = INDICATORS
+            .iter()
+            .find(|(indicator, ..)| *indicator == self.indicator)
+            .map_or("", |(_, _, description)| *description);
+        card(ui, Some(1), "Indicator", description, |ui| {
+            let options = INDICATORS.map(|(indicator, title, _)| (indicator, title));
+            let tooltips = INDICATORS.map(|(_, _, description)| description);
+            segmented(
+                ui,
+                &mut self.indicator,
+                &options,
+                &tooltips,
+                INDICATOR_SEGMENTS,
+            );
+        });
+        card(
+            ui,
+            Some(2),
+            "Input data",
+            "GeoTIFF rasters on the same grid, transform and EPSG CRS.",
+            |ui| {
+                field(ui, "Habitat condition raster", true, |ui| {
+                    path_input(ui, &mut self.habitat, "Select a GeoTIFF…", PathKind::Input);
+                });
+                field(ui, "Resistance raster", false, |ui| {
+                    path_input(
+                        ui,
+                        &mut self.resistance,
+                        "Optional · habitat condition is used when empty",
+                        PathKind::Input,
+                    );
+                })
+                .on_hover_text(
+                    "Leave resistance empty to use habitat condition for movement cost.",
+                );
+                if self.indicator == Indicator::Parc {
+                    field(ui, "Protected-area proportion raster", true, |ui| {
+                        path_input(
+                            ui,
+                            &mut self.protected_areas,
+                            "Select a GeoTIFF…",
+                            PathKind::Input,
+                        );
+                        ui.checkbox(&mut self.pa_to_pa, "Count only protected destinations");
+                    });
+                }
+                if self.indicator == Indicator::Beri {
+                    field(ui, "Current climate transgrid", true, |ui| {
+                        path_input(
+                            ui,
+                            &mut self.current_climate,
+                            "Select a GeoTIFF…",
+                            PathKind::Input,
+                        );
+                    });
+                    field(ui, "Future climate transgrids", false, |ui| {
+                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                            let width = ui.available_width()
+                                - SIDE_BUTTON_WIDTH
+                                - ui.spacing().item_spacing.x;
+                            let margin = Margin::symmetric(10, 7);
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.future_climates)
+                                    .hint_text("Optional · one future scenario per line")
+                                    .margin(margin)
+                                    .desired_rows(2)
+                                    .desired_width(width - margin.sum().x),
+                            );
+                            if side_button(ui, true, "Add files…").clicked()
+                                && let Some(paths) = rfd::FileDialog::new()
+                                    .add_filter("GeoTIFF", &["tif", "tiff"])
+                                    .pick_files()
+                            {
+                                for path in paths {
+                                    if !self.future_climates.is_empty() {
+                                        self.future_climates.push('\n');
+                                    }
+                                    self.future_climates.push_str(&path.to_string_lossy());
+                                }
+                            }
+                        });
+                    });
+                }
+            },
+        );
+        card(
+            ui,
+            Some(3),
+            "Connectivity settings",
+            "Dispersal distances and movement cost.",
+            |ui| {
+                field(ui, "Dispersal scales", false, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(text_field(&mut self.lambdas, "e.g. 2, 20, 200", LIST_WIDTH))
+                            .on_hover_text("Comma-separated dispersal scales in kilometres.");
+                        unit(ui, "km");
+                        ui.add_space(INLINE_GAP * 2.0);
+                        inline_label(ui, "Maximum traversal cost");
+                        number(
+                            ui,
+                            egui::DragValue::new(&mut self.max_cost)
+                                .speed(0.1)
+                                .range(1.0..=100.0),
+                        );
+                    });
+                });
+                if self.indicator == Indicator::ConnectedHabitat {
+                    field(ui, "Habitat output", false, |ui| {
+                        egui::ComboBox::from_id_salt("habitat-output")
+                            .width(LIST_WIDTH)
+                            .selected_text(match self.habitat_output {
+                                HabitatOutput::Connectedness => "Connectedness",
+                                HabitatOutput::ConditionTimesConnectedness => {
+                                    "Connectedness × condition"
+                                }
+                                HabitatOutput::SquareRoot => "√(connectedness × condition)",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.habitat_output,
+                                    HabitatOutput::Connectedness,
+                                    "Connectedness",
+                                );
+                                ui.selectable_value(
+                                    &mut self.habitat_output,
+                                    HabitatOutput::ConditionTimesConnectedness,
+                                    "Connectedness × condition",
+                                );
+                                ui.selectable_value(
+                                    &mut self.habitat_output,
+                                    HabitatOutput::SquareRoot,
+                                    "√(connectedness × condition)",
+                                );
+                            });
+                    });
+                }
+            },
+        );
+        card(
+            ui,
+            Some(4),
+            "Multi-resolution and spatial window",
+            "Overview levels, threads and moving-window extents.",
+            |ui| {
+                field(ui, "Multi-resolution levels", false, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(text_field(&mut self.levels, "e.g. 1, 2, 4, 8", LIST_WIDTH))
+                            .on_hover_text(
+                                "Comma-separated levels. Overviews are computed by connectivity-core; output is a standard GeoTIFF.",
+                            );
+                        ui.add_space(INLINE_GAP * 2.0);
+                        inline_label(ui, "CPU threads");
+                        ui.add(text_field(&mut self.threads, "Auto", NUMBER_WIDTH))
+                            .on_hover_text("Leave empty to use all available cores.");
+                    });
+                });
+                field(ui, "Spatial windows", false, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        segmented(
+                            ui,
+                            &mut self.square_window,
+                            &[(false, "Circular"), (true, "Square")],
+                            &[],
+                            FORM_SEGMENTS,
+                        );
+                        ui.add_space(INLINE_GAP);
+                        inline_label(ui, "Local");
+                        number(ui, egui::DragValue::new(&mut self.window_size).range(1..=99))
+                            .on_hover_text("Local window size in cells");
+                        inline_label(ui, "Outer");
+                        number(
+                            ui,
+                            egui::DragValue::new(&mut self.outer_window).range(1..=199),
+                        )
+                        .on_hover_text("Outer window size in cells");
+                        unit(ui, "cells");
+                        ui.add_space(INLINE_GAP);
+                        inline_label(ui, "Reach").on_hover_text(REACH_HELP);
+                        if radius_reach == "—" {
+                            unit(ui, "—")
+                                .on_hover_text("Choose a habitat raster to estimate the reach.");
+                        } else {
+                            value_chip(ui, &format!("{radius_reach} km")).on_hover_text(REACH_HELP);
+                        }
+                    });
+                });
+            },
+        );
+        card(
+            ui,
+            Some(5),
+            "Output",
+            "Compressed float32 GeoTIFF with NaN NoData. Existing files are never replaced.",
+            |ui| {
+                field(ui, "Output GeoTIFF", true, |ui| {
+                    path_input(ui, &mut self.output, "result.tif", PathKind::Output);
+                });
+            },
+        );
+    }
+
+    fn advanced_tab(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        card(
+            ui,
+            None,
+            "Advanced options",
+            "Settings beyond the standard workflow.",
+            |ui| {
+                note(
+                    ui,
+                    "Raster scaling and larger datasets will follow tiled processing.",
+                    p.muted,
+                );
+            },
+        );
+    }
+}
+
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        shot::hook(self, ctx);
+        self.poll_job();
+        let radius_reach = self.radius_reach_label();
+        if self.running.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        let p = theme::palette(ctx);
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.chrome)
+                    .inner_margin(Margin::symmetric(0, 9)),
+            )
+            .show(ctx, |ui| self.header(ui, &p));
+        egui::TopBottomPanel::bottom("actions")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.chrome)
+                    .inner_margin(Margin::symmetric(0, 9)),
+            )
+            .show(ctx, |ui| self.action_bar(ui, &p));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.canvas))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        centered(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = CARD_GAP;
+                            match self.tab {
+                                Tab::Analysis => self.analysis_tab(ui, &radius_reach),
+                                Tab::Advanced => self.advanced_tab(ui),
+                            }
+                        });
+                        ui.add_space(12.0);
+                    });
+            });
+    }
+}

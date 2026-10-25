@@ -1,0 +1,178 @@
+use anyhow::{Result, ensure};
+use connectivity_core::WindowMode;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HabitatOutput {
+    Connectedness,
+    ConditionTimesConnectedness,
+    #[default]
+    SquareRoot,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Indicator {
+    #[default]
+    ConnectedHabitat,
+    Parc,
+    Beri,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunSpec {
+    pub indicator: Indicator,
+    pub habitat: PathBuf,
+    pub resistance: Option<PathBuf>,
+    pub protected_areas: Option<PathBuf>,
+    pub protected_areas_scale: f32,
+    pub pa_to_pa: bool,
+    pub current_climate: Option<PathBuf>,
+    pub future_climates: Vec<PathBuf>,
+    pub output: PathBuf,
+    pub habitat_output: HabitatOutput,
+    pub levels: Vec<usize>,
+    pub lambdas_km: Vec<f32>,
+    pub max_cost: f32,
+    pub window_size: i32,
+    pub outer_window: i32,
+    pub window_mode: WindowMode,
+    pub threads: Option<usize>,
+    pub habitat_scale: f32,
+    pub resistance_scale: f32,
+}
+
+impl Default for RunSpec {
+    fn default() -> Self {
+        Self {
+            indicator: Indicator::ConnectedHabitat,
+            habitat: PathBuf::new(),
+            resistance: None,
+            protected_areas: None,
+            protected_areas_scale: 1.0,
+            pa_to_pa: false,
+            current_climate: None,
+            future_climates: Vec::new(),
+            output: PathBuf::new(),
+            habitat_output: HabitatOutput::SquareRoot,
+            levels: vec![1, 2, 4, 8, 16, 32],
+            lambdas_km: vec![2.0, 20.0, 200.0],
+            max_cost: 2.0,
+            window_size: 3,
+            outer_window: 9,
+            window_mode: WindowMode::Circular,
+            threads: None,
+            habitat_scale: 1.0,
+            resistance_scale: 1.0,
+        }
+    }
+}
+
+impl RunSpec {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.habitat.is_file(),
+            "Habitat GeoTIFF does not exist: {}",
+            self.habitat.display()
+        );
+        if let Some(path) = &self.resistance {
+            ensure!(
+                path.is_file(),
+                "Resistance GeoTIFF does not exist: {}",
+                path.display()
+            );
+        }
+        if self.indicator == Indicator::Parc {
+            ensure!(
+                self.protected_areas.as_ref().is_some_and(|p| p.is_file()),
+                "Choose a protected-area proportion GeoTIFF for PARC"
+            );
+        }
+        if self.indicator == Indicator::Beri {
+            ensure!(
+                self.current_climate.as_ref().is_some_and(|p| p.is_file()),
+                "Choose a current climate transgrid GeoTIFF for BERI"
+            );
+            for path in &self.future_climates {
+                ensure!(
+                    path.is_file(),
+                    "Future climate GeoTIFF does not exist: {}",
+                    path.display()
+                );
+            }
+        }
+        ensure!(
+            !self.output.as_os_str().is_empty(),
+            "Choose an output GeoTIFF path"
+        );
+        ensure!(
+            self.output
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")),
+            "Output must end in .tif or .tiff"
+        );
+        ensure!(
+            self.output != self.habitat
+                && self.resistance.as_ref() != Some(&self.output)
+                && self.protected_areas.as_ref() != Some(&self.output)
+                && self.current_climate.as_ref() != Some(&self.output)
+                && !self.future_climates.contains(&self.output),
+            "Output must differ from input files"
+        );
+        ensure!(
+            !self.output.exists(),
+            "Output already exists: {}",
+            self.output.display()
+        );
+        ensure!(
+            !self.levels.is_empty() && self.levels[0] == 1,
+            "Levels must begin with 1"
+        );
+        for pair in self.levels.windows(2) {
+            ensure!(
+                pair[1] == pair[0] * 2,
+                "Levels must be continuous powers of two, including 1"
+            );
+        }
+        ensure!(
+            !self.lambdas_km.is_empty()
+                && self.lambdas_km.iter().all(|v| v.is_finite() && *v > 0.0),
+            "Dispersal scales must be positive finite kilometres"
+        );
+        ensure!(
+            self.max_cost.is_finite() && self.max_cost >= 1.0,
+            "Maximum traversal cost must be finite and at least 1"
+        );
+        ensure!(
+            self.window_size > 0 && self.window_size % 2 == 1,
+            "Local window must be a positive odd number"
+        );
+        ensure!(
+            self.outer_window >= self.window_size && self.outer_window % 2 == 1,
+            "Outer window must be odd and at least the local window"
+        );
+        ensure!(
+            self.threads.is_none_or(|n| n > 0),
+            "CPU threads must be positive"
+        );
+        ensure!(
+            self.habitat_scale.is_finite() && self.habitat_scale > 0.0,
+            "Habitat scale must be positive and finite"
+        );
+        ensure!(
+            self.resistance_scale.is_finite() && self.resistance_scale > 0.0,
+            "Resistance scale must be positive and finite"
+        );
+        ensure!(
+            self.protected_areas_scale.is_finite() && self.protected_areas_scale > 0.0,
+            "Protected-area scale must be positive and finite"
+        );
+        if let Some(parent) = self.output.parent() {
+            ensure!(
+                parent.as_os_str().is_empty() || parent.is_dir(),
+                "Output directory does not exist: {}",
+                parent.display()
+            );
+        }
+        Ok(())
+    }
+}
