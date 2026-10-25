@@ -5,7 +5,6 @@ const MEDIUM_FAMILY: &str = "Roboto Medium";
 
 pub const CONTROL_HEIGHT: f32 = 30.0;
 pub const LABEL_WIDTH: f32 = 212.0;
-pub const CONTENT_WIDTH: f32 = 880.0;
 pub const PAGE_MARGIN: f32 = 24.0;
 pub const SIDE_BUTTON_WIDTH: f32 = 96.0;
 

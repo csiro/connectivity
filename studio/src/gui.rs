@@ -5,7 +5,7 @@ use eco_connectivity::{
     HabitatOutput, Indicator, RunSpec, approximate_radius_reach_km, check_memory, run,
 };
 use eframe::egui::{self, Color32, RichText};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
@@ -43,6 +43,17 @@ enum Tab {
     Advanced,
 }
 
+/// A path field that a file dialog can fill.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathField {
+    Habitat,
+    Resistance,
+    ProtectedAreas,
+    CurrentClimate,
+    FutureClimates,
+    Output,
+}
+
 struct Studio {
     tab: Tab,
     indicator: Indicator,
@@ -65,6 +76,7 @@ struct Studio {
     tone: Tone,
     started: Option<Instant>,
     running: Option<Receiver<Result<PathBuf, String>>>,
+    dialog: Option<(PathField, Receiver<Vec<PathBuf>>)>,
     reach_key: Option<(String, usize, i32)>,
     reach_label: String,
 }
@@ -94,6 +106,7 @@ impl Studio {
             tone: Tone::Neutral,
             started: None,
             running: None,
+            dialog: None,
             reach_key: None,
             reach_label: "—".into(),
         }
@@ -229,6 +242,70 @@ impl Studio {
             let _ = sender.send(result);
             repaint.request_repaint();
         });
+    }
+
+    fn path_mut(&mut self, field: PathField) -> &mut String {
+        match field {
+            PathField::Habitat => &mut self.habitat,
+            PathField::Resistance => &mut self.resistance,
+            PathField::ProtectedAreas => &mut self.protected_areas,
+            PathField::CurrentClimate => &mut self.current_climate,
+            PathField::FutureClimates => &mut self.future_climates,
+            PathField::Output => &mut self.output,
+        }
+    }
+
+    /// Shows a GeoTIFF file dialog for `field` from a worker thread. On macOS a
+    /// dialog shown inside the frame callback runs a nested event loop that
+    /// re-enters winit, which aborts the app when the dialog is resized.
+    fn browse(&mut self, ctx: &egui::Context, field: PathField) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().add_filter("GeoTIFF", &["tif", "tiff"]);
+        if field != PathField::FutureClimates
+            && let Some(directory) = Path::new(self.path_mut(field).trim())
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty() && dir.is_dir())
+        {
+            dialog = dialog.set_directory(directory);
+        }
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let paths = match field {
+                PathField::FutureClimates => dialog.pick_files().unwrap_or_default(),
+                PathField::Output => dialog.save_file().into_iter().collect(),
+                _ => dialog.pick_file().into_iter().collect(),
+            };
+            let _ = sender.send(paths);
+            repaint.request_repaint();
+        });
+        self.dialog = Some((field, receiver));
+    }
+
+    fn poll_dialog(&mut self) {
+        let Some((field, receiver)) = &self.dialog else {
+            return;
+        };
+        let field = *field;
+        let paths = match receiver.try_recv() {
+            Ok(paths) => paths,
+            Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        self.dialog = None;
+        let value = self.path_mut(field);
+        if field == PathField::FutureClimates {
+            for path in paths {
+                if !value.is_empty() {
+                    value.push('\n');
+                }
+                value.push_str(&path.to_string_lossy());
+            }
+        } else if let Some(path) = paths.into_iter().next() {
+            *value = path.to_string_lossy().into_owned();
+        }
     }
 
     fn poll_job(&mut self) {

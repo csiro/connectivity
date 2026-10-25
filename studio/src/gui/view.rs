@@ -76,10 +76,10 @@ const HEADER_SEGMENTS: Segments = Segments {
     accent: false,
 };
 
-/// Lays out `add_contents` in a centred column no wider than the page content width.
+/// Lays out `add_contents` in a centred column that fills the width inside the page margins.
 fn centered<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let available = ui.available_rect_before_wrap();
-    let width = (available.width() - 2.0 * theme::PAGE_MARGIN).clamp(0.0, theme::CONTENT_WIDTH);
+    let width = (available.width() - 2.0 * theme::PAGE_MARGIN).max(0.0);
     let left = available.left() + (available.width() - width) / 2.0;
     let rect = Rect::from_x_y_ranges(left..=left + width, available.y_range());
     ui.scope_builder(
@@ -278,7 +278,14 @@ fn tint_border(ui: &mut egui::Ui, color: Color32) {
     widgets.hovered.bg_stroke.color = color;
 }
 
-fn path_input(ui: &mut egui::Ui, value: &mut String, hint: &str, kind: PathKind) {
+/// Returns true when the enabled browse button is clicked.
+fn path_input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    kind: PathKind,
+    browse_enabled: bool,
+) -> bool {
     let p = theme::palette(ui.ctx());
     let path = Path::new(value.trim());
     let problem = match kind {
@@ -291,39 +298,26 @@ fn path_input(ui: &mut egui::Ui, value: &mut String, hint: &str, kind: PathKind)
         )),
         _ => None,
     };
-    let directory = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_dir())
-        .map(Path::to_path_buf);
-    ui.horizontal(|ui| {
-        let width = ui.available_width() - SIDE_BUTTON_WIDTH - ui.spacing().item_spacing.x;
-        ui.scope(|ui| {
-            if let Some((color, _)) = problem {
-                tint_border(ui, color);
-            }
-            ui.add(text_field(value, hint, width));
-        });
-        let label = match kind {
-            PathKind::Input => "Browse…",
-            PathKind::Output => "Save as…",
-        };
-        if side_button(ui, true, label).clicked() {
-            let mut dialog = rfd::FileDialog::new().add_filter("GeoTIFF", &["tif", "tiff"]);
-            if let Some(directory) = directory {
-                dialog = dialog.set_directory(directory);
-            }
-            let chosen = match kind {
-                PathKind::Input => dialog.pick_file(),
-                PathKind::Output => dialog.save_file(),
+    let clicked = ui
+        .horizontal(|ui| {
+            let width = ui.available_width() - SIDE_BUTTON_WIDTH - ui.spacing().item_spacing.x;
+            ui.scope(|ui| {
+                if let Some((color, _)) = problem {
+                    tint_border(ui, color);
+                }
+                ui.add(text_field(value, hint, width));
+            });
+            let label = match kind {
+                PathKind::Input => "Browse…",
+                PathKind::Output => "Save as…",
             };
-            if let Some(path) = chosen {
-                *value = path.to_string_lossy().into_owned();
-            }
-        }
-    });
+            side_button(ui, browse_enabled, label).clicked()
+        })
+        .inner;
     if let Some((color, message)) = problem {
         note(ui, message, color);
     }
+    clicked
 }
 
 fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: Rect, radius: u8, p: &Palette) {
@@ -637,6 +631,7 @@ impl Studio {
             .iter()
             .find(|(indicator, ..)| *indicator == self.indicator)
             .map_or("", |(_, _, description)| *description);
+        let can_browse = self.dialog.is_none();
         card(ui, Some(1), "Indicator", description, |ui| {
             let options = INDICATORS.map(|(indicator, title, _)| (indicator, title));
             let tooltips = INDICATORS.map(|(_, _, description)| description);
@@ -655,38 +650,55 @@ impl Studio {
             "GeoTIFF rasters on the same grid, transform and EPSG CRS.",
             |ui| {
                 field(ui, "Habitat condition raster", true, |ui| {
-                    path_input(ui, &mut self.habitat, "Select a GeoTIFF…", PathKind::Input);
+                    if path_input(
+                        ui,
+                        &mut self.habitat,
+                        "Select a GeoTIFF…",
+                        PathKind::Input,
+                        can_browse,
+                    ) {
+                        self.browse(ui.ctx(), PathField::Habitat);
+                    }
                 });
                 field(ui, "Resistance raster", false, |ui| {
-                    path_input(
+                    if path_input(
                         ui,
                         &mut self.resistance,
                         "Optional · habitat condition is used when empty",
                         PathKind::Input,
-                    );
+                        can_browse,
+                    ) {
+                        self.browse(ui.ctx(), PathField::Resistance);
+                    }
                 })
                 .on_hover_text(
                     "Leave resistance empty to use habitat condition for movement cost.",
                 );
                 if self.indicator == Indicator::Parc {
                     field(ui, "Protected-area proportion raster", true, |ui| {
-                        path_input(
+                        if path_input(
                             ui,
                             &mut self.protected_areas,
                             "Select a GeoTIFF…",
                             PathKind::Input,
-                        );
+                            can_browse,
+                        ) {
+                            self.browse(ui.ctx(), PathField::ProtectedAreas);
+                        }
                         ui.checkbox(&mut self.pa_to_pa, "Count only protected destinations");
                     });
                 }
                 if self.indicator == Indicator::Beri {
                     field(ui, "Current climate transgrid", true, |ui| {
-                        path_input(
+                        if path_input(
                             ui,
                             &mut self.current_climate,
                             "Select a GeoTIFF…",
                             PathKind::Input,
-                        );
+                            can_browse,
+                        ) {
+                            self.browse(ui.ctx(), PathField::CurrentClimate);
+                        }
                     });
                     field(ui, "Future climate transgrids", false, |ui| {
                         ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
@@ -701,17 +713,8 @@ impl Studio {
                                     .desired_rows(2)
                                     .desired_width(width - margin.sum().x),
                             );
-                            if side_button(ui, true, "Add files…").clicked()
-                                && let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("GeoTIFF", &["tif", "tiff"])
-                                    .pick_files()
-                            {
-                                for path in paths {
-                                    if !self.future_climates.is_empty() {
-                                        self.future_climates.push('\n');
-                                    }
-                                    self.future_climates.push_str(&path.to_string_lossy());
-                                }
+                            if side_button(ui, can_browse, "Add files…").clicked() {
+                                self.browse(ui.ctx(), PathField::FutureClimates);
                             }
                         });
                     });
@@ -851,7 +854,15 @@ impl Studio {
             "Compressed float32 GeoTIFF with NaN NoData. Existing files are never replaced.",
             |ui| {
                 field(ui, "Output GeoTIFF", true, |ui| {
-                    path_input(ui, &mut self.output, "result.tif", PathKind::Output);
+                    if path_input(
+                        ui,
+                        &mut self.output,
+                        "result.tif",
+                        PathKind::Output,
+                        can_browse,
+                    ) {
+                        self.browse(ui.ctx(), PathField::Output);
+                    }
                 });
             },
         );
@@ -878,6 +889,7 @@ impl Studio {
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_job();
+        self.poll_dialog();
         let radius_reach = self.radius_reach_label();
         if self.running.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
