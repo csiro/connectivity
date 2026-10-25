@@ -1,3 +1,4 @@
+mod cursor;
 mod theme;
 mod view;
 
@@ -89,6 +90,10 @@ struct Studio {
     tiled: bool,
     tile_rows: usize,
     tile_cols: usize,
+    /// Divisors that bring each raster's values into [0, 1].
+    habitat_scale: f32,
+    resistance_scale: f32,
+    protected_areas_scale: f32,
     status: String,
     tone: Tone,
     /// A layout the status suggests for a run that may not fit in memory.
@@ -130,6 +135,9 @@ impl Studio {
             tiled: false,
             tile_rows: 2,
             tile_cols: 2,
+            habitat_scale: 1.0,
+            resistance_scale: 1.0,
+            protected_areas_scale: 1.0,
             status: "Ready · Choose a habitat condition GeoTIFF".into(),
             tone: Tone::Neutral,
             suggestion: None,
@@ -244,8 +252,10 @@ impl Studio {
             },
             threads,
             pa_to_pa: self.pa_to_pa,
+            habitat_scale: self.habitat_scale,
+            resistance_scale: self.resistance_scale,
+            protected_areas_scale: self.protected_areas_scale,
             tiling: self.tiled.then(|| self.tiling()),
-            ..RunSpec::default()
         };
         spec.validate().map_err(|e| e.to_string())?;
         Ok(spec)
@@ -406,6 +416,23 @@ impl Studio {
             Err(mpsc::TryRecvError::Empty) => return,
         };
         self.dialog = None;
+        self.set_paths(field, paths);
+    }
+
+    /// Fills `field` with the GeoTIFFs among files dropped on its box.
+    fn drop_files(&mut self, field: PathField, paths: Vec<PathBuf>) {
+        let rasters: Vec<_> = paths.into_iter().filter(|path| is_geotiff(path)).collect();
+        if rasters.is_empty() {
+            return self.set_status(
+                Tone::Warning,
+                "Only GeoTIFF files (.tif or .tiff) can be dropped here",
+            );
+        }
+        self.set_paths(field, rasters);
+    }
+
+    /// The first path fills a single-path field; new paths join the future-climate list.
+    fn set_paths(&mut self, field: PathField, paths: Vec<PathBuf>) {
         if let Some(value) = self.path_mut(field) {
             if let Some(path) = paths.into_iter().next() {
                 *value = path.to_string_lossy().into_owned();
@@ -471,6 +498,14 @@ fn memory_advice(spec: &RunSpec, check: &MemoryCheck) -> (String, Option<Tiling>
         ),
         _ => (summary, None),
     }
+}
+
+fn is_geotiff(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("tif") || extension.eq_ignore_ascii_case("tiff")
+        })
 }
 
 /// Kilometres rounded for display, as a low–high range when the two differ by more than 2%.

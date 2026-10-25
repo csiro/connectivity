@@ -3,10 +3,10 @@ mod guide;
 use super::*;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    Align, Align2, FontId, Layout, Margin, Rect, Sense, Stroke, StrokeKind, ThemePreference, pos2,
-    vec2,
+    Align, Align2, FontId, Layout, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, ThemePreference,
+    pos2, vec2,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use theme::{CONTROL_HEIGHT, Palette, SIDE_BUTTON_WIDTH};
 
 const INDICATORS: [(Indicator, &str, &str); 3] = [
@@ -30,11 +30,14 @@ const INDICATORS: [(Indicator, &str, &str); 3] = [
 const ACTION_HEIGHT: f32 = 34.0;
 const NUMBER_WIDTH: f32 = 64.0;
 const LIST_WIDTH: f32 = 220.0;
-const MAX_LEVELS: u32 = 10;
+/// connectivity-core keys levels by `i32`, so the coarsest factor, 2^(count − 1), must fit one.
+const MAX_LEVELS: u32 = i32::BITS - 1;
 /// Tile rows or columns the Advanced tab offers.
 const MAX_TILES: usize = 64;
 /// Cells read per cell computed above which tiles are flagged as small for their context.
 const HIGH_READ_RATIO: f64 = 3.0;
+/// Divisors the Input scaling card accepts.
+const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.001..=1_000_000.0;
 const CARD_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 8.0;
 const INLINE_GAP: f32 = 10.0;
@@ -46,6 +49,8 @@ const SCENARIO_ROW_HEIGHT: f32 = 28.0;
 const DISPERSAL_ROW_WIDTH: f32 = 500.0;
 const SPATIAL_ROW_WIDTH: f32 = 600.0;
 
+const GEOTIFF_HINT: &str = "Select or drop a GeoTIFF…";
+
 const CONTEXT_HELP: &str = "Each tile also reads this far beyond its edges, so cells near the edges see the same neighbourhood as in a whole-raster run: (outer window + 4) × largest resolution level, as in the eco-connectivity Python package.";
 
 const REACH_HELP: &str = "Approximate one-sided reach at the raster centre: outer window × largest resolution level × base-cell size. A range shows east–west to north–south reach when the two differ.";
@@ -54,6 +59,12 @@ const REACH_HELP: &str = "Approximate one-sided reach at the raster centre: oute
 enum PathKind {
     Input,
     Output,
+}
+
+/// What a path field asks of the app this frame.
+enum PathRequest {
+    Browse,
+    Drop(Vec<PathBuf>),
 }
 
 #[derive(Clone, Copy)]
@@ -266,13 +277,28 @@ fn odd_cells(
 fn max_cost_input(ui: &mut egui::Ui, max_cost: &mut f32) {
     number(
         ui,
-        egui::DragValue::new(max_cost).speed(0.1).range(1.0..=100.0),
+        egui::DragValue::new(max_cost).speed(0.1).range(1.0..=f32::MAX),
     );
 }
 
 fn threads_input(ui: &mut egui::Ui, threads: &mut String) {
     ui.add(text_field(threads, "Auto", NUMBER_WIDTH))
         .on_hover_text("Leave empty to use all available cores.");
+}
+
+/// A divisor for a raster's values, beside the range it maps onto [0, 1].
+fn scale_input(ui: &mut egui::Ui, scale: &mut f32) {
+    ui.horizontal(|ui| {
+        number(
+            ui,
+            egui::DragValue::new(scale)
+                .range(SCALE_RANGE)
+                .max_decimals(3)
+                .update_while_editing(false),
+        )
+        .on_hover_text("Values are divided by this number; 1 leaves them unchanged.");
+        unit(ui, &format!("0–{scale} becomes 0–1"));
+    });
 }
 
 fn reach_value(ui: &mut egui::Ui, radius_reach: &str) {
@@ -289,14 +315,67 @@ fn tint_border(ui: &mut egui::Ui, color: Color32) {
     widgets.hovered.bg_stroke.color = color;
 }
 
-/// Returns true when the enabled browse button is clicked.
+/// Where files dragged in from another application are, in window points. The
+/// system pointer is read where it can be; elsewhere egui's last position is used.
+fn file_drag_pos(ctx: &egui::Context) -> Option<Pos2> {
+    let (window, native_pixels_per_point) = ctx.input(|i| {
+        let viewport = i.viewport();
+        (viewport.inner_rect, viewport.native_pixels_per_point)
+    });
+    window
+        .zip(cursor::screen_position(
+            native_pixels_per_point.unwrap_or(1.0),
+        ))
+        .map(|(window, screen)| screen / ctx.pixels_per_point() - window.min.to_vec2())
+        .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+}
+
+/// Outlines `rect` while files are dragged over the window, in the accent colour
+/// when they are over it, and returns the files dropped inside it.
+fn drop_zone(ui: &egui::Ui, rect: Rect) -> Option<Vec<PathBuf>> {
+    let (hovering, dropped) = ui.input(|i| {
+        let dropped: Vec<_> = i
+            .raw
+            .dropped_files
+            .iter()
+            .filter_map(|file| file.path.clone())
+            .collect();
+        (!i.raw.hovered_files.is_empty(), dropped)
+    });
+    if !hovering && dropped.is_empty() {
+        return None;
+    }
+    let target = ui.clip_rect().intersect(rect);
+    let over = file_drag_pos(ui.ctx()).is_some_and(|pos| target.contains(pos));
+    if hovering {
+        let p = theme::palette(ui.ctx());
+        let (fill, stroke) = if over {
+            (
+                p.accent.gamma_multiply(0.08),
+                Stroke::new(2.0_f32, p.accent),
+            )
+        } else {
+            (
+                Color32::TRANSPARENT,
+                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.5)),
+            )
+        };
+        let radius = ui.visuals().widgets.inactive.corner_radius;
+        ui.painter()
+            .rect(rect, radius, fill, stroke, StrokeKind::Inside);
+    }
+    (over && !dropped.is_empty()).then_some(dropped)
+}
+
+/// Asks to browse when the enabled button is clicked; an input also takes files
+/// dropped on its box.
 fn path_input(
     ui: &mut egui::Ui,
     value: &mut String,
     hint: &str,
     kind: PathKind,
     browse_enabled: bool,
-) -> bool {
+) -> Option<PathRequest> {
     let p = theme::palette(ui.ctx());
     let path = Path::new(value.trim());
     let problem = match kind {
@@ -314,30 +393,42 @@ fn path_input(
     // A valid path rests as its file name; editing or a problem shows the full path
     let summarize =
         problem.is_none() && path.file_name().is_some() && !ui.memory(|m| m.has_focus(id));
-    let clicked = ui
+    let (clicked, field_rect) = ui
         .horizontal(|ui| {
             let width = ui.available_width() - SIDE_BUTTON_WIDTH - ui.spacing().item_spacing.x;
-            ui.scope(|ui| {
-                if summarize {
-                    path_summary(ui, id, value, width);
-                } else {
-                    if let Some((color, _)) = problem {
-                        tint_border(ui, color);
+            let field_rect = ui
+                .scope(|ui| {
+                    if summarize {
+                        path_summary(ui, id, value, width);
+                    } else {
+                        if let Some((color, _)) = problem {
+                            tint_border(ui, color);
+                        }
+                        ui.add(text_field(value, hint, width).id(id));
                     }
-                    ui.add(text_field(value, hint, width).id(id));
-                }
-            });
+                })
+                .response
+                .rect;
             let label = match kind {
                 PathKind::Input => "Browse…",
                 PathKind::Output => "Save as…",
             };
-            side_button(ui, browse_enabled, label).clicked()
+            (side_button(ui, browse_enabled, label).clicked(), field_rect)
         })
         .inner;
+    // An output names a new file, so only inputs take dropped files
+    let dropped = match kind {
+        PathKind::Input => drop_zone(ui, field_rect),
+        PathKind::Output => None,
+    };
     if let Some((color, message)) = problem {
         note(ui, message, color);
     }
-    clicked
+    if clicked {
+        Some(PathRequest::Browse)
+    } else {
+        dropped.map(PathRequest::Drop)
+    }
 }
 
 /// A path field at rest: the file name, then its folder in muted text, with the
@@ -420,8 +511,8 @@ fn path_galley(
 }
 
 /// Future scenarios as ticked rows inside a field-styled box; more than
-/// `SCENARIO_ROWS` rows scroll.
-fn scenario_list(ui: &mut egui::Ui, scenarios: &mut Vec<FutureClimate>) {
+/// `SCENARIO_ROWS` rows scroll. Returns the files dropped on the box.
+fn scenario_list(ui: &mut egui::Ui, scenarios: &mut Vec<FutureClimate>) -> Option<Vec<PathBuf>> {
     let p = theme::palette(ui.ctx());
     let frame = egui::Frame::new()
         .fill(ui.visuals().text_edit_bg_color())
@@ -429,23 +520,23 @@ fn scenario_list(ui: &mut egui::Ui, scenarios: &mut Vec<FutureClimate>) {
         .corner_radius(ui.visuals().widgets.inactive.corner_radius)
         .inner_margin(Margin::symmetric(10, 1));
     if scenarios.is_empty() {
-        frame.show(ui, |ui| {
+        let empty = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), CONTROL_HEIGHT - 2.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("Optional · add one or more future scenarios")
+                        RichText::new("Optional · add or drop one or more future scenarios")
                             .color(ui.visuals().weak_text_color()),
                     );
                 },
             );
         });
-        return;
+        return drop_zone(ui, empty.response.rect);
     }
     let mut removed = None;
-    frame.show(ui, |ui| {
+    let list = frame.show(ui, |ui| {
         let spacing = ui.spacing_mut();
         spacing.item_spacing.y = 0.0;
         spacing.interact_size.y = SCENARIO_ROW_HEIGHT;
@@ -512,6 +603,7 @@ fn scenario_list(ui: &mut egui::Ui, scenarios: &mut Vec<FutureClimate>) {
             unit(ui, &format!("{selected} of {} selected", scenarios.len()));
         });
     }
+    drop_zone(ui, list.response.rect)
 }
 
 fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: Rect, radius: u8, p: &Palette) {
@@ -730,6 +822,24 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Respons
 }
 
 impl Studio {
+    /// A single-path field: its button opens the file dialog, and GeoTIFFs dropped on an
+    /// input's box fill it.
+    fn path_field(&mut self, ui: &mut egui::Ui, field: PathField, hint: &str, can_browse: bool) {
+        let kind = if field == PathField::Output {
+            PathKind::Output
+        } else {
+            PathKind::Input
+        };
+        let Some(value) = self.path_mut(field) else {
+            return;
+        };
+        match path_input(ui, value, hint, kind, can_browse) {
+            Some(PathRequest::Browse) => self.browse(ui.ctx(), field),
+            Some(PathRequest::Drop(paths)) => self.drop_files(field, paths),
+            None => {}
+        }
+    }
+
     fn header(&mut self, ui: &mut egui::Ui, p: &Palette) {
         centered(ui, |ui| {
             ui.horizontal(|ui| {
@@ -866,66 +976,44 @@ impl Studio {
             "GeoTIFF rasters on the same grid, transform and EPSG CRS.",
             |ui| {
                 field(ui, "Habitat condition raster", true, |ui| {
-                    if path_input(
-                        ui,
-                        &mut self.habitat,
-                        "Select a GeoTIFF…",
-                        PathKind::Input,
-                        can_browse,
-                    ) {
-                        self.browse(ui.ctx(), PathField::Habitat);
-                    }
+                    self.path_field(ui, PathField::Habitat, GEOTIFF_HINT, can_browse);
                 });
                 field(ui, "Resistance raster", false, |ui| {
-                    if path_input(
+                    self.path_field(
                         ui,
-                        &mut self.resistance,
+                        PathField::Resistance,
                         "Optional · habitat condition is used when empty",
-                        PathKind::Input,
                         can_browse,
-                    ) {
-                        self.browse(ui.ctx(), PathField::Resistance);
-                    }
+                    );
                 })
                 .on_hover_text(
                     "Leave resistance empty to use habitat condition for movement cost.",
                 );
                 if self.indicator == Indicator::Parc {
                     field(ui, "Protected-area proportion raster", true, |ui| {
-                        if path_input(
-                            ui,
-                            &mut self.protected_areas,
-                            "Select a GeoTIFF…",
-                            PathKind::Input,
-                            can_browse,
-                        ) {
-                            self.browse(ui.ctx(), PathField::ProtectedAreas);
-                        }
+                        self.path_field(ui, PathField::ProtectedAreas, GEOTIFF_HINT, can_browse);
                         ui.checkbox(&mut self.pa_to_pa, "Count only protected destinations");
                     });
                 }
                 if self.indicator == Indicator::Beri {
                     field(ui, "Current climate transgrid", true, |ui| {
-                        if path_input(
-                            ui,
-                            &mut self.current_climate,
-                            "Select a GeoTIFF…",
-                            PathKind::Input,
-                            can_browse,
-                        ) {
-                            self.browse(ui.ctx(), PathField::CurrentClimate);
-                        }
+                        self.path_field(ui, PathField::CurrentClimate, GEOTIFF_HINT, can_browse);
                     });
                     field(ui, "Future climate transgrids", false, |ui| {
                         ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                             let width = ui.available_width()
                                 - SIDE_BUTTON_WIDTH
                                 - ui.spacing().item_spacing.x;
-                            ui.vertical(|ui| {
-                                ui.set_width(width);
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                scenario_list(ui, &mut self.future_climates);
-                            });
+                            let dropped = ui
+                                .vertical(|ui| {
+                                    ui.set_width(width);
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    scenario_list(ui, &mut self.future_climates)
+                                })
+                                .inner;
+                            if let Some(paths) = dropped {
+                                self.drop_files(PathField::FutureClimates, paths);
+                            }
                             if side_button(ui, can_browse, "Add files…").clicked() {
                                 self.browse(ui.ctx(), PathField::FutureClimates);
                             }
@@ -1067,15 +1155,7 @@ impl Studio {
             "Compressed float32 GeoTIFF with NaN NoData. Existing files are never replaced.",
             |ui| {
                 field(ui, "Output GeoTIFF", true, |ui| {
-                    if path_input(
-                        ui,
-                        &mut self.output,
-                        "result.tif",
-                        PathKind::Output,
-                        can_browse,
-                    ) {
-                        self.browse(ui.ctx(), PathField::Output);
-                    }
+                    self.path_field(ui, PathField::Output, "result.tif", can_browse);
                 });
             },
         );
@@ -1176,9 +1256,24 @@ impl Studio {
             ui,
             None,
             "Input scaling",
-            "Dividing raster values into [0, 1].",
+            "Divide raster values to bring them into [0, 1].",
             |ui| {
-                note(ui, "Scaling controls will follow.", p.muted);
+                field(ui, "Habitat condition", false, |ui| {
+                    scale_input(ui, &mut self.habitat_scale);
+                });
+                field(ui, "Resistance", false, |ui| {
+                    scale_input(ui, &mut self.resistance_scale);
+                });
+                if self.indicator == Indicator::Parc {
+                    field(ui, "Protected-area proportion", false, |ui| {
+                        scale_input(ui, &mut self.protected_areas_scale);
+                    });
+                }
+                note(
+                    ui,
+                    "For example, 100 for percentages or 255 for 8-bit rasters. Habitat and protected-area values outside [0, 1] after scaling stop the run; resistance is clamped to it.",
+                    p.muted,
+                );
             },
         );
     }
@@ -1191,6 +1286,10 @@ impl eframe::App for Studio {
         let radius_reach = self.radius_reach_label();
         if self.running.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        // No pointer events arrive while files are dragged in, so redraw to follow the pointer
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            ctx.request_repaint();
         }
         let p = theme::palette(ctx);
         egui::TopBottomPanel::top("header")

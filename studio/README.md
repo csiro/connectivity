@@ -10,7 +10,9 @@ Requires Rust 1.90 or newer. From this directory:
 cargo run --release
 ```
 
-The window accepts local GeoTIFF rasters. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData. The **Guide** tab briefly explains the method, indicators, inputs and settings, following Valavi et al. (2026).
+The window accepts local GeoTIFF rasters. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. An input can also be filled by dropping a GeoTIFF from the file manager onto its box; several can be dropped onto the future climate list, and files dropped elsewhere are ignored. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData. The **Guide** tab briefly explains the method, indicators, inputs and settings, following Valavi et al. (2026).
+
+Habitat condition, resistance and protected-area proportions are expected in [0, 1]. Rasters stored on another range, such as percentages or 8-bit values, can be divided into it under **Input scaling** in the **Advanced** tab; headless runs use values as stored.
 
 The Spatial windows row shows the approximate radius reach in kilometres after a habitat raster is selected. It uses the outer window and largest resolution level; geographic rasters show an east–west to north–south range at the raster centre.
 
@@ -55,7 +57,7 @@ Peaks are the process's peak memory footprint; tile estimates are those of the p
 
 - Inputs must have the same dimensions, transform and recognized EPSG CRS. Geographic coordinates must use degrees; projected coordinates must use metres. There is no automatic reprojection or resampling.
 - Without tiles, each raster is loaded whole into memory. There is no fixed size cap: a run can use all the RAM the machine has. Memory grows with cell count and, for BERI, with bands × scenarios at 4 bytes per climate value. A run larger than free RAM will slow down as the system swaps, and the system may stop it. **Validate inputs** shows the estimated peak memory from the raster headers, and both the window and the command line warn when that estimate exceeds free RAM; the warning never stops a run. On the upsampled Tasmania runs above, estimates were 10–20% above the measured peaks. Tiles bound memory by the largest tile and its context, plus one row of results; a tile layout cannot go below that context.
-- The analysis output is a standard compressed GeoTIFF. COG conversion, input scaling controls in the GUI, run cancellation (tiles would allow stopping between them) and installer packaging remain to be developed.
+- The analysis output is a standard compressed GeoTIFF. COG conversion, run cancellation (tiles would allow stopping between them) and installer packaging remain to be developed.
 - Output paths must not already exist; the application will not replace a file.
 
 ## Verification

@@ -187,6 +187,12 @@ fn inputs(ui: &mut egui::Ui) {
                  geographic and metres when projected. They are not reprojected or resampled.",
                 theme::palette(ui.ctx()).muted,
             );
+            note(
+                ui,
+                "Rasters stored on another range, such as percentages, can be divided into \
+                 [0, 1] under Input scaling in the Advanced tab.",
+                theme::palette(ui.ctx()).muted,
+            );
         },
     );
 }
