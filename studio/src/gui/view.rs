@@ -737,9 +737,9 @@ fn value_chip(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
-/// A thin bar of the tiles a tiled run has finished.
+/// A bar of the tiles a tiled run has finished.
 fn progress_bar(ui: &mut egui::Ui, done: usize, total: usize, p: &Palette) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::hover());
     let fraction = done as f32 / total.max(1) as f32;
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -749,9 +749,9 @@ fn progress_bar(ui: &mut egui::Ui, done: usize, total: usize, p: &Palette) {
         )
     });
     let painter = ui.painter();
-    painter.rect_filled(rect, 3, p.track);
+    painter.rect_filled(rect, 6, p.track);
     let fill = Rect::from_min_size(rect.min, vec2(rect.width() * fraction, rect.height()));
-    painter.rect_filled(fill, 3, p.accent);
+    painter.rect_filled(fill, 6, p.accent);
 }
 
 fn status_icon(ui: &mut egui::Ui, tone: Tone, p: &Palette) {
