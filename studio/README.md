@@ -12,7 +12,7 @@ Requires Rust 1.90 or newer. From this directory:
 cargo run --release
 ```
 
-The window accepts local GeoTIFF rasters. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. An input can also be filled by dropping a GeoTIFF from the file manager onto its box; several can be dropped onto the future climate list, and files dropped elsewhere are ignored. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData. The **Guide** tab briefly explains the method, indicators, inputs and settings, following Valavi et al. (2026).
+The window accepts local GeoTIFF rasters. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. An input can also be filled by dropping a GeoTIFF from the file manager onto its box; several can be dropped onto the future climate list, and files dropped elsewhere are ignored. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData. The **Guide** tab briefly explains the method, indicators, inputs and settings, following [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V).
 
 Habitat condition, resistance and protected-area proportions are expected in [0, 1]. Rasters stored on another range, such as percentages or 8-bit values, can be divided into it under **Input scaling** in the **Advanced** tab; headless runs use values as stored.
 
