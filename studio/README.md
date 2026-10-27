@@ -24,6 +24,23 @@ cargo run --release -- --cli habitat.tif result.tif
 
 Headless PARC and BERI runs are also available through `--parc <habitat> <pa> <output>` and `--beri <habitat> <current-climate> [future-climate ...] <output>`.
 
+## Installers
+
+Installers are made with [cargo-packager](https://github.com/crabnebula-dev/cargo-packager), configured under `[package.metadata.packager]` in `Cargo.toml`; `cargo run` is unaffected. Install the tool once, then package from this directory:
+
+```sh
+cargo install cargo-packager --locked
+cargo packager --release
+```
+
+This builds the release binary and writes the installers to `target/dist`: an app and a `.dmg` on macOS, a `-setup.exe` on Windows, and a `.deb`, an AppImage and a pacman package on Linux. `--formats` picks among them, such as `--formats deb,appimage`. Each system packages only for itself.
+
+The **Installers** workflow in `.github/workflows` builds all three on GitHub's runners. Start it from the repository's Actions tab and download the installers from the run, or push a tag such as `v0.1.0` to attach them to a draft release. Its macOS app is universal, for Apple silicon and Intel Macs, and its Linux packages are built on Ubuntu 22.04 so they also run on older distributions.
+
+Neither installer is signed by a registered developer. The macOS app is signed ad hoc and not notarized, so macOS blocks it the first time it is opened; allow it under **System Settings → Privacy & Security → Open Anyway**. Windows SmartScreen warns about the setup program until **More info → Run anyway**. The Windows setup installs for the current user, without administrator rights.
+
+Headless commands use the installed executable: `Eco-Connectivity.app/Contents/MacOS/eco-connectivity` on macOS and `eco-connectivity` on Linux. The icons in `packaging/icons` are resized from `assets/icon.png`; the Windows build embeds `icon.ico` in the executable.
+
 ## Large rasters
 
 A run analyses the whole raster at once by default. For a raster too large for memory, choose **Tiles** in the **Advanced** tab, or put `--tiles <rows>x<cols>` before a headless command:
@@ -57,7 +74,8 @@ Peaks are the process's peak memory footprint; tile estimates are those of the p
 
 - Inputs must have the same dimensions, transform and recognized EPSG CRS. Geographic coordinates must use degrees; projected coordinates must use metres. There is no automatic reprojection or resampling.
 - Without tiles, each raster is loaded whole into memory. There is no fixed size cap: a run can use all the RAM the machine has. Memory grows with cell count and, for BERI, with bands × scenarios at 4 bytes per climate value. A run larger than free RAM will slow down as the system swaps, and the system may stop it. **Validate inputs** shows the estimated peak memory from the raster headers, and both the window and the command line warn when that estimate exceeds free RAM; the warning never stops a run. On the upsampled Tasmania runs above, estimates were 10–20% above the measured peaks. Tiles bound memory by the largest tile and its context, plus one row of results; a tile layout cannot go below that context.
-- The analysis output is a standard compressed GeoTIFF. COG conversion, run cancellation (tiles would allow stopping between them) and installer packaging remain to be developed.
+- The analysis output is a standard compressed GeoTIFF. COG conversion and run cancellation (tiles would allow stopping between them) remain to be developed.
+- Release builds on Windows have no console, so headless commands typed at a Windows command prompt print nothing.
 - Output paths must not already exist; the application will not replace a file.
 
 ## Verification

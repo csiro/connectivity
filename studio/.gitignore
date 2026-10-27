@@ -1,2 +1,5 @@
 /target/
 *.partial.tif
+*/.DS_Store
+.DS_Store
+
