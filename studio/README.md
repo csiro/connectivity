@@ -39,7 +39,7 @@ The **Installers** workflow in `.github/workflows` builds all three on GitHub's 
 
 Neither installer is signed by a registered developer. The macOS app is signed ad hoc and not notarized, so macOS blocks it the first time it is opened; allow it under **System Settings → Privacy & Security → Open Anyway**. Windows SmartScreen warns about the setup program until **More info → Run anyway**. The Windows setup installs for the current user, without administrator rights.
 
-Headless commands use the installed executable: `Eco-Connectivity.app/Contents/MacOS/eco-connectivity` on macOS and `eco-connectivity` on Linux. The icons in `packaging/icons` are resized from `assets/icon.png`; the Windows build embeds `icon.ico` in the executable.
+Headless commands use the installed executable: `Eco-Connectivity.app/Contents/MacOS/eco-connectivity` on macOS and `eco-connectivity` on Linux. `assets/icon.png` and the other icons in `packaging/icons` are resized from the 1024-pixel `packaging/icons/512x512@2x.png`; the Windows build embeds `icon.ico` in the executable.
 
 ## Large rasters
 

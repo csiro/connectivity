@@ -208,9 +208,9 @@ fn visuals(theme: Theme) -> egui::Visuals {
     v
 }
 
-pub fn configure(ctx: &egui::Context) {
+pub fn configure(ctx: &egui::Context, preference: egui::ThemePreference) {
     configure_fonts(ctx);
-    ctx.set_theme(egui::ThemePreference::System);
+    apply_preference(ctx, preference);
     ctx.set_visuals_of(Theme::Light, visuals(Theme::Light));
     ctx.set_visuals_of(Theme::Dark, visuals(Theme::Dark));
     ctx.all_styles_mut(|style| {

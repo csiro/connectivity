@@ -871,17 +871,16 @@ impl Studio {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let mut preference = ui.ctx().options(|o| o.theme_preference);
                     let options = [
                         (ThemePreference::System, "Auto"),
                         (ThemePreference::Light, "Light"),
                         (ThemePreference::Dark, "Dark"),
                     ];
-                    if segmented(ui, &mut preference, &options, &[], HEADER_SEGMENTS)
+                    if segmented(ui, &mut self.appearance, &options, &[], HEADER_SEGMENTS)
                         .on_hover_text("Appearance")
                         .changed()
                     {
-                        theme::apply_preference(ui.ctx(), preference);
+                        theme::apply_preference(ui.ctx(), self.appearance);
                     }
                     ui.add_space(6.0);
                     ui.label(
@@ -1280,6 +1279,15 @@ impl Studio {
 }
 
 impl eframe::App for Studio {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, APPEARANCE_KEY, &self.appearance);
+    }
+
+    /// Inputs, settings and tabs start from their defaults in each session.
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_job();
         self.poll_dialog();

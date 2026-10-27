@@ -21,6 +21,8 @@ pub fn launch() -> eframe::Result {
             .with_icon(icon)
             .with_inner_size([1120.0, 800.0])
             .with_min_inner_size([760.0, 580.0]),
+        // Only the appearance is kept between sessions
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -69,8 +71,13 @@ struct FutureClimate {
     selected: bool,
 }
 
+/// The storage key of the appearance chosen in the header.
+const APPEARANCE_KEY: &str = "appearance";
+
 struct Studio {
     tab: Tab,
+    /// Auto, light or dark; saved on exit and restored at start-up.
+    appearance: egui::ThemePreference,
     indicator: Indicator,
     habitat: String,
     resistance: String,
@@ -113,9 +120,14 @@ struct Studio {
 
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::configure(&cc.egui_ctx);
+        let appearance = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, APPEARANCE_KEY))
+            .unwrap_or(egui::ThemePreference::System);
+        theme::configure(&cc.egui_ctx, appearance);
         Self {
             tab: Tab::Analysis,
+            appearance,
             indicator: Indicator::ConnectedHabitat,
             habitat: String::new(),
             resistance: String::new(),
