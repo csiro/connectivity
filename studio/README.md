@@ -2,7 +2,7 @@
 
 An early desktop application for Connected Habitat, PARC-connectedness and BERI. The numerical engine is the published [`connectivity-core` 0.1.0](https://crates.io/crates/connectivity-core) dependency from crates.io. This repository contains only the desktop interface, raster preparation and GeoTIFF output code; it does not contain a copy of the core.
 
-![Eco-Connectivity desktop interface showing the Connected Habitat analysis settings](assets/screenshot.png)
+![Eco-Connectivity desktop interface showing the Connected Habitat analysis settings](assets/eco-connectivity-analysis.png)
 
 ## Run
 
@@ -41,7 +41,7 @@ The **Installers** workflow in `.github/workflows` builds all three on GitHub's 
 
 Neither installer is signed by a registered developer. The macOS app is signed ad hoc and not notarized, so macOS blocks it the first time it is opened; allow it under **System Settings → Privacy & Security → Open Anyway**. Windows SmartScreen warns about the setup program until **More info → Run anyway**. The Windows setup installs for the current user, without administrator rights.
 
-Headless commands use the installed executable: `Eco-Connectivity.app/Contents/MacOS/eco-connectivity` on macOS and `eco-connectivity` on Linux. `assets/icon.png` and the other icons in `packaging/icons` are resized from the 1024-pixel `packaging/icons/512x512@2x.png`; the Windows build embeds `icon.ico` in the executable.
+Headless commands use the installed executable: `Eco-Connectivity.app/Contents/MacOS/eco-connectivity` on macOS and `eco-connectivity` on Linux. `assets/icon.png`, the header's `assets/logo.png` and the icons in `packaging/icons` are rendered from `assets/icon.svg`; the Windows build embeds `icon.ico` in the executable.
 
 ## Large rasters
 

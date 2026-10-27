@@ -113,19 +113,10 @@ fn centered<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R)
     .inner
 }
 
-fn logo(ui: &mut egui::Ui, p: &Palette) {
+fn logo(ui: &mut egui::Ui, texture: &egui::TextureHandle) {
     let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 8, p.accent);
-    let at = |x: f32, y: f32| rect.lerp_inside(vec2(x, y));
-    let nodes = [at(0.27, 0.67), at(0.5, 0.3), at(0.74, 0.62)];
-    let link = Stroke::new(1.6_f32, Color32::from_white_alpha(160));
-    painter.line_segment([nodes[0], nodes[1]], link);
-    painter.line_segment([nodes[1], nodes[2]], link);
-    painter.line_segment([nodes[0], nodes[2]], link);
-    for (node, radius) in nodes.into_iter().zip([3.1, 4.0, 3.1]) {
-        painter.circle_filled(node, radius, Color32::WHITE);
-    }
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
 }
 
 fn card(
@@ -843,7 +834,7 @@ impl Studio {
     fn header(&mut self, ui: &mut egui::Ui, p: &Palette) {
         centered(ui, |ui| {
             ui.horizontal(|ui| {
-                logo(ui, p);
+                logo(ui, &self.logo);
                 ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;

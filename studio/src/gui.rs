@@ -32,6 +32,22 @@ pub fn launch() -> eframe::Result {
     )
 }
 
+/// The header logo: 32 points drawn from 128 pixels, so it stays sharp up to 4× display scaling.
+fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png"))
+        .expect("the bundled logo is a valid PNG");
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [logo.width as usize, logo.height as usize],
+        &logo.rgba,
+    );
+    // Mipmaps keep the fine lines smooth where the image is drawn smaller than its pixels
+    let options = egui::TextureOptions {
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+        ..egui::TextureOptions::LINEAR
+    };
+    ctx.load_texture("logo", image, options)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Neutral,
@@ -78,6 +94,7 @@ struct Studio {
     tab: Tab,
     /// Auto, light or dark; saved on exit and restored at start-up.
     appearance: egui::ThemePreference,
+    logo: egui::TextureHandle,
     indicator: Indicator,
     habitat: String,
     resistance: String,
@@ -128,6 +145,7 @@ impl Studio {
         Self {
             tab: Tab::Analysis,
             appearance,
+            logo: load_logo(&cc.egui_ctx),
             indicator: Indicator::ConnectedHabitat,
             habitat: String::new(),
             resistance: String::new(),
