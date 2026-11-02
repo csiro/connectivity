@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use terrio::raster::{CrsInfo, RasterData};
 use terrio::{
-    DataType, GeoTiffWriter, LazyRaster, Raster, RasterDataset, RasterWriteOptions, Window,
-    WindowOptions, open_raster_lazy,
+    BandLayout, DataType, FloatReadOptions, GeoTiffWriter, LazyRaster, Raster, RasterDataset,
+    RasterWriteOptions, Window, WindowOptions, open_raster_lazy,
 };
 
 #[derive(Clone)]
@@ -105,30 +105,14 @@ pub(crate) fn open_raster(path: &Path) -> Result<(LazyRaster, Grid)> {
 }
 
 pub(crate) fn read_multiband_f32(reader: &mut LazyRaster, window: Window) -> Result<Array3<f32>> {
-    let (width, height, bands) = (window.width, window.height, reader.band_count());
-    let cells = width
-        .checked_mul(height)
-        .ok_or_else(|| anyhow::anyhow!("Raster dimensions overflow"))?;
-    let mask = reader.read_mask(window, None)?;
-    let dataset = reader.read_window(window, &WindowOptions::default())?;
-    let nodata = dataset.nodata();
-    let data = &dataset.raster.data;
-    ensure!(
-        data.len() == cells * bands,
-        "Decoded climate raster has the wrong cell count"
-    );
-    let values = (0..cells * bands)
-        .map(|i| {
-            let band = i % bands;
-            let cell = i / bands;
-            let value = data.get_f64(band * cells + cell);
-            let invalid = !value.is_finite()
-                || nodata.is_some_and(|n| value == n)
-                || mask.as_ref().is_some_and(|m| m[cell] == 0);
-            if invalid { f32::NAN } else { value as f32 }
-        })
-        .collect();
-    Ok(Array3::from_shape_vec((height, width, bands), values)?)
+    // The core expects contiguous (rows, columns, bands); terrio converts directly into it.
+    let mut values = reader.read_window_array3::<f32>(
+        window,
+        &FloatReadOptions::default(),
+        BandLayout::BandsLast,
+    )?;
+    values.mapv_inplace(|v| if v.is_finite() { v } else { f32::NAN });
+    Ok(values)
 }
 
 pub(crate) fn matching_grid(name: &str, expected: &Grid, actual: &Grid) -> Result<()> {
@@ -150,35 +134,15 @@ pub(crate) fn matching_grid(name: &str, expected: &Grid, actual: &Grid) -> Resul
 }
 
 pub(crate) fn read_f32(reader: &mut LazyRaster, window: Window, scale: f32) -> Result<Array2<f32>> {
-    let (width, height) = (window.width, window.height);
-    let mask = reader.read_mask(window, None)?;
-    let dataset = reader.read_window(
+    let mut values = reader.read_window_array2::<f32>(
         window,
-        &WindowOptions {
+        &FloatReadOptions {
             bands: vec![1],
-            overview: None,
+            ..Default::default()
         },
     )?;
-    let nodata = dataset.nodata();
-    let data = &dataset.raster.data;
-    ensure!(
-        data.len() == width * height,
-        "Decoded raster has the wrong cell count"
-    );
-    let values = (0..data.len())
-        .map(|i| {
-            let value = data.get_f64(i);
-            let invalid = !value.is_finite()
-                || nodata.is_some_and(|n| (n.is_nan() && value.is_nan()) || value == n)
-                || mask.as_ref().is_some_and(|m| m[i] == 0);
-            if invalid {
-                f32::NAN
-            } else {
-                (value as f32) / scale
-            }
-        })
-        .collect();
-    Ok(Array2::from_shape_vec((height, width), values)?)
+    values.mapv_inplace(|v| if v.is_finite() { v / scale } else { f32::NAN });
+    Ok(values)
 }
 
 fn output_header(grid: &Grid) -> RasterDataset {
@@ -279,5 +243,133 @@ impl Drop for OutputWriter {
         if self.writer.take().is_some() {
             let _ = fs::remove_file(&self.partial);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use terrio::{BandMetadata, RasterConfig};
+
+    fn dataset(cols: usize, rows: usize, bands: usize, data: RasterData) -> RasterDataset {
+        let config = RasterConfig {
+            cols,
+            rows,
+            bands,
+            data_type: data.data_type(),
+            nodata: -9999.0,
+            crs: CrsInfo::from_epsg(4326),
+            ..Default::default()
+        };
+        RasterDataset::new(Raster::from_data_native(config, data).unwrap(), true)
+    }
+
+    fn tiff(dataset: &RasterDataset, mask: Option<Vec<u8>>) -> LazyRaster {
+        let options = RasterWriteOptions {
+            mask,
+            band_metadata: dataset.band_metadata.clone(),
+            ..Default::default()
+        };
+        let bytes = terrio::memory::write_raster_bytes(dataset, "input.tif", &options).unwrap();
+        LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap()
+    }
+
+    fn assert_values(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()),
+                "cell {index}: {actual} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn climate_tiff_windows_are_contiguous_rows_columns_bands() {
+        let dataset = dataset(
+            3,
+            2,
+            2,
+            RasterData::I16(vec![10, 11, -9999, 13, 14, 15, 20, -9999, 22, 23, 24, 25]),
+        );
+        let mut reader = tiff(&dataset, None);
+        let values = read_multiband_f32(&mut reader, Window::new(1, 0, 2, 2)).unwrap();
+        assert_eq!(values.dim(), (2, 2, 2));
+        assert_values(
+            values.as_slice().expect("contiguous core input"),
+            &[11.0, f32::NAN, f32::NAN, 22.0, 14.0, 24.0, 15.0, 25.0],
+        );
+    }
+
+    #[test]
+    fn single_band_tiff_applies_input_scaling_and_normalizes_invalid_values() {
+        let mut dataset = dataset(
+            4,
+            2,
+            1,
+            RasterData::F32(vec![
+                0.0,
+                25.0,
+                -9999.0,
+                50.0,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+                100.0,
+            ]),
+        );
+        // Input scaling uses values as stored, even when the TIFF declares scale/offset.
+        dataset.band_metadata = vec![BandMetadata {
+            scale: Some(2.0),
+            offset: Some(10.0),
+            ..Default::default()
+        }];
+        let mut reader = tiff(&dataset, None);
+        let values = read_f32(&mut reader, Window::full(4, 2), 100.0).unwrap();
+        assert_eq!(values.dim(), (2, 4));
+        assert_values(
+            values.as_slice().unwrap(),
+            &[0.0, 0.25, f32::NAN, 0.5, f32::NAN, f32::NAN, f32::NAN, 1.0],
+        );
+    }
+
+    #[test]
+    fn tiff_validity_mask_overrides_nodata_for_every_band() {
+        let dataset = dataset(3, 1, 2, RasterData::I16(vec![-9999, 12, 13, 21, 22, -9999]));
+        let mut reader = tiff(&dataset, Some(vec![255, 0, 255]));
+        let window = Window::full(3, 1);
+        let values = read_multiband_f32(&mut reader, window).unwrap();
+        assert_values(
+            values.as_slice().unwrap(),
+            &[-9999.0, 21.0, f32::NAN, f32::NAN, 13.0, -9999.0],
+        );
+        let values = read_f32(&mut reader, window, 1.0).unwrap();
+        assert_values(values.as_slice().unwrap(), &[-9999.0, f32::NAN, 13.0]);
+    }
+
+    #[test]
+    fn climate_reads_respect_each_bands_nodata() {
+        let mut dataset = dataset(
+            4,
+            1,
+            2,
+            RasterData::F32(vec![
+                -1.0,
+                -2.0,
+                3.0,
+                f32::INFINITY,
+                -1.0,
+                -2.0,
+                6.0,
+                f32::NAN,
+            ]),
+        );
+        dataset.band_nodata = vec![Some(-1.0), Some(-2.0)];
+        let values =
+            read_multiband_f32(&mut LazyRaster::from(dataset), Window::full(4, 1)).unwrap();
+        assert_values(
+            values.as_slice().unwrap(),
+            &[f32::NAN, -1.0, -2.0, f32::NAN, 3.0, 6.0, f32::NAN, f32::NAN],
+        );
     }
 }
