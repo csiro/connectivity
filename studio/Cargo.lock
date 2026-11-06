@@ -3352,9 +3352,9 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6c5a616de8914c5b23f3fe6117ce8c4e3fbd29806c771e5ccaece6cd9942dd4"
+checksum = "d7d1cb0f2e514b0f57efeca400be02e1e38560936040b6eb797d0f4d822e919b"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -3396,9 +3396,9 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.2.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "751cc104e6a7df577b3838a154ef8562e581fc7397dddfe56cee4756c81d5974"
+checksum = "802dbd9b5634f68f5ae1e85dfb82713bfe6f1204b6ec38bc3be5e84df90003fc"
 dependencies = [
  "geographiclib-rs",
  "rayon",

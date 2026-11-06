@@ -12,7 +12,7 @@ eframe = { version = "=0.33.3", default-features = false, features = ["default_f
 rayon = "1.11"
 rfd = "=0.15.4"
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
-terrio = { version = "=0.6.0", default-features = false, features = ["geotiff", "ndarray"] }
+terrio = { version = "=0.7.0", default-features = false, features = ["geotiff", "ndarray"] }
 wbprojection = "=0.3.3"
 
 [build-dependencies]

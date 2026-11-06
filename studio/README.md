@@ -82,7 +82,7 @@ Peaks are the process's peak memory footprint; tile estimates are those of the p
 
 ## Verification
 
-Raster windows use `terrio =0.6.0` with its `ndarray` feature. Climate windows are read directly into contiguous `(rows, columns, bands)` float32 arrays for the core; single-band inputs use `(rows, columns)` arrays. Pixel validity follows GDAL: an explicit TIFF dataset mask overrides NoData, otherwise each band's NoData is applied. Nonfinite values become NaN. Values are read as stored, then divided by the selected input scale; TIFF scale and offset metadata are not applied automatically.
+Raster windows use `terrio =0.7.0` with its `ndarray` feature. Climate windows are read directly into contiguous `(rows, columns, bands)` float32 arrays for the core; single-band inputs use `(rows, columns)` arrays. Pixel validity follows GDAL: an explicit TIFF dataset mask overrides NoData, otherwise each band's NoData is applied. Nonfinite values become NaN. Values are read as stored, then divided by the selected input scale; TIFF scale and offset metadata are not applied automatically.
 
 On the Connectivity repository's Tasmania fixtures, Connected Habitat, PARC, BERI current-only and BERI with three future climates matched the existing Python workflows **bit for bit** on every finite float32 cell, with identical NaN masks. This was checked on macOS with `connectivity-core =0.1.0` and `terrio =0.4.2` on 25 October 2026. The external fixtures stay in the Connectivity checkout and are not copied into this project.
 
