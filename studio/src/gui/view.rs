@@ -268,7 +268,9 @@ fn odd_cells(
 fn max_cost_input(ui: &mut egui::Ui, max_cost: &mut f32) {
     number(
         ui,
-        egui::DragValue::new(max_cost).speed(0.1).range(1.0..=f32::MAX),
+        egui::DragValue::new(max_cost)
+            .speed(0.1)
+            .range(1.0..=f32::MAX),
     );
 }
 
@@ -948,6 +950,7 @@ impl Studio {
             .find(|(indicator, ..)| *indicator == self.indicator)
             .map_or("", |(_, _, description)| *description);
         let can_browse = self.dialog.is_none();
+        let previous = self.indicator;
         card(ui, Some(1), "Indicator", description, |ui| {
             let options = INDICATORS.map(|(indicator, title, _)| (indicator, title));
             let tooltips = INDICATORS.map(|(_, _, description)| description);
@@ -959,6 +962,9 @@ impl Studio {
                 INDICATOR_SEGMENTS,
             );
         });
+        if self.indicator != previous {
+            self.sync_output_name();
+        }
         card(
             ui,
             Some(2),

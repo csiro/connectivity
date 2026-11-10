@@ -1,6 +1,6 @@
 //! Pre-run estimate of peak memory, compared with the RAM the system reports as free.
-//! The model follows `run`, for the whole raster or its largest tile, and the allocations of
-//! `connectivity-core` 0.1.0.
+//! The model follows `run`, for the whole raster or its largest tile, the allocations of
+//! `connectivity-core` 0.1.0, and terrio's cache of decoded chunks.
 
 use crate::geo_io::{Grid, open_raster};
 use crate::spec::{Indicator, RunSpec, Tiling};
@@ -188,11 +188,28 @@ fn layout(path: &Path) -> Result<(f64, f64)> {
     ))
 }
 
+/// Bytes terrio keeps of the inputs' decoded chunks while they are open: its cache's size
+/// (64 MiB unless `TERRIO_CACHEMAX` or `GDAL_CACHEMAX` sets another), or the inputs' decoded
+/// bytes when they are smaller.
+fn chunk_cache(headers: &Headers) -> f64 {
+    let grid = &headers.grid;
+    let per_cell = headers.habitat
+        + headers.protected_areas.unwrap_or(0.0)
+        + headers
+            .climates
+            .iter()
+            .map(|(bands, sample)| bands * sample)
+            .sum::<f64>()
+        + headers.resistance.unwrap_or(0.0);
+    let inputs = per_cell * grid.width as f64 * grid.height as f64;
+    (terrio::block_cache::max_bytes() as f64).min(inputs)
+}
+
 /// Peak bytes of a whole-raster run, in floating point so that no input size can overflow.
 fn whole_peak(spec: &RunSpec, headers: &Headers) -> f64 {
     let grid = &headers.grid;
     let window = window_peak(spec, headers, grid.height as f64, grid.width as f64);
-    (window + PROCESS) * SLACK
+    (window + chunk_cache(headers) + PROCESS) * SLACK
 }
 
 /// Peak bytes of a run over `tiles`: its largest read window, plus the values a tile row holds
@@ -213,7 +230,7 @@ fn tiled_peak(spec: &RunSpec, headers: &Headers, tiles: &[Tile]) -> f64 {
     // A tile's cropped values join its tile row's band, which waits in memory until written
     let held = 4.0 * (core as f64 + band_rows as f64 * grid.width as f64);
     let window = window_peak(spec, headers, read.height as f64, read.width as f64);
-    (window + held + PROCESS) * SLACK
+    (window + held + chunk_cache(headers) + PROCESS) * SLACK
 }
 
 /// Peak bytes of computing a window of `rows` by `cols` cells, besides the process itself.

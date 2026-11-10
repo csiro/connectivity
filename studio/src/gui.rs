@@ -152,7 +152,7 @@ impl Studio {
             protected_areas: String::new(),
             current_climate: String::new(),
             future_climates: Vec::new(),
-            output: "connected_habitat.tif".into(),
+            output: Indicator::ConnectedHabitat.default_output_name().into(),
             lambdas: "2, 20, 200".into(),
             level_count: 6,
             max_cost: 2.0,
@@ -391,6 +391,30 @@ impl Studio {
                     tiling.rows, tiling.cols
                 ),
             );
+        }
+    }
+
+    /// Swaps the output file name for the current indicator's default when the field is
+    /// empty or still holds one of the default names, keeping the chosen directory.
+    /// A name the user typed is left alone.
+    fn sync_output_name(&mut self) {
+        let new_name = self.indicator.default_output_name();
+        let current = self.output.trim();
+        if current.is_empty() {
+            self.output = new_name.to_owned();
+            return;
+        }
+        let path = Path::new(current);
+        let is_default = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                Indicator::ALL
+                    .iter()
+                    .any(|indicator| indicator.default_output_name() == name)
+            });
+        if is_default {
+            self.output = path.with_file_name(new_name).to_string_lossy().into_owned();
         }
     }
 

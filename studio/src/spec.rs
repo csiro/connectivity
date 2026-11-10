@@ -18,6 +18,19 @@ pub enum Indicator {
     Beri,
 }
 
+impl Indicator {
+    pub const ALL: [Self; 3] = [Self::ConnectedHabitat, Self::Parc, Self::Beri];
+
+    /// The output file name suggested for this indicator.
+    pub fn default_output_name(self) -> &'static str {
+        match self {
+            Self::ConnectedHabitat => "connected_habitat.tif",
+            Self::Parc => "parc.tif",
+            Self::Beri => "beri.tif",
+        }
+    }
+}
+
 /// Balanced tiles in `rows` rows of `cols` tiles, computed one at a time to bound memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tiling {
