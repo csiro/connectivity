@@ -4,8 +4,9 @@ mod theme;
 mod view;
 
 use eco_connectivity::{
-    HabitatOutput, Indicator, MemoryCheck, Progress, RunSpec, TilePreview, Tiling,
-    approximate_radius_reach_km, check_memory, preview_tiles, run_with_progress, suggest_tiling,
+    HabitatOutput, Indicator, MemoryCheck, Progress, RunLog, RunSpec, TilePreview, Tiling,
+    approximate_radius_reach_km, check_memory, is_run_log, log_path, preview_tiles, read_run_log,
+    run_with_progress, suggest_tiling, write_run_log,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::borrow::Cow;
@@ -110,8 +111,21 @@ enum PathField {
 /// What the analysis worker reports.
 enum JobEvent {
     Progress(Progress),
-    Done(Result<PathBuf, String>),
+    Done(Result<Finished, String>),
 }
+
+/// A completed run: its output, and how writing its run log went when one was asked for.
+struct Finished {
+    output: PathBuf,
+    log: Option<Result<PathBuf, String>>,
+}
+
+/// Window sizes, in cells, that the spatial-window inputs offer.
+const MAX_WINDOW: i32 = 99;
+const MAX_OUTER_WINDOW: i32 = 199;
+/// Resolution levels the levels input offers: connectivity-core keys levels by `i32`, so the
+/// coarsest factor, 2^(count − 1), must fit one.
+const MAX_LEVELS: u32 = i32::BITS - 1;
 
 /// A future climate scenario; only selected ones are run.
 struct FutureClimate {
@@ -146,6 +160,8 @@ struct Studio {
     tiled: bool,
     tile_rows: usize,
     tile_cols: usize,
+    /// Write a run log beside each output.
+    save_log: bool,
     /// Divisors that bring each raster's values into [0, 1].
     habitat_scale: f32,
     resistance_scale: f32,
@@ -197,6 +213,7 @@ impl Studio {
             tiled: false,
             tile_rows: 2,
             tile_cols: 2,
+            save_log: true,
             habitat_scale: 1.0,
             resistance_scale: 1.0,
             protected_areas_scale: 1.0,
@@ -369,12 +386,18 @@ impl Studio {
         self.started = Some(Instant::now());
         self.running = Some(receiver);
         self.progress = None;
+        let save_log = self.save_log;
         std::thread::spawn(move || {
+            let started = Instant::now();
             let result = run_with_progress(&spec, |progress| {
                 let _ = sender.send(JobEvent::Progress(progress));
                 repaint.request_repaint();
             })
-            .map(|()| spec.output.clone())
+            .map(|()| Finished {
+                output: spec.output.clone(),
+                log: save_log
+                    .then(|| write_run_log(&spec, started.elapsed()).map_err(|e| format!("{e:#}"))),
+            })
             .map_err(|e| format!("{e:#}"));
             let _ = sender.send(JobEvent::Done(result));
             repaint.request_repaint();
@@ -539,6 +562,136 @@ impl Studio {
         }
     }
 
+    /// Applies the settings of the run log at `path`, from this app or the R or Python
+    /// package. Inputs are filled only where their files exist; the output path and how the
+    /// run was carried out, its threads and tiles, are left as they are.
+    fn restore_log(&mut self, path: &Path) {
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        if self.running.is_some() {
+            return self.set_status(
+                Tone::Warning,
+                format!("{name} can be restored once the analysis finishes"),
+            );
+        }
+        let log = match read_run_log(path) {
+            Ok(log) => log,
+            Err(error) => {
+                return self
+                    .set_status(Tone::Error, format!("Could not restore {name}: {error:#}"));
+            }
+        };
+        let mut notes = self.restore_settings(&log);
+        let missing = self.restore_inputs(&log);
+        if !missing.is_empty() {
+            notes.push(format!("Not found, kept: {}", missing.join(", ")));
+        }
+        if !log.unsupported.is_empty() {
+            notes.push(format!(
+                "Not available here: {}",
+                log.unsupported.join(", ")
+            ));
+        }
+        let tone = if notes.is_empty() {
+            Tone::Success
+        } else {
+            Tone::Warning
+        };
+        let text = std::iter::once(format!("Restored settings from {name}"))
+            .chain(notes)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.set_status(tone, text);
+    }
+
+    /// Applies the log's parameters, returning notes on any the inputs cannot hold.
+    fn restore_settings(&mut self, log: &RunLog) -> Vec<String> {
+        let previous = self.indicator;
+        self.indicator = log.indicator;
+        if self.indicator != previous {
+            self.sync_output_name();
+        }
+        match log.indicator {
+            Indicator::ConnectedHabitat => self.habitat_output = log.habitat_output,
+            Indicator::Parc => {
+                self.pa_to_pa = log.pa_to_pa;
+                self.protected_areas_scale = log.protected_areas_scale;
+            }
+            Indicator::Beri => {}
+        }
+        let lambdas: Vec<_> = log.lambdas_km.iter().map(f32::to_string).collect();
+        self.lambdas = lambdas.join(", ");
+        self.max_cost = log.max_cost;
+        self.square_window = log.window_mode == connectivity_core::WindowMode::Square;
+        self.habitat_scale = log.habitat_scale;
+        self.resistance_scale = log.resistance_scale;
+        // The inputs clamp to what they offer, so a value beyond that is kept out and named
+        let mut notes = Vec::new();
+        match u32::try_from(log.levels.len()) {
+            Ok(count) if count <= MAX_LEVELS => self.level_count = count,
+            _ => notes.push(format!(
+                "{} levels exceed the {MAX_LEVELS} offered, kept {}",
+                log.levels.len(),
+                self.level_count
+            )),
+        }
+        if log.window_size <= MAX_WINDOW && log.outer_window <= MAX_OUTER_WINDOW {
+            (self.window_size, self.outer_window) = (log.window_size, log.outer_window);
+        } else {
+            notes.push(format!(
+                "Windows of {} and {} cells exceed the {MAX_WINDOW} and {MAX_OUTER_WINDOW} offered, kept {} and {}",
+                log.window_size, log.outer_window, self.window_size, self.outer_window
+            ));
+        }
+        notes
+    }
+
+    /// Fills the inputs the log's indicator uses with its files that exist, returning the
+    /// names of those that do not. A log without resistance clears it, as its run used none.
+    fn restore_inputs(&mut self, log: &RunLog) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        let mut fill = |field: &mut String, path: &Option<PathBuf>, name| match path {
+            Some(path) if path.is_file() => *field = path_text(path),
+            Some(_) => missing.push(name),
+            None => {}
+        };
+        fill(&mut self.habitat, &log.habitat, "habitat condition");
+        if log.resistance.is_none() {
+            self.resistance.clear();
+        }
+        fill(&mut self.resistance, &log.resistance, "resistance");
+        if log.indicator == Indicator::Parc {
+            fill(
+                &mut self.protected_areas,
+                &log.protected_areas,
+                "protected areas",
+            );
+        }
+        if log.indicator == Indicator::Beri {
+            fill(
+                &mut self.current_climate,
+                &log.current_climate,
+                "current climate",
+            );
+            // The scenarios are one input: replaced together, or kept when any is missing
+            if log.future_climates.iter().all(|path| path.is_file()) {
+                self.future_climates = log
+                    .future_climates
+                    .iter()
+                    .map(|path| FutureClimate {
+                        path: PathBuf::from(path_text(path)),
+                        selected: true,
+                    })
+                    .collect();
+            } else {
+                missing.push("future climates");
+            }
+        }
+        missing
+    }
+
     fn poll_job(&mut self) {
         while let Some(receiver) = &self.running {
             let event = match receiver.try_recv() {
@@ -556,8 +709,18 @@ impl Studio {
                 JobEvent::Done(result) => result,
             };
             match result {
-                Ok(path) => {
-                    self.set_status(Tone::Success, format!("Completed · {}", path.display()))
+                Ok(Finished { output, log }) => {
+                    let done = format!("Completed · {}", output.display());
+                    match log {
+                        Some(Err(error)) => self.set_status(
+                            Tone::Warning,
+                            format!("{done} · Run log not saved: {error}"),
+                        ),
+                        Some(Ok(_)) => {
+                            self.set_status(Tone::Success, format!("{done} · Run log saved"))
+                        }
+                        None => self.set_status(Tone::Success, done),
+                    }
                 }
                 Err(error) => self.set_status(Tone::Error, format!("Analysis failed: {error}")),
             }

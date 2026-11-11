@@ -316,6 +316,32 @@ fn tiles(ui: &mut egui::Ui) {
     );
 }
 
+fn run_logs(ui: &mut egui::Ui) {
+    card(
+        ui,
+        None,
+        "Run logs",
+        "A record of the settings behind each output.",
+        |ui| {
+            ui.spacing_mut().item_spacing.y = ENTRY_GAP;
+            paragraph(
+                ui,
+                "After each run, a .toml file named after the output records the indicator, \
+                 settings, inputs and output. It can be turned off in the Advanced tab.",
+            );
+            entry(ui, "Restoring", |ui| {
+                paragraph(
+                    ui,
+                    "Drop a run log anywhere on the window to restore its settings and the \
+                     inputs whose files still exist. The output path, threads and tiles are left \
+                     as they are. Logs written by the connectivity R and Python packages restore \
+                     the same way.",
+                );
+            });
+        },
+    );
+}
+
 fn reference(ui: &mut egui::Ui) {
     card(ui, None, "Reference", "Cite the method as:", |ui| {
         paragraph(
@@ -338,5 +364,6 @@ pub(super) fn show(ui: &mut egui::Ui) {
     inputs(ui);
     settings(ui);
     tiles(ui);
+    run_logs(ui);
     reference(ui);
 }

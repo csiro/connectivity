@@ -4,6 +4,7 @@ mod gui;
 
 use eco_connectivity::{
     Indicator, Progress, RunSpec, Tiling, check_memory, run_with_progress, suggest_tiling,
+    write_run_log,
 };
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -132,4 +133,9 @@ fn main() {
         std::process::exit(1);
     }
     println!("Wrote {}", spec.output.display());
+    // A missing run log is reported, but the analysis itself succeeded
+    match write_run_log(&spec, started.elapsed()) {
+        Ok(log) => println!("Wrote {}", log.display()),
+        Err(error) => eprintln!("Warning: run log not saved: {error:#}"),
+    }
 }

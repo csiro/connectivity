@@ -30,8 +30,6 @@ const INDICATORS: [(Indicator, &str, &str); 3] = [
 const ACTION_HEIGHT: f32 = 34.0;
 const NUMBER_WIDTH: f32 = 64.0;
 const LIST_WIDTH: f32 = 220.0;
-/// connectivity-core keys levels by `i32`, so the coarsest factor, 2^(count − 1), must fit one.
-const MAX_LEVELS: u32 = i32::BITS - 1;
 /// Tile rows or columns the Advanced tab offers.
 const MAX_TILES: usize = 64;
 /// Cells read per cell computed above which tiles are flagged as small for their context.
@@ -326,14 +324,22 @@ fn file_drag_pos(ctx: &egui::Context) -> Option<Pos2> {
 /// Outlines `rect` while files are dragged over the window, in the accent colour
 /// when they are over it, and returns the files dropped inside it.
 fn drop_zone(ui: &egui::Ui, rect: Rect) -> Option<Vec<PathBuf>> {
+    // Run logs restore settings wherever they are dropped, so the boxes neither light up for
+    // them nor take them
     let (hovering, dropped) = ui.input(|i| {
         let dropped: Vec<_> = i
             .raw
             .dropped_files
             .iter()
             .filter_map(|file| file.path.clone())
+            .filter(|path| !is_run_log(path))
             .collect();
-        (!i.raw.hovered_files.is_empty(), dropped)
+        let hovering = i
+            .raw
+            .hovered_files
+            .iter()
+            .any(|file| !file.path.as_deref().is_some_and(is_run_log));
+        (hovering, dropped)
     });
     if !hovering && dropped.is_empty() {
         return None;
@@ -358,6 +364,35 @@ fn drop_zone(ui: &egui::Ui, rect: Rect) -> Option<Vec<PathBuf>> {
             .rect(rect, radius, fill, stroke, StrokeKind::Inside);
     }
     (over && !dropped.is_empty()).then_some(dropped)
+}
+
+/// Covers the window while a run log is dragged over it, saying what dropping it does.
+fn log_drop_overlay(ctx: &egui::Context, p: &Palette) {
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("run-log-drop"));
+    let painter = ctx.layer_painter(layer);
+    let rect = ctx.content_rect();
+    painter.rect_filled(rect, 0, p.canvas.gamma_multiply(0.9));
+    painter.rect(
+        rect.shrink(12.0),
+        10,
+        p.accent.gamma_multiply(0.08),
+        Stroke::new(2.0_f32, p.accent),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center() - vec2(0.0, 12.0),
+        Align2::CENTER_CENTER,
+        "Drop the run log to restore its settings",
+        theme::medium_font(17.0),
+        p.accent_text,
+    );
+    painter.text(
+        rect.center() + vec2(0.0, 14.0),
+        Align2::CENTER_CENTER,
+        "Inputs that still exist are filled too; the output path is kept.",
+        FontId::proportional(13.0),
+        p.secondary,
+    );
 }
 
 /// Asks to browse when the enabled button is clicked; an input also takes files
@@ -1123,14 +1158,18 @@ impl Studio {
                         );
                         ui.add_space(INLINE_GAP);
                         inline_label(ui, "Local");
-                        odd_cells(ui, &mut self.window_size, 1..=99)
+                        odd_cells(ui, &mut self.window_size, 1..=MAX_WINDOW)
                             .on_hover_text("Local window size in cells; odd numbers only");
                         self.outer_window = self.outer_window.max(self.window_size);
                         inline_label(ui, "Outer");
-                        odd_cells(ui, &mut self.outer_window, self.window_size..=199)
-                            .on_hover_text(
-                                "Outer window size in cells; odd and at least the local window",
-                            );
+                        odd_cells(
+                            ui,
+                            &mut self.outer_window,
+                            self.window_size..=MAX_OUTER_WINDOW,
+                        )
+                        .on_hover_text(
+                            "Outer window size in cells; odd and at least the local window",
+                        );
                         unit(ui, "cells");
                         if inline {
                             ui.add_space(INLINE_GAP);
@@ -1275,6 +1314,36 @@ impl Studio {
                 );
             },
         );
+        card(
+            ui,
+            None,
+            "Run log",
+            "A text record of the settings behind each output.",
+            |ui| {
+                field(ui, "Run log", false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.save_log, "Save run log")
+                            .on_hover_text("Write a .toml file beside each output");
+                        if self.save_log {
+                            let output = self.output.trim();
+                            let output = if output.is_empty() {
+                                "result.tif"
+                            } else {
+                                output
+                            };
+                            if let Some(name) = log_path(Path::new(output)).file_name() {
+                                unit(ui, &format!("as {}", composed(&name.to_string_lossy())));
+                            }
+                        }
+                    });
+                });
+                note(
+                    ui,
+                    "The log records the indicator, settings, inputs and output of a finished run. Drop a run log anywhere on this window to restore its settings and the inputs that still exist; logs written by the connectivity R and Python packages restore too.",
+                    p.muted,
+                );
+            },
+        );
     }
 }
 
@@ -1291,6 +1360,17 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_job();
         self.poll_dialog();
+        // A run log dropped anywhere restores its settings; GeoTIFFs go to the box they land on
+        let dropped_log = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .find(|path| is_run_log(path))
+        });
+        if let Some(path) = dropped_log {
+            self.restore_log(&path);
+        }
         let radius_reach = self.radius_reach_label();
         if self.running.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
@@ -1332,5 +1412,14 @@ impl eframe::App for Studio {
                         ui.add_space(12.0);
                     });
             });
+        let log_hovered = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .any(|file| file.path.as_deref().is_some_and(is_run_log))
+        });
+        if log_hovered {
+            log_drop_overlay(ctx, &p);
+        }
     }
 }

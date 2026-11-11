@@ -1,6 +1,6 @@
 # Eco-Connectivity
 
-An early desktop application for Connected Habitat, PARC-connectedness and BERI. The numerical engine is the published [`connectivity-core` 0.1.0](https://crates.io/crates/connectivity-core) dependency from crates.io. This repository contains only the desktop interface, raster preparation and GeoTIFF output code; it does not contain a copy of the core.
+An early desktop application for Connected Habitat, PARC-connectedness and BERI. The numerical engine is the published [`connectivity-core` 0.2.0](https://crates.io/crates/connectivity-core) dependency from crates.io. This repository contains only the desktop interface, raster preparation and GeoTIFF output code; it does not contain a copy of the core.
 
 ![Eco-Connectivity desktop interface showing the Connected Habitat analysis settings](assets/eco-connectivity-analysis.png)
 
@@ -12,7 +12,7 @@ Requires Rust 1.90 or newer. From this directory:
 cargo run --release
 ```
 
-The window accepts local GeoTIFF rasters. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. An input can also be filled by dropping a GeoTIFF from the file manager onto its box; several can be dropped onto the future climate list, and files dropped elsewhere are ignored. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData. The **Guide** tab briefly explains the method, indicators, inputs and settings, following [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V).
+The window accepts local GeoTIFF rasters. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. An input can also be filled by dropping a GeoTIFF from the file manager onto its box; several can be dropped onto the future climate list, and other files dropped elsewhere are ignored, except run logs. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData. The **Guide** tab briefly explains the method, indicators, inputs and settings, following [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V).
 
 Habitat condition, resistance and protected-area proportions are expected in [0, 1]. Rasters stored on another range, such as percentages or 8-bit values, can be divided into it under **Input scaling** in the **Advanced** tab; headless runs use values as stored.
 
@@ -25,6 +25,12 @@ cargo run --release -- --cli habitat.tif result.tif
 ```
 
 Headless PARC and BERI runs are also available through `--parc <habitat> <pa> <output>` and `--beri <habitat> <current-climate> [future-climate ...] <output>`.
+
+## Run logs
+
+Each finished run writes a run log beside its output, `result.tif` getting `result.toml`: a small TOML text file of the indicator, settings, inputs and output. It can be turned off under **Run log** in the **Advanced** tab; headless runs always write one. Dropping a run log anywhere on the window restores its settings and the inputs whose files still exist. The output path, threads and tiles are kept, and settings the app does not support, such as a band or polygon mask, are named in the status line.
+
+The format is shared with the connectivity R and Python packages, so their logs restore here too. It is described in [RUN_LOG.md](RUN_LOG.md).
 
 ## Installers
 
@@ -84,7 +90,7 @@ Peaks are the process's peak memory footprint; tile estimates are those of the p
 
 Raster windows use `terrio =0.8.0` with its `ndarray` feature. Climate windows are read directly into contiguous `(rows, columns, bands)` float32 arrays for the core; single-band inputs use `(rows, columns)` arrays. Pixel validity follows GDAL: an explicit TIFF dataset mask overrides NoData, otherwise each band's NoData is applied. Nonfinite values become NaN. Values are read as stored, then divided by the selected input scale; TIFF scale and offset metadata are not applied automatically.
 
-On the Connectivity repository's Tasmania fixtures, Connected Habitat, PARC, BERI current-only and BERI with three future climates matched the existing Python workflows **bit for bit** on every finite float32 cell, with identical NaN masks. This was checked on macOS with `connectivity-core =0.1.0` and `terrio =0.4.2` on 25 October 2026. The external fixtures stay in the Connectivity checkout and are not copied into this project.
+On the Connectivity repository's Tasmania fixtures, Connected Habitat, PARC, BERI current-only and BERI with three future climates matched the existing Python workflows **bit for bit** on every finite float32 cell, with identical NaN masks. This was checked on macOS with `connectivity-core =0.1.0` and `terrio =0.4.2` on 25 October 2026. `connectivity-core =0.2.0`, which only adds up-front input checks, wrote byte-identical GeoTIFFs to 0.1.0 for Connected Habitat, PARC and BERI with two future climates in 2 × 2 tiles on 11 November 2026. The external fixtures stay in the Connectivity checkout and are not copied into this project.
 
 On the same fixtures, tiled runs matched whole-raster runs bit for bit, with identical NaN masks, for Connected Habitat, PARC, PARC counting only protected destinations, BERI with and without future climates, and a resistance surface, in layouts from 1 × 1 to 4 × 4 and with default and short windows. Tile breaks match the Python package's `_balanced_breaks` given exact valid-cell costs, and read windows match its `read_raster`. On the six-times upsampled rasters, about 20 of 10.9 million cells differed from the whole-raster run in the last bit of their float32 value, at most 9 × 10⁻⁸, away from tile edges, most likely because each tile's coordinates are computed from its own origin, as in the Python package. Checked on 26 October 2026.
 
