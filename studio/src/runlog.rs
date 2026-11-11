@@ -1,5 +1,6 @@
 //! Run logs: a text record, beside each output, of the settings that produced it. The format
-//! is shared with the connectivity R and Python packages and described in `RUN_LOG.md`.
+//! is shared with the connectivity R and Python packages and described in `docs/RUN_LOG.md`
+//! of the connectivity repository.
 
 use crate::spec::{HabitatOutput, Indicator, RunSpec};
 use anyhow::{Context, Result, bail, ensure};

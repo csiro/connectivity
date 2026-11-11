@@ -30,7 +30,7 @@ Headless PARC and BERI runs are also available through `--parc <habitat> <pa> <o
 
 Each finished run writes a run log beside its output, `result.tif` getting `result.toml`: a small TOML text file of the indicator, settings, inputs and output. It can be turned off under **Run log** in the **Advanced** tab; headless runs always write one. Dropping a run log anywhere on the window restores its settings and the inputs whose files still exist. The output path, threads and tiles are kept, and settings the app does not support, such as a band or polygon mask, are named in the status line.
 
-The format is shared with the connectivity R and Python packages, so their logs restore here too. It is described in [RUN_LOG.md](RUN_LOG.md).
+The format is shared with the connectivity R and Python packages, so their logs restore here too. It is described in `docs/RUN_LOG.md` of the [connectivity repository](https://github.com/csiro/connectivity).
 
 ## Installers
 
