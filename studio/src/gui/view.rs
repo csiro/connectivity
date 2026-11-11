@@ -204,7 +204,7 @@ fn field(
 }
 
 fn note(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.label(RichText::new(text).size(12.5).color(color));
+    ui.label(RichText::new(composed(text)).size(12.5).color(color));
 }
 
 /// `width` is the outer width, including the text margin.
@@ -432,7 +432,7 @@ fn path_summary(ui: &mut egui::Ui, id: egui::Id, value: &str, width: f32) {
     let (_, rect) = ui.allocate_space(vec2(width, CONTROL_HEIGHT));
     let response = ui
         .interact(rect, id, Sense::click())
-        .on_hover_text(value.trim())
+        .on_hover_text(composed(value.trim()))
         .on_hover_cursor(egui::CursorIcon::Text);
     let visuals = ui.style().interact(&response);
     ui.painter().rect(
@@ -471,13 +471,15 @@ fn path_galley(
 ) -> std::sync::Arc<egui::Galley> {
     let p = theme::palette(ui.ctx());
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = composed(&name);
     let folder = path.parent().unwrap_or(Path::new(""));
     let layout = |folder: &str| {
+        let folder = composed(folder);
         let mut job = LayoutJob::default();
         let font = egui::TextStyle::Body.resolve(ui.style());
         job.append(&name, 0.0, TextFormat::simple(font, name_color));
         job.append(
-            folder,
+            &folder,
             10.0,
             TextFormat::simple(FontId::proportional(13.0), p.muted),
         );
@@ -565,6 +567,7 @@ fn scenario_list(ui: &mut egui::Ui, scenarios: &mut Vec<FutureClimate>) -> Optio
                         } else {
                             format!("File not found: {}", scenario.path.display())
                         };
+                        let tip = composed(&tip).into_owned();
                         ui.checkbox(&mut scenario.selected, galley)
                             .on_hover_text(tip);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

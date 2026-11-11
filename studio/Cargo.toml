@@ -1,18 +1,21 @@
 [package]
 name = "eco-connectivity"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Connected Habitat, PARC-connectedness and BERI for GeoTIFF rasters"
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1.0"
 connectivity-core = "=0.1.0"
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+memmap2 = "0.9"
 rayon = "1.11"
 rfd = "=0.15.4"
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 terrio = { version = "=0.8.0", default-features = false, features = ["geotiff", "ndarray"] }
+unicode-normalization = "0.1"
 wbprojection = "=0.3.3"
 
 [build-dependencies]

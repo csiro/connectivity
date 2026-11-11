@@ -1,4 +1,5 @@
 mod cursor;
+mod fonts;
 mod theme;
 mod view;
 
@@ -7,9 +8,40 @@ use eco_connectivity::{
     approximate_radius_reach_km, check_memory, preview_tiles, run_with_progress, suggest_tiling,
 };
 use eframe::egui::{self, Color32, RichText};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
+
+/// `text` with decomposed characters composed (NFC). macOS often stores file
+/// names decomposed, which egui, drawing one character at a time, shows as
+/// loose Hangul jamo or as accents beside their letters.
+fn composed(text: &str) -> Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+    if unicode_normalization::is_nfc(text) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfc().collect())
+    }
+}
+
+/// `path` as text for a field, composed when the composed form names the same
+/// file or folder, as on macOS, whose file systems treat the forms as equal.
+fn path_text(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    match composed(&raw) {
+        Cow::Owned(text) => {
+            let candidate = Path::new(&text);
+            let same = if path.exists() {
+                candidate.exists()
+            } else {
+                candidate.parent().is_some_and(|parent| parent.is_dir())
+            };
+            if same { text } else { raw.into_owned() }
+        }
+        Cow::Borrowed(_) => raw.into_owned(),
+    }
+}
 
 pub fn launch() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
@@ -185,7 +217,7 @@ impl Studio {
 
     fn set_status(&mut self, tone: Tone, text: impl Into<String>) {
         self.tone = tone;
-        self.status = text.into();
+        self.status = composed(&text.into()).into_owned();
         self.suggestion = None;
     }
 
@@ -489,7 +521,7 @@ impl Studio {
     fn set_paths(&mut self, field: PathField, paths: Vec<PathBuf>) {
         if let Some(value) = self.path_mut(field) {
             if let Some(path) = paths.into_iter().next() {
-                *value = path.to_string_lossy().into_owned();
+                *value = path_text(&path);
             }
         } else {
             for path in paths {

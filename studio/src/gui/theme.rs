@@ -26,6 +26,15 @@ fn configure_fonts(ctx: &egui::Context) {
             "../../assets/fonts/Roboto-Medium.ttf"
         ))),
     );
+    let fallbacks = super::fonts::system_fallbacks();
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        if let Some(names) = fonts.families.get_mut(&family) {
+            names.extend(fallbacks.iter().map(|(name, _)| name.clone()));
+        }
+    }
+    for (name, data) in fallbacks {
+        fonts.font_data.insert(name, Arc::new(data));
+    }
     let proportional = fonts
         .families
         .get_mut(&FontFamily::Proportional)
