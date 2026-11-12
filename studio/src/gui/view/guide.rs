@@ -155,6 +155,12 @@ fn inputs(ui: &mut egui::Ui) {
                      sets the habitat value of each cell and, without a resistance raster, the \
                      cost of moving through it.",
                 );
+                paragraph(
+                    ui,
+                    "A raster with several bands, such as a condition time series, is analysed \
+                     one band at a time, chosen under its path. Protected-area and resistance \
+                     rasters must have one band, used with whichever band is chosen.",
+                );
             });
             entry(ui, "Resistance raster", |ui| {
                 paragraph(

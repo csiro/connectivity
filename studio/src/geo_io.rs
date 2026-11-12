@@ -17,18 +17,69 @@ pub(crate) struct Grid {
     pub crs: CrsInfo,
 }
 
-pub(crate) fn open_single_band(path: &Path) -> Result<(LazyRaster, Grid)> {
+/// One band of a raster: the one a run reads.
+pub(crate) struct BandReader {
+    pub reader: LazyRaster,
+    /// Numbered from 1, as in GDAL.
+    pub band: usize,
+}
+
+impl BandReader {
+    pub fn read(&mut self, window: Window, scale: f32) -> Result<Array2<f32>> {
+        read_f32(&mut self.reader, window, self.band, scale)
+    }
+}
+
+/// Opens the habitat raster at `path` to read `band`, which a multi-band raster needs; without
+/// one, the raster must have one band.
+pub(crate) fn open_band(path: &Path, band: Option<usize>) -> Result<(BandReader, Grid)> {
     let (reader, grid) = open_raster(path)?;
+    let band = select_band(path, reader.band_count(), band)?;
+    Ok((BandReader { reader, band }, grid))
+}
+
+/// Opens another single-band input at `path`, such as protected areas or resistance, which are
+/// read at their one band whichever habitat band is chosen.
+pub(crate) fn open_single_band(path: &Path) -> Result<(BandReader, Grid)> {
+    let (reader, grid) = open_raster(path)?;
+    let count = reader.band_count();
     ensure!(
-        reader.band_count() == 1,
-        "{} must have one band",
+        count == 1,
+        "{} must have one band, not {count}",
         path.display()
     );
-    Ok((reader, grid))
+    Ok((BandReader { reader, band: 1 }, grid))
+}
+
+fn select_band(path: &Path, count: usize, band: Option<usize>) -> Result<usize> {
+    let display = path.display();
+    let Some(band) = band else {
+        ensure!(
+            count == 1,
+            "{display} has {count} bands; choose the band to analyse"
+        );
+        return Ok(1);
+    };
+    ensure!(band >= 1, "Bands are numbered from 1");
+    ensure!(
+        band <= count,
+        "{display} has no band {band}; it has {}",
+        bands(count)
+    );
+    Ok(band)
+}
+
+/// "1 band" or "`count` bands".
+pub(crate) fn bands(count: usize) -> String {
+    if count == 1 {
+        "1 band".to_owned()
+    } else {
+        format!("{count} bands")
+    }
 }
 
 pub(crate) fn cell_size_km_at_center(path: &Path) -> Result<(f64, f64)> {
-    let (_, grid) = open_single_band(path)?;
+    let (_, grid) = open_raster(path)?;
     let (x_size, y_size) = (grid.transform[1].abs(), grid.transform[5].abs());
     if grid.is_geo {
         let center_latitude = grid.transform[3] + grid.transform[5] * grid.height as f64 / 2.0;
@@ -133,11 +184,17 @@ pub(crate) fn matching_grid(name: &str, expected: &Grid, actual: &Grid) -> Resul
     Ok(())
 }
 
-pub(crate) fn read_f32(reader: &mut LazyRaster, window: Window, scale: f32) -> Result<Array2<f32>> {
+/// Band `band` of `window`, divided by `scale`, NaN where invalid.
+pub(crate) fn read_f32(
+    reader: &mut LazyRaster,
+    window: Window,
+    band: usize,
+    scale: f32,
+) -> Result<Array2<f32>> {
     let mut values = reader.read_window_array2::<f32>(
         window,
         &FloatReadOptions {
-            bands: vec![1],
+            bands: vec![band],
             ..Default::default()
         },
     )?;
@@ -325,7 +382,7 @@ mod tests {
             ..Default::default()
         }];
         let mut reader = tiff(&dataset, None);
-        let values = read_f32(&mut reader, Window::full(4, 2), 100.0).unwrap();
+        let values = read_f32(&mut reader, Window::full(4, 2), 1, 100.0).unwrap();
         assert_eq!(values.dim(), (2, 4));
         assert_values(
             values.as_slice().unwrap(),
@@ -343,8 +400,10 @@ mod tests {
             values.as_slice().unwrap(),
             &[-9999.0, 21.0, f32::NAN, f32::NAN, 13.0, -9999.0],
         );
-        let values = read_f32(&mut reader, window, 1.0).unwrap();
+        let values = read_f32(&mut reader, window, 1, 1.0).unwrap();
         assert_values(values.as_slice().unwrap(), &[-9999.0, f32::NAN, 13.0]);
+        let values = read_f32(&mut reader, window, 2, 1.0).unwrap();
+        assert_values(values.as_slice().unwrap(), &[21.0, f32::NAN, -9999.0]);
     }
 
     #[test]

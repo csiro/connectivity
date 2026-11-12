@@ -37,6 +37,7 @@ enum Mode {
 /// Settings given as options, applied over the defaults or a run log's.
 #[derive(Default)]
 struct Options {
+    band: Option<usize>,
     levels: Option<Vec<usize>>,
     lambdas_km: Option<Vec<f32>>,
     max_cost: Option<f32>,
@@ -83,6 +84,8 @@ The protected areas of --parc are a GeoTIFF of proportions or a polygon file
 given with it replace the log's. Options may come before or after the files.
 
 Options:
+  --band <n>                Band of a multi-band habitat raster, numbered from 1;
+                            protected areas and resistance must have one band
   --levels <n | 1,2,4,…>    Resolution levels: how many, or the levels [default: {levels}]
   --lambdas <km,…>          Dispersal scales in kilometres [default: {lambdas}]
   --max-cost <cost>         Maximum traversal cost, at least 1 [default: {max_cost}]
@@ -246,6 +249,13 @@ impl Options {
             .ok_or_else(|| format!("{name} needs a value in plain text"))?
             .trim();
         match name {
+            "--band" => {
+                let band: usize = number(name, text)?;
+                if band == 0 {
+                    return Err("--band is numbered from 1".into());
+                }
+                self.band = Some(band);
+            }
             "--levels" => self.levels = Some(levels(text)?),
             "--lambdas" => self.lambdas_km = Some(list(name, text)?),
             "--max-cost" => self.max_cost = Some(number(name, text)?),
@@ -285,6 +295,9 @@ impl Options {
             if let Some(value) = value {
                 *target = value;
             }
+        }
+        if self.band.is_some() {
+            spec.band = self.band;
         }
         replace(&mut spec.levels, self.levels);
         replace(&mut spec.lambdas_km, self.lambdas_km);
@@ -448,6 +461,10 @@ mod tests {
         let parc = spec("--parc h.tif pa.tif o.tif --pa-to-pa --pa-scale 100");
         assert!(parc.pa_to_pa);
         assert_eq!(parc.protected_areas_scale, 100.0);
+        assert_eq!(spec("--cli h.tif o.tif --band 5").band, Some(5));
+        assert_eq!(spec("--cli h.tif o.tif").band, None);
+        assert!(error("--cli h.tif o.tif --band 0").contains("numbered from 1"));
+        assert!(error("--cli h.tif o.tif --band two").contains("needs a number"));
         // After --, every argument is a file
         assert_eq!(spec("--cli -- -h.tif o.tif").habitat, Path::new("-h.tif"));
     }

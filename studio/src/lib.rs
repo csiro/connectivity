@@ -20,7 +20,8 @@ use anyhow::{Context, Result, bail, ensure};
 use connectivity_core::ndarray::{Array2, s};
 use connectivity_core::{Config, Inputs, connectivity, level_transforms};
 use geo_io::{
-    Grid, OutputWriter, matching_grid, open_raster, open_single_band, read_f32, read_multiband_f32,
+    BandReader, Grid, OutputWriter, matching_grid, open_band, open_raster, open_single_band,
+    read_multiband_f32,
 };
 use polygons::Coverage;
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -48,6 +49,21 @@ pub fn approximate_radius_reach_km(
     Ok(reaches)
 }
 
+/// The bands of the raster at `path`, in order, each with its description when the file gives
+/// one, from its header.
+pub fn band_names(path: &Path) -> Result<Vec<Option<String>>> {
+    let (reader, _) = open_raster(path)?;
+    let metadata = reader.band_metadata();
+    Ok((0..reader.band_count())
+        .map(|index| {
+            metadata
+                .get(index)
+                .and_then(|band| band.description.clone())
+                .filter(|description| !description.trim().is_empty())
+        })
+        .collect())
+}
+
 /// Context and read cost of a tile layout, from the habitat raster's header. Equal tiles stand
 /// in for balanced ones, whose context is the same.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,7 +84,7 @@ pub fn preview_tiles(
     max_level: usize,
     outer_window: i32,
 ) -> Result<TilePreview> {
-    let (_, grid) = open_single_band(habitat)?;
+    let (_, grid) = open_raster(habitat)?;
     let tiles = tiles::uniform(&grid, tiling.rows, tiling.cols, max_level)?;
     let (mut rows, mut cols, mut read_cells) = (0, 0, 0.0);
     for tile in &tiles {
@@ -177,21 +193,21 @@ pub fn run_with_progress(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> 
 /// The run's inputs, open and checked against the habitat grid.
 struct Sources {
     grid: Grid,
-    habitat: LazyRaster,
+    habitat: BandReader,
     protected_areas: Option<ProtectedAreas>,
     climates: Vec<LazyRaster>,
-    resistance: Option<LazyRaster>,
+    resistance: Option<BandReader>,
 }
 
 /// Protected areas as a raster of proportions, or as polygons whose cell coverage gives them.
 enum ProtectedAreas {
-    Raster(LazyRaster),
+    Raster(BandReader),
     Polygons(Coverage),
 }
 
 impl Sources {
     fn open(spec: &RunSpec, progress: &mut impl FnMut(Progress)) -> Result<Self> {
-        let (habitat, grid) = open_single_band(&spec.habitat)?;
+        let (habitat, grid) = open_band(&spec.habitat, spec.band)?;
         // Memory is bounded only by the machine; the core indexes rows and columns as i32.
         ensure!(
             i32::try_from(grid.width).is_ok() && i32::try_from(grid.height).is_ok(),
@@ -267,7 +283,7 @@ fn compute(
     read: Window,
     core: Window,
 ) -> Result<Option<(Array2<f32>, usize)>> {
-    let mut condition = read_f32(&mut sources.habitat, read, spec.habitat_scale)?;
+    let mut condition = sources.habitat.read(read, spec.habitat_scale)?;
     for &value in condition.iter().filter(|v| v.is_finite()) {
         ensure!(
             (0.0..=1.0).contains(&value),
@@ -277,7 +293,7 @@ fn compute(
     let mut protected = None;
     if let Some(source) = &mut sources.protected_areas {
         let pa = match source {
-            ProtectedAreas::Raster(reader) => read_f32(reader, read, spec.protected_areas_scale)?,
+            ProtectedAreas::Raster(reader) => reader.read(read, spec.protected_areas_scale)?,
             // Coverage is a proportion already, so it is not scaled
             ProtectedAreas::Polygons(coverage) => pool.install(|| coverage.read(read)),
         };
@@ -326,7 +342,7 @@ fn compute(
 
     let mut fallback = 0usize;
     let traversal = if let Some(reader) = &mut sources.resistance {
-        let values = read_f32(reader, read, spec.resistance_scale)?;
+        let values = reader.read(read, spec.resistance_scale)?;
         Some(Array2::from_shape_fn(condition.dim(), |index| {
             let habitat = condition[index];
             if !habitat.is_finite() {
@@ -392,5 +408,136 @@ fn warn_fallback(cells: usize) {
         eprintln!(
             "Warning: {cells} cells lack resistance; using habitat condition for traversal there"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use terrio::raster::{CrsInfo, RasterData};
+    use terrio::{DataType, Raster, RasterConfig, RasterDataset, WindowOptions};
+
+    const ROWS: usize = 24;
+    const COLS: usize = 32;
+
+    /// Writes `bands` band-major planes as a float32 GeoTIFF in EPSG:3857.
+    fn write_tiff(path: &Path, bands: &[Vec<f32>]) {
+        let config = RasterConfig {
+            cols: COLS,
+            rows: ROWS,
+            bands: bands.len(),
+            x_min: 500_000.0,
+            y_min: 6_000_000.0 - 100.0 * ROWS as f64,
+            cell_size: 100.0,
+            cell_size_y: Some(100.0),
+            nodata: f64::NAN,
+            data_type: DataType::F32,
+            crs: CrsInfo::from_epsg(3857),
+            ..Default::default()
+        };
+        let raster = Raster::from_data_native(config, RasterData::F32(bands.concat())).unwrap();
+        terrio::write_raster_dataset(
+            &RasterDataset::new(raster, true),
+            &path.to_string_lossy(),
+            &Default::default(),
+        )
+        .unwrap();
+    }
+
+    /// A band of values in [0, 1] that differs with `seed`, with a few NaN cells.
+    fn plane(seed: usize) -> Vec<f32> {
+        (0..ROWS * COLS)
+            .map(|i| {
+                if (i + seed).is_multiple_of(37) {
+                    f32::NAN
+                } else {
+                    ((i * (seed + 3) + 7 * seed) % 19) as f32 / 18.0
+                }
+            })
+            .collect()
+    }
+
+    fn bits(path: &Path) -> Vec<u32> {
+        let (mut reader, _) = open_raster(path).unwrap();
+        let raster = reader
+            .read_window(Window::full(COLS, ROWS), &WindowOptions::default())
+            .unwrap();
+        let data = &raster.raster.data;
+        (0..data.len())
+            .map(|i| {
+                let v = data.get_f64(i) as f32;
+                if v.is_nan() { u32::MAX } else { v.to_bits() }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_band_of_a_series_matches_that_band_on_its_own() {
+        let directory =
+            std::env::temp_dir().join(format!("eco-connectivity-bands-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = |name: &str| directory.join(name);
+        let series: Vec<_> = (0..3).map(plane).collect();
+        let resistance: Vec<_> = (3..6).map(plane).collect();
+        write_tiff(&file("series.tif"), &series);
+        write_tiff(&file("band2.tif"), &series[1..2]);
+        write_tiff(&file("resistance.tif"), &resistance);
+        write_tiff(&file("resistance2.tif"), &resistance[1..2]);
+        let pa: Vec<f32> = plane(9)
+            .iter()
+            .map(|v| if *v > 0.5 { *v } else { 0.0 })
+            .collect();
+        write_tiff(&file("pa.tif"), &[pa]);
+
+        let base = |habitat: &str, band, resistance: &str, output: &str| RunSpec {
+            indicator: Indicator::Parc,
+            habitat: file(habitat),
+            band,
+            resistance: Some(file(resistance)),
+            protected_areas: Some(file("pa.tif")),
+            output: file(output),
+            levels: vec![1, 2, 4],
+            lambdas_km: vec![0.5, 2.0],
+            outer_window: 5,
+            threads: Some(2),
+            ..RunSpec::default()
+        };
+        // Band 2 of the series, with single-band resistance and protected areas
+        let chosen = base("series.tif", Some(2), "resistance2.tif", "chosen.tif");
+        run(&chosen).unwrap();
+        let alone = base("band2.tif", None, "resistance2.tif", "alone.tif");
+        run(&alone).unwrap();
+        assert_eq!(bits(&chosen.output), bits(&alone.output));
+        let tiled = RunSpec {
+            output: file("tiled.tif"),
+            tiling: Some(Tiling { rows: 2, cols: 2 }),
+            ..chosen.clone()
+        };
+        run(&tiled).unwrap();
+        assert_eq!(bits(&tiled.output), bits(&chosen.output));
+
+        let error = |spec: RunSpec| run(&spec).unwrap_err().to_string();
+        let message = error(base("series.tif", None, "resistance2.tif", "a.tif"));
+        assert!(
+            message.contains("has 3 bands; choose the band"),
+            "{message}"
+        );
+        let message = error(base("series.tif", Some(4), "resistance2.tif", "b.tif"));
+        assert!(
+            message.contains("has no band 4; it has 3 bands"),
+            "{message}"
+        );
+        // Resistance has one band whichever habitat band is chosen
+        let message = error(base("series.tif", Some(2), "resistance.tif", "c.tif"));
+        assert!(message.contains("must have one band, not 3"), "{message}");
+        // A single-band habitat raster has only band 1
+        run(&base("band2.tif", Some(1), "resistance2.tif", "d.tif")).unwrap();
+        let message = error(base("band2.tif", Some(2), "resistance2.tif", "e.tif"));
+        assert!(
+            message.contains("has no band 2; it has 1 band"),
+            "{message}"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -26,7 +26,7 @@ cargo run --release -- --cli habitat.tif result.tif
 
 Headless PARC and BERI runs are also available through `--parc <habitat> <protected-areas> <output>`, where the protected areas are a GeoTIFF or a polygon file, and `--beri <habitat> <current-climate> [future-climate ...] <output>`.
 
-Options, before or after the files, set what the window's Analysis and Advanced tabs hold, and the others keep their defaults: `--levels`, `--lambdas`, `--max-cost`, `--window`, `--outer-window`, `--window-mode`, `--resistance`, `--habitat-output`, `--pa-to-pa`, the input scales, `--threads` and `--tiles`. `--levels` takes a number of levels, `6` for 1 to 32, or the levels themselves. `--help` lists the options with their defaults:
+Options, before or after the files, set what the window's Analysis and Advanced tabs hold, and the others keep their defaults: `--band`, `--levels`, `--lambdas`, `--max-cost`, `--window`, `--outer-window`, `--window-mode`, `--resistance`, `--habitat-output`, `--pa-to-pa`, the input scales, `--threads` and `--tiles`. `--levels` takes a number of levels, `6` for 1 to 32, or the levels themselves. `--help` lists the options with their defaults:
 
 ```sh
 cargo run --release -- --parc habitat.tif reserves.gpkg parc.tif --levels 5 --lambdas 2,20 --resistance resistance.tif --pa-to-pa
@@ -34,7 +34,7 @@ cargo run --release -- --parc habitat.tif reserves.gpkg parc.tif --levels 5 --la
 
 ## Run logs
 
-Each finished run writes a run log beside its output, `result.tif` getting `result.toml`: a small TOML text file of the indicator, settings, inputs and output. It can be turned off under **Run log** in the **Advanced** tab; headless runs always write one. Dropping a run log anywhere on the window restores its settings and the inputs whose files still exist. The output path, threads and tiles are kept, and settings the app does not support, such as a band or polygon mask, are named in the status line.
+Each finished run writes a run log beside its output, `result.tif` getting `result.toml`: a small TOML text file of the indicator, settings, inputs and output. It can be turned off under **Run log** in the **Advanced** tab; headless runs always write one. Dropping a run log anywhere on the window restores its settings and the inputs whose files still exist. The output path, threads and tiles are kept, and settings the app does not support, such as a polygon mask, are named in the status line.
 
 On the command line, `--log <run.toml> <output.tif>` repeats the run a log records, with its settings and inputs, into a new output. Options given with it replace the log's settings, such as `--threads 8` or `--tiles 2x2`; threads and tiles are never taken from the log, as the window does not restore them either. Settings the app does not support are named in a warning, and the run goes without them. On the Tasmania fixtures, a PARC run repeated from its log was byte-identical to the original; give a tiled run's `--tiles` again to repeat it exactly, as tiled values can differ from whole-raster ones in the last bit:
 
@@ -43,6 +43,10 @@ cargo run --release -- --log results/parc.toml results/parc_again.tif --threads 
 ```
 
 The format is shared with the connectivity R and Python packages, so their logs restore here too. It is described in `docs/RUN_LOG.md` of the [connectivity repository](https://github.com/csiro/connectivity).
+
+## Multi-band habitat rasters
+
+A habitat condition raster with several bands, such as a condition time series, is analysed one band at a time, as with the R and Python packages' `band` argument. When one is chosen, a **Band** list appears under its path, naming each band by its number and description, and `--band <n>` chooses one on the command line; bands are numbered from 1, as in GDAL. Without a band, a multi-band habitat raster stops the run. Protected-area and resistance rasters must have one band, which is used with whichever habitat band is chosen; unlike the R and Python packages, the app does not read them at the same band. The run log records `band`, which restores in the window and with `--log`. A chosen band gave the same values, bit for bit, as that band saved as a raster of its own, whole and in tiles.
 
 ## Protected-area polygons
 

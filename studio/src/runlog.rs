@@ -104,6 +104,9 @@ pub fn format_run_log(spec: &RunSpec, created: SystemTime, elapsed: Duration) ->
     if spec.resistance.is_some() {
         log.entry("resistance_scale", spec.resistance_scale);
     }
+    if let Some(band) = spec.band {
+        log.entry("band", band);
+    }
 
     log.table("inputs");
     log.entry("condition", path_text(&spec.habitat));
@@ -153,12 +156,14 @@ pub struct RunLog {
     pub habitat_scale: f32,
     pub protected_areas_scale: f32,
     pub resistance_scale: f32,
+    /// The habitat raster's band, numbered from 1, when the run chose one.
+    pub band: Option<usize>,
     pub habitat: Option<PathBuf>,
     pub resistance: Option<PathBuf>,
     pub protected_areas: Option<PathBuf>,
     pub current_climate: Option<PathBuf>,
     pub future_climates: Vec<PathBuf>,
-    /// Settings of the log that the app cannot apply, such as a band or polygon mask.
+    /// Settings of the log that the app cannot apply, such as a polygon mask.
     pub unsupported: Vec<&'static str>,
 }
 
@@ -176,6 +181,7 @@ impl RunLog {
         Ok(RunSpec {
             indicator: self.indicator,
             habitat,
+            band: self.band,
             resistance: self.resistance.clone(),
             protected_areas: self.protected_areas.clone().filter(|_| parc),
             protected_areas_scale: self.protected_areas_scale,
@@ -285,10 +291,16 @@ pub fn parse_run_log(text: &str) -> Result<RunLog> {
             .transpose()
     };
 
+    let band = parameters
+        .get("band")
+        .map(|value| {
+            usize::try_from(integer(value, "band")?)
+                .ok()
+                .filter(|band| *band > 0)
+                .context("band must be numbered from 1")
+        })
+        .transpose()?;
     let mut unsupported = Vec::new();
-    if parameters.get("band").is_some() {
-        unsupported.push("band");
-    }
     if inputs.get("polygon_mask").is_some() {
         unsupported.push("polygon mask");
     }
@@ -313,6 +325,7 @@ pub fn parse_run_log(text: &str) -> Result<RunLog> {
         habitat_scale: scale("condition_scale")?,
         protected_areas_scale: scale("protected_areas_scale")?,
         resistance_scale: scale("resistance_scale")?,
+        band,
         habitat: path("condition")?,
         resistance: path("resistance")?,
         protected_areas: path("protected_areas")?,
@@ -643,6 +656,33 @@ tiles = [2, 2]
     }
 
     #[test]
+    fn a_chosen_band_is_logged_and_restored() {
+        let spec = RunSpec {
+            habitat: "series.tif".into(),
+            band: Some(4),
+            resistance: Some("r.tif".into()),
+            output: "c.tif".into(),
+            ..RunSpec::default()
+        };
+        let text = format_run_log(&spec, at(0), Duration::ZERO);
+        assert!(text.contains("resistance_scale = 1\nband = 4\n"), "{text}");
+        let log = parse_run_log(&text).unwrap();
+        assert_eq!(log.band, Some(4));
+        assert!(log.unsupported.is_empty());
+        assert_eq!(log.spec("again.tif".into()).unwrap().band, Some(4));
+        let without = format_run_log(&RunSpec { band: None, ..spec }, at(0), Duration::ZERO);
+        assert!(!without.contains("band ="));
+        assert_eq!(parse_run_log(&without).unwrap().band, None);
+        let zero = text.replace("band = 4", "band = 0");
+        assert!(
+            parse_run_log(&zero)
+                .unwrap_err()
+                .to_string()
+                .contains("numbered from 1")
+        );
+    }
+
+    #[test]
     fn polygon_protected_areas_are_logged_unscaled() {
         let spec = RunSpec {
             indicator: Indicator::Parc,
@@ -703,7 +743,8 @@ threads = 4
         assert_eq!(log.habitat, Some(PathBuf::from("<in memory>")));
         assert_eq!(log.protected_areas, Some(PathBuf::from("C:\\data\\pa.tif")));
         assert_eq!(log.resistance, None);
-        assert_eq!(log.unsupported, vec!["band", "polygon mask"]);
+        assert_eq!(log.band, Some(3));
+        assert_eq!(log.unsupported, vec!["polygon mask"]);
     }
 
     #[test]

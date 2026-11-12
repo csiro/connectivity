@@ -2,11 +2,11 @@
 //! ported from `make_tiles(balanced=True)` and `read_raster` of the eco-connectivity Python
 //! package.
 
-use crate::geo_io::{Grid, read_f32};
+use crate::geo_io::{BandReader, Grid};
 use anyhow::{Result, bail, ensure};
 use connectivity_core::ndarray::{Array2, Axis, s};
 use std::ops::Range;
-use terrio::{LazyRaster, Window};
+use terrio::Window;
 
 /// Python's default `io_weight`: a read cost per pixel, so mostly empty blocks still count.
 const IO_WEIGHT: f64 = 0.1;
@@ -87,7 +87,7 @@ pub(crate) fn uniform(grid: &Grid, rows: usize, cols: usize, align: usize) -> Re
 ///
 /// Reading the habitat raster also checks its range, so a bad value fails before any tile runs.
 pub(crate) fn balanced(
-    habitat: &mut LazyRaster,
+    habitat: &mut BandReader,
     grid: &Grid,
     rows: usize,
     cols: usize,
@@ -102,7 +102,7 @@ pub(crate) fn balanced(
 /// Python's block costs, `area * (valid fraction + IO_WEIGHT)` for each block of `align`
 /// pixels, from the valid cells of one pass over the habitat raster.
 fn block_costs(
-    habitat: &mut LazyRaster,
+    habitat: &mut BandReader,
     grid: &Grid,
     align: usize,
     scale: f32,
@@ -113,7 +113,7 @@ fn block_costs(
     let mut valid = false;
     for top in (0..height).step_by(strip) {
         let window = Window::new(0, top, width, strip.min(height - top));
-        let values = read_f32(habitat, window, scale)?;
+        let values = habitat.read(window, scale)?;
         for ((row, col), &value) in values.indexed_iter() {
             if value.is_finite() {
                 ensure!(
@@ -363,7 +363,7 @@ mod tests {
             return;
         };
         let path = std::path::Path::new(&data_dir).join("site_condition.tif");
-        let (mut habitat, grid) = crate::geo_io::open_single_band(&path).unwrap();
+        let (mut habitat, grid) = crate::geo_io::open_band(&path, None).unwrap();
         let cases: [(usize, usize, usize, &[usize], &[&[usize]]); 5] = [
             (32, 2, 2, &[0, 288, 516], &[&[0, 320, 588], &[0, 352, 588]]),
             (

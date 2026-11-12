@@ -872,6 +872,42 @@ impl Studio {
         }
     }
 
+    /// The band of a multi-band habitat raster, shown only for one.
+    fn band_selector(&mut self, ui: &mut egui::Ui) {
+        let Some(bands) = self.habitat_bands().map(<[_]>::to_vec) else {
+            return;
+        };
+        if bands.len() < 2 {
+            return;
+        }
+        let label = |band: usize| match &bands[band - 1] {
+            Some(name) => format!("{band} · {name}"),
+            None => band.to_string(),
+        };
+        let mut chosen = self.chosen_band().filter(|band| *band <= bands.len());
+        let previous = chosen;
+        ui.horizontal(|ui| {
+            unit(ui, "Band");
+            egui::ComboBox::from_id_salt("habitat_band")
+                .selected_text(chosen.map_or_else(|| "Choose a band".to_owned(), label))
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    for band in 1..=bands.len() {
+                        ui.selectable_value(&mut chosen, Some(band), label(band));
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "The band to analyse. Protected-area and resistance rasters must have one \
+                     band, used with whichever band is chosen.",
+                );
+            unit(ui, &format!("of {}", bands.len()));
+        });
+        if chosen != previous {
+            self.band = chosen.map(|band| (self.habitat.trim().to_owned(), band));
+        }
+    }
+
     fn header(&mut self, ui: &mut egui::Ui, p: &Palette) {
         centered(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1016,6 +1052,7 @@ impl Studio {
             |ui| {
                 field(ui, "Habitat condition raster", true, |ui| {
                     self.path_field(ui, PathField::Habitat, GEOTIFF_HINT, can_browse);
+                    self.band_selector(ui);
                 });
                 field(ui, "Resistance raster", false, |ui| {
                     self.path_field(

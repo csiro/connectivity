@@ -5,8 +5,9 @@ mod view;
 
 use eco_connectivity_studio::{
     HabitatOutput, Indicator, MemoryCheck, POLYGON_EXTENSIONS, Progress, RunLog, RunSpec,
-    TilePreview, Tiling, approximate_radius_reach_km, check_memory, is_polygon_file, is_run_log,
-    log_path, preview_tiles, read_run_log, run_with_progress, suggest_tiling, write_run_log,
+    TilePreview, Tiling, approximate_radius_reach_km, band_names, check_memory, is_polygon_file,
+    is_run_log, log_path, preview_tiles, read_run_log, run_with_progress, suggest_tiling,
+    write_run_log,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::borrow::Cow;
@@ -143,6 +144,8 @@ struct Studio {
     logo: egui::TextureHandle,
     indicator: Indicator,
     habitat: String,
+    /// The band chosen for a multi-band habitat raster, with the path it was chosen for.
+    band: Option<(String, usize)>,
     resistance: String,
     protected_areas: String,
     current_climate: String,
@@ -181,6 +184,8 @@ struct Studio {
     reach_label: String,
     tile_key: Option<(String, Tiling, usize, i32)>,
     tile_preview: Result<TilePreview, String>,
+    /// The habitat raster's bands, read from its header, for the path they belong to.
+    bands: Option<(String, Vec<Option<String>>)>,
 }
 
 impl Studio {
@@ -196,6 +201,7 @@ impl Studio {
             logo: load_logo(&cc.egui_ctx),
             indicator: Indicator::ConnectedHabitat,
             habitat: String::new(),
+            band: None,
             resistance: String::new(),
             protected_areas: String::new(),
             current_climate: String::new(),
@@ -229,6 +235,7 @@ impl Studio {
             reach_label: "—".into(),
             tile_key: None,
             tile_preview: Err(String::new()),
+            bands: None,
         }
     }
 
@@ -302,9 +309,20 @@ impl Studio {
                     .map_err(|_| "CPU threads must be a positive integer".to_string())?,
             )
         };
+        let band = self.chosen_band();
+        if band.is_none()
+            && let Ok(bands) = band_names(Path::new(self.habitat.trim()))
+            && bands.len() > 1
+        {
+            return Err(format!(
+                "The habitat raster has {} bands; choose the band to analyse",
+                bands.len()
+            ));
+        }
         let spec = RunSpec {
             indicator: self.indicator,
             habitat: PathBuf::from(self.habitat.trim()),
+            band,
             resistance: (!self.resistance.trim().is_empty())
                 .then(|| PathBuf::from(self.resistance.trim())),
             protected_areas: (!self.protected_areas.trim().is_empty())
@@ -577,6 +595,29 @@ impl Studio {
         self.set_paths(field, accepted);
     }
 
+    /// The band chosen for the habitat raster now in its field.
+    fn chosen_band(&self) -> Option<usize> {
+        self.band
+            .as_ref()
+            .filter(|(path, _)| path == self.habitat.trim())
+            .map(|(_, band)| *band)
+    }
+
+    /// The habitat raster's bands, read again only when its path changes; `None` when it
+    /// cannot be read.
+    fn habitat_bands(&mut self) -> Option<&[Option<String>]> {
+        let path = self.habitat.trim();
+        if self.bands.as_ref().is_none_or(|(key, _)| key != path) {
+            let bands = if path.is_empty() {
+                Vec::new()
+            } else {
+                band_names(Path::new(path)).unwrap_or_default()
+            };
+            self.bands = Some((path.to_owned(), bands));
+        }
+        self.bands.as_ref().map(|(_, bands)| bands.as_slice())
+    }
+
     /// Whether protected areas are given as polygons, whose coverage is not scaled.
     fn protected_areas_are_polygons(&self) -> bool {
         is_polygon_file(Path::new(self.protected_areas.trim()))
@@ -700,6 +741,7 @@ impl Studio {
             None => {}
         };
         fill(&mut self.habitat, &log.habitat, "habitat condition");
+        self.band = log.band.map(|band| (self.habitat.trim().to_owned(), band));
         if log.resistance.is_none() {
             self.resistance.clear();
         }

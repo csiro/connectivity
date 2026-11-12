@@ -481,7 +481,7 @@ fn clamp_to_usize(v: f64, max: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geo_io::open_single_band;
+    use crate::geo_io::open_raster;
     use crate::spec::{Indicator, RunSpec, Tiling};
     use connectivity_core::ndarray::{ArrayView2, s};
     use std::path::PathBuf;
@@ -810,7 +810,7 @@ mod tests {
     }
 
     fn values(path: &Path) -> Array2<f32> {
-        let (mut reader, grid) = open_single_band(path).unwrap();
+        let (mut reader, grid) = open_raster(path).unwrap();
         let raster = reader
             .read_window(
                 Window::full(grid.width, grid.height),
@@ -853,7 +853,7 @@ mod tests {
                 vec![cells(-4.0, 40.0, 6.5, 52.0)],
             ],
         );
-        let (_, grid) = open_single_band(&habitat).unwrap();
+        let (_, grid) = open_raster(&habitat).unwrap();
         let coverage = Coverage::load(&polygons, &grid).unwrap();
         let raster = files.path("pa.tif");
         let proportions = coverage.read(Window::full(cols, rows));

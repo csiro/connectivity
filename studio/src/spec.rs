@@ -42,6 +42,9 @@ pub struct Tiling {
 pub struct RunSpec {
     pub indicator: Indicator,
     pub habitat: PathBuf,
+    /// The habitat raster's band to analyse, numbered from 1; `None` requires a single-band
+    /// habitat raster. Protected-area and resistance rasters always have one band.
+    pub band: Option<usize>,
     pub resistance: Option<PathBuf>,
     /// A GeoTIFF of protected proportions, or a polygon file ([`crate::is_polygon_file`])
     /// whose coverage of each cell gives them.
@@ -71,6 +74,7 @@ impl Default for RunSpec {
         Self {
             indicator: Indicator::ConnectedHabitat,
             habitat: PathBuf::new(),
+            band: None,
             resistance: None,
             protected_areas: None,
             protected_areas_scale: 1.0,
@@ -126,6 +130,10 @@ impl RunSpec {
                 );
             }
         }
+        ensure!(
+            self.band.is_none_or(|band| band > 0),
+            "Bands are numbered from 1"
+        );
         ensure!(
             !self.output.as_os_str().is_empty(),
             "Choose an output GeoTIFF path"
