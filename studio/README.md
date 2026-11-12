@@ -2,7 +2,7 @@
 
 An early desktop application for Connected Habitat, PARC-connectedness and BERI. The numerical engine is the published [`connectivity-core` 0.2.0](https://crates.io/crates/connectivity-core) dependency from crates.io. This repository contains only the desktop interface, raster preparation and GeoTIFF output code; it does not contain a copy of the core.
 
-![Eco-Connectivity Studio desktop interface showing the Connected Habitat analysis settings](assets/eco-connectivity-analysis.png)
+![Eco-Connectivity Studio desktop interface showing the Connected Habitat analysis settings](assets/eco-connectivity-studio.png)
 
 ## Run
 
