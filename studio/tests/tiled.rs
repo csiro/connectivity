@@ -1,7 +1,7 @@
 //! Tiled runs against whole-raster runs on the Connectivity project's published example data.
 //! Set CONNECTIVITY_DATA_DIR to its `connectivity/data` directory; no fixture is copied here.
 
-use eco_connectivity::{
+use eco_connectivity_studio::{
     Indicator, Progress, RunSpec, Tiling, check_memory, preview_tiles, run, run_with_progress,
     suggest_tiling,
 };

@@ -880,7 +880,7 @@ impl Studio {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(
-                        RichText::new("Eco-Connectivity")
+                        RichText::new("Eco-Connectivity Studio")
                             .font(theme::medium_font(16.0))
                             .color(p.text),
                     );

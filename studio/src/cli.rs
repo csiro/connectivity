@@ -2,7 +2,7 @@
 //! repeat, with options for the settings the window's Analysis and Advanced tabs hold.
 
 use connectivity_core::WindowMode;
-use eco_connectivity::{
+use eco_connectivity_studio::{
     HABITAT_OUTPUTS, HabitatOutput, Indicator, POLYGON_EXTENSIONS, RunSpec, Tiling, WINDOW_MODES,
     read_run_log,
 };
@@ -67,14 +67,14 @@ pub fn usage() -> String {
     let lambdas: Vec<_> = defaults.lambdas_km.iter().map(f32::to_string).collect();
     let polygons: Vec<_> = POLYGON_EXTENSIONS.iter().map(|e| format!(".{e}")).collect();
     format!(
-        "Eco-Connectivity: Connected Habitat, PARC-connectedness and BERI for GeoTIFF rasters.
+        "Eco-Connectivity Studio: Connected Habitat, PARC-connectedness and BERI for GeoTIFF rasters.
 Without arguments, it opens its window.
 
 Usage:
-  eco-connectivity --cli <habitat.tif> <output.tif>
-  eco-connectivity --parc <habitat.tif> <protected-areas> <output.tif>
-  eco-connectivity --beri <habitat.tif> <current.tif> [future.tif ...] <output.tif>
-  eco-connectivity --log <run.toml> <output.tif>
+  eco-connectivity-studio --cli <habitat.tif> <output.tif>
+  eco-connectivity-studio --parc <habitat.tif> <protected-areas> <output.tif>
+  eco-connectivity-studio --beri <habitat.tif> <current.tif> [future.tif ...] <output.tif>
+  eco-connectivity-studio --log <run.toml> <output.tif>
 
 --cli computes Connected Habitat, --parc PARC-connectedness and --beri BERI.
 The protected areas of --parc are a GeoTIFF of proportions or a polygon file
@@ -361,7 +361,7 @@ fn named<T: Copy>(name: &str, table: &[(T, &str)], text: &str) -> Result<T, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eco_connectivity::format_run_log;
+    use eco_connectivity_studio::format_run_log;
     use std::path::{Path, absolute};
     use std::time::{Duration, UNIX_EPOCH};
 

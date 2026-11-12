@@ -3,7 +3,7 @@ mod fonts;
 mod theme;
 mod view;
 
-use eco_connectivity::{
+use eco_connectivity_studio::{
     HabitatOutput, Indicator, MemoryCheck, POLYGON_EXTENSIONS, Progress, RunLog, RunSpec,
     TilePreview, Tiling, approximate_radius_reach_km, check_memory, is_polygon_file, is_run_log,
     log_path, preview_tiles, read_run_log, run_with_progress, suggest_tiling, write_run_log,
@@ -50,7 +50,7 @@ pub fn launch() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("org.eco-connectivity.studio")
-            .with_title("Eco-Connectivity")
+            .with_title("Eco-Connectivity Studio")
             .with_icon(icon)
             .with_inner_size([1120.0, 800.0])
             .with_min_inner_size([760.0, 580.0]),
@@ -59,7 +59,7 @@ pub fn launch() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Eco-Connectivity",
+        "Eco-Connectivity Studio",
         options,
         Box::new(|cc| Ok(Box::new(Studio::new(cc)))),
     )

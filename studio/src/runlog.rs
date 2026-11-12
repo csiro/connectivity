@@ -62,7 +62,7 @@ pub fn format_run_log(spec: &RunSpec, created: SystemTime, elapsed: Duration) ->
     log.entry("format", LOG_FORMAT);
     log.entry(
         "software",
-        quoted(concat!("Eco-Connectivity ", env!("CARGO_PKG_VERSION"))),
+        quoted(concat!("Eco-Connectivity Studio ", env!("CARGO_PKG_VERSION"))),
     );
     log.entry(
         "engine",
@@ -537,7 +537,7 @@ mod tests {
         let expected = format!(
             r#"# Connectivity run log
 format = 1
-software = "Eco-Connectivity {}"
+software = "Eco-Connectivity Studio {}"
 engine = "connectivity-core {}"
 created = "2026-11-11T03:14:15Z"
 elapsed_seconds = 42.5

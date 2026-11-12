@@ -1,4 +1,4 @@
-//! Raster preparation and application orchestration for Eco-Connectivity.
+//! Raster preparation and application orchestration for Eco-Connectivity Studio.
 //! The numerical engine is the published `connectivity-core` crate.
 
 mod geo_io;

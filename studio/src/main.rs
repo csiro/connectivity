@@ -3,7 +3,7 @@
 mod cli;
 mod gui;
 
-use eco_connectivity::{Progress, check_memory, run_with_progress, suggest_tiling, write_run_log};
+use eco_connectivity_studio::{Progress, check_memory, run_with_progress, suggest_tiling, write_run_log};
 use std::time::Instant;
 
 /// macOS keeps freed large allocations cached for reuse and counts them against the process, so
@@ -32,7 +32,7 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.is_empty() {
         if let Err(error) = gui::launch() {
-            eprintln!("Could not start Eco-Connectivity: {error}");
+            eprintln!("Could not start Eco-Connectivity Studio: {error}");
             std::process::exit(1);
         }
         return;
@@ -49,7 +49,7 @@ fn main() {
             *spec
         }
         Err(error) => {
-            eprintln!("{error}\nRun eco-connectivity --help for usage");
+            eprintln!("{error}\nRun eco-connectivity-studio --help for usage");
             std::process::exit(2);
         }
     };

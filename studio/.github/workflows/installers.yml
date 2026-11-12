@@ -40,8 +40,8 @@ jobs:
           cargo build --release
           cargo build --release --target x86_64-apple-darwin
           mkdir -p target/universal-apple-darwin/release
-          lipo -create -output target/universal-apple-darwin/release/eco-connectivity \
-            target/release/eco-connectivity target/x86_64-apple-darwin/release/eco-connectivity
+          lipo -create -output target/universal-apple-darwin/release/eco-connectivity-studio \
+            target/release/eco-connectivity-studio target/x86_64-apple-darwin/release/eco-connectivity-studio
           cargo packager --release --target universal-apple-darwin --formats dmg
 
       - name: Package for Windows

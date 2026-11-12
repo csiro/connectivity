@@ -1,7 +1,7 @@
 //! Optional integration check against the Connectivity project's published example data.
 //! Set CONNECTIVITY_DATA_DIR to its `connectivity/data` directory; no fixture is copied here.
 
-use eco_connectivity::{HabitatOutput, Indicator, RunSpec, approximate_radius_reach_km, run};
+use eco_connectivity_studio::{HabitatOutput, Indicator, RunSpec, approximate_radius_reach_km, run};
 use std::path::{Path, PathBuf};
 use terrio::{Window, WindowOptions, open_raster_lazy};
 

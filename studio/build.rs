@@ -12,8 +12,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon("packaging/icons/icon.ico")
-            .set("ProductName", "Eco-Connectivity")
-            .set("FileDescription", "Eco-Connectivity")
+            .set("ProductName", "Eco-Connectivity Studio")
+            .set("FileDescription", "Eco-Connectivity Studio")
             .compile()
             .expect("could not embed the Windows icon and version information");
     }
