@@ -48,6 +48,7 @@ const DISPERSAL_ROW_WIDTH: f32 = 500.0;
 const SPATIAL_ROW_WIDTH: f32 = 600.0;
 
 const GEOTIFF_HINT: &str = "Select or drop a GeoTIFF…";
+const PROTECTED_AREAS_HINT: &str = "Select or drop a proportion GeoTIFF or polygons…";
 
 const CONTEXT_HELP: &str = "Each tile also reads this far beyond its edges, so cells near the edges see the same neighbourhood as in a whole-raster run: (outer window + 4) × largest resolution level, as in the eco-connectivity Python package.";
 
@@ -1007,7 +1008,11 @@ impl Studio {
             ui,
             Some(2),
             "Input data",
-            "GeoTIFF rasters on the same grid, transform and EPSG CRS.",
+            if self.indicator == Indicator::Parc {
+                "GeoTIFF rasters on the same grid, transform and EPSG CRS; protected areas may also be polygons."
+            } else {
+                "GeoTIFF rasters on the same grid, transform and EPSG CRS."
+            },
             |ui| {
                 field(ui, "Habitat condition raster", true, |ui| {
                     self.path_field(ui, PathField::Habitat, GEOTIFF_HINT, can_browse);
@@ -1024,10 +1029,19 @@ impl Studio {
                     "Leave resistance empty to use habitat condition for movement cost.",
                 );
                 if self.indicator == Indicator::Parc {
-                    field(ui, "Protected-area proportion raster", true, |ui| {
-                        self.path_field(ui, PathField::ProtectedAreas, GEOTIFF_HINT, can_browse);
+                    field(ui, "Protected areas", true, |ui| {
+                        self.path_field(
+                            ui,
+                            PathField::ProtectedAreas,
+                            PROTECTED_AREAS_HINT,
+                            can_browse,
+                        );
                         ui.checkbox(&mut self.pa_to_pa, "Count only protected destinations");
-                    });
+                    })
+                    .on_hover_text(
+                        "A GeoTIFF of the proportion of each cell protected, or polygons \
+                         (.shp, .gpkg or .geojson) whose exact coverage of each cell is computed.",
+                    );
                 }
                 if self.indicator == Indicator::Beri {
                     field(ui, "Current climate transgrid", true, |ui| {
@@ -1303,8 +1317,15 @@ impl Studio {
                     scale_input(ui, &mut self.resistance_scale);
                 });
                 if self.indicator == Indicator::Parc {
+                    let polygons = self.protected_areas_are_polygons();
                     field(ui, "Protected-area proportion", false, |ui| {
-                        scale_input(ui, &mut self.protected_areas_scale);
+                        ui.add_enabled_ui(!polygons, |ui| {
+                            scale_input(ui, &mut self.protected_areas_scale);
+                        })
+                        .response
+                        .on_disabled_hover_text(
+                            "Polygon coverage is a proportion already, so it is not scaled.",
+                        );
                     });
                 }
                 note(

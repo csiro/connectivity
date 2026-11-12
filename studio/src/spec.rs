@@ -43,7 +43,10 @@ pub struct RunSpec {
     pub indicator: Indicator,
     pub habitat: PathBuf,
     pub resistance: Option<PathBuf>,
+    /// A GeoTIFF of protected proportions, or a polygon file ([`crate::is_polygon_file`])
+    /// whose coverage of each cell gives them.
     pub protected_areas: Option<PathBuf>,
+    /// Divides protected-area raster values; polygon coverage is not scaled.
     pub protected_areas_scale: f32,
     pub pa_to_pa: bool,
     pub current_climate: Option<PathBuf>,
@@ -107,7 +110,7 @@ impl RunSpec {
         if self.indicator == Indicator::Parc {
             ensure!(
                 self.protected_areas.as_ref().is_some_and(|p| p.is_file()),
-                "Choose a protected-area proportion GeoTIFF for PARC"
+                "Choose a protected-area GeoTIFF or polygon file for PARC"
             );
         }
         if self.indicator == Indicator::Beri {

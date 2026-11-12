@@ -4,9 +4,9 @@ mod theme;
 mod view;
 
 use eco_connectivity::{
-    HabitatOutput, Indicator, MemoryCheck, Progress, RunLog, RunSpec, TilePreview, Tiling,
-    approximate_radius_reach_km, check_memory, is_run_log, log_path, preview_tiles, read_run_log,
-    run_with_progress, suggest_tiling, write_run_log,
+    HabitatOutput, Indicator, MemoryCheck, POLYGON_EXTENSIONS, Progress, RunLog, RunSpec,
+    TilePreview, Tiling, approximate_radius_reach_km, check_memory, is_polygon_file, is_run_log,
+    log_path, preview_tiles, read_run_log, run_with_progress, suggest_tiling, write_run_log,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::borrow::Cow;
@@ -404,9 +404,26 @@ impl Studio {
         });
     }
 
-    /// Shows a tiled run's stage and keeps its memory warning, updated once tiles are planned.
+    /// Shows a run's stage and keeps its memory warning, updated once tiles are planned.
     fn show_progress(&mut self, progress: Progress) {
         let text = match progress {
+            Progress::ReadingPolygons => "Reading protected-area polygons…".to_owned(),
+            Progress::PolygonsRead { features, layers } => {
+                let polygons = if features == 1 {
+                    "1 protected-area feature".to_owned()
+                } else {
+                    format!("{features} protected-area features")
+                };
+                self.run_note = if layers > 1 {
+                    format!(
+                        " · {polygons}, from the first of {layers} layers{}",
+                        self.run_note
+                    )
+                } else {
+                    format!(" · {polygons}{}", self.run_note)
+                };
+                "Running analysis…".to_owned()
+            }
             Progress::Planning => "Balancing tiles…".to_owned(),
             Progress::Planned { tiles, memory } => {
                 self.progress = Some((0, tiles));
@@ -485,14 +502,27 @@ impl Studio {
         }
     }
 
-    /// Shows a GeoTIFF file dialog for `field` from a worker thread. On macOS a
-    /// dialog shown inside the frame callback runs a nested event loop that
-    /// re-enters winit, which aborts the app when the dialog is resized.
+    /// Shows a file dialog for `field` from a worker thread: GeoTIFFs, and polygon files too
+    /// for protected areas. On macOS a dialog shown inside the frame callback runs a nested
+    /// event loop that re-enters winit, which aborts the app when the dialog is resized.
     fn browse(&mut self, ctx: &egui::Context, field: PathField) {
         if self.dialog.is_some() {
             return;
         }
-        let mut dialog = rfd::FileDialog::new().add_filter("GeoTIFF", &["tif", "tiff"]);
+        let mut dialog = rfd::FileDialog::new();
+        if field == PathField::ProtectedAreas {
+            let all: Vec<_> = GEOTIFF_EXTENSIONS
+                .iter()
+                .chain(&POLYGON_EXTENSIONS)
+                .copied()
+                .collect();
+            dialog = dialog
+                .add_filter("GeoTIFF or polygons", &all)
+                .add_filter("GeoTIFF", &GEOTIFF_EXTENSIONS)
+                .add_filter("Polygons", &POLYGON_EXTENSIONS);
+        } else {
+            dialog = dialog.add_filter("GeoTIFF", &GEOTIFF_EXTENSIONS);
+        }
         if let Some(value) = self.path_mut(field)
             && let Some(directory) = Path::new(value.trim())
                 .parent()
@@ -528,16 +558,28 @@ impl Studio {
         self.set_paths(field, paths);
     }
 
-    /// Fills `field` with the GeoTIFFs among files dropped on its box.
+    /// Fills `field` with the GeoTIFFs among files dropped on its box, or for protected areas
+    /// with the GeoTIFFs and polygon files, such as the .shp among a shapefile's parts.
     fn drop_files(&mut self, field: PathField, paths: Vec<PathBuf>) {
-        let rasters: Vec<_> = paths.into_iter().filter(|path| is_geotiff(path)).collect();
-        if rasters.is_empty() {
-            return self.set_status(
-                Tone::Warning,
-                "Only GeoTIFF files (.tif or .tiff) can be dropped here",
-            );
+        let polygons = field == PathField::ProtectedAreas;
+        let accepted: Vec<_> = paths
+            .into_iter()
+            .filter(|path| is_geotiff(path) || (polygons && is_polygon_file(path)))
+            .collect();
+        if accepted.is_empty() {
+            let message = if polygons {
+                "Only GeoTIFF files or polygons (.shp, .gpkg or .geojson) can be dropped here"
+            } else {
+                "Only GeoTIFF files (.tif or .tiff) can be dropped here"
+            };
+            return self.set_status(Tone::Warning, message);
         }
-        self.set_paths(field, rasters);
+        self.set_paths(field, accepted);
+    }
+
+    /// Whether protected areas are given as polygons, whose coverage is not scaled.
+    fn protected_areas_are_polygons(&self) -> bool {
+        is_polygon_file(Path::new(self.protected_areas.trim()))
     }
 
     /// The first path fills a single-path field; new paths join the future-climate list.
@@ -749,11 +791,15 @@ fn memory_advice(spec: &RunSpec, check: &MemoryCheck) -> (String, Option<Tiling>
     }
 }
 
+const GEOTIFF_EXTENSIONS: [&str; 2] = ["tif", "tiff"];
+
 fn is_geotiff(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("tif") || extension.eq_ignore_ascii_case("tiff")
+            GEOTIFF_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
         })
 }
 

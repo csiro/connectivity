@@ -2,6 +2,7 @@
 //! is shared with the connectivity R and Python packages and described in `docs/RUN_LOG.md`
 //! of the connectivity repository.
 
+use crate::polygons::is_polygon_file;
 use crate::spec::{HabitatOutput, Indicator, RunSpec};
 use anyhow::{Context, Result, bail, ensure};
 use connectivity_core::WindowMode;
@@ -89,7 +90,14 @@ pub fn format_run_log(spec: &RunSpec, created: SystemTime, elapsed: Duration) ->
     log.entry("window_mode", quoted(name(&WINDOW_MODES, spec.window_mode)));
     log.entry("condition_scale", spec.habitat_scale);
     if spec.indicator == Indicator::Parc {
-        log.entry("protected_areas_scale", spec.protected_areas_scale);
+        // Polygon coverage is a proportion already, so it is not scaled
+        let polygons = spec.protected_areas.as_deref().is_some_and(is_polygon_file);
+        let scale = if polygons {
+            1.0
+        } else {
+            spec.protected_areas_scale
+        };
+        log.entry("protected_areas_scale", scale);
     }
     if spec.resistance.is_some() {
         log.entry("resistance_scale", spec.resistance_scale);
@@ -590,6 +598,26 @@ tiles = [2, 2]
                 }
             }
         }
+    }
+
+    #[test]
+    fn polygon_protected_areas_are_logged_unscaled() {
+        let spec = RunSpec {
+            indicator: Indicator::Parc,
+            habitat: "habitat.tif".into(),
+            protected_areas: Some("reserves.gpkg".into()),
+            protected_areas_scale: 100.0,
+            output: "parc.tif".into(),
+            ..RunSpec::default()
+        };
+        let text = format_run_log(&spec, at(0), Duration::ZERO);
+        assert!(text.contains("\nprotected_areas_scale = 1\n"), "{text}");
+        let log = parse_run_log(&text).unwrap();
+        assert_eq!(log.protected_areas_scale, 1.0);
+        assert_eq!(
+            log.protected_areas,
+            Some(std::path::absolute("reserves.gpkg").unwrap())
+        );
     }
 
     #[test]

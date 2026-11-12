@@ -3,11 +3,13 @@
 
 mod geo_io;
 mod memory;
+mod polygons;
 mod runlog;
 mod spec;
 mod tiles;
 
 pub use memory::{MemoryCheck, check_memory, suggest_tiling};
+pub use polygons::{POLYGON_EXTENSIONS, is_polygon_file};
 pub use runlog::{
     LOG_FORMAT, RunLog, format_run_log, is_run_log, log_path, parse_run_log, read_run_log,
     write_run_log,
@@ -20,6 +22,7 @@ use connectivity_core::{Config, Inputs, connectivity, level_transforms};
 use geo_io::{
     Grid, OutputWriter, matching_grid, open_raster, open_single_band, read_f32, read_multiband_f32,
 };
+use polygons::Coverage;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::path::Path;
 use terrio::{LazyRaster, Window};
@@ -86,9 +89,14 @@ pub fn preview_tiles(
     })
 }
 
-/// How far a tiled run has got. Whole-raster runs report nothing.
+/// How far a run has got. Whole-raster runs report only the reading of protected-area polygons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
+    /// Reading the protected-area polygons and unioning those that reach the habitat raster.
+    ReadingPolygons,
+    /// `features` polygon features reach the habitat raster, read from the first of the file's
+    /// `layers` layers.
+    PolygonsRead { features: usize, layers: usize },
     /// Counting valid habitat cells to balance the tiles.
     Planning,
     /// The run has `tiles` balanced tiles; `memory` estimates the run's peak with the largest.
@@ -110,7 +118,7 @@ pub fn run(spec: &RunSpec) -> Result<()> {
 /// differ in the last bit of their float32 value.
 pub fn run_with_progress(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> Result<()> {
     spec.validate()?;
-    let mut sources = Sources::open(spec)?;
+    let mut sources = Sources::open(spec, &mut progress)?;
     let grid = sources.grid.clone();
     let pool = ThreadPoolBuilder::new()
         .num_threads(spec.threads.unwrap_or_else(rayon::current_num_threads))
@@ -166,17 +174,23 @@ pub fn run_with_progress(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> 
     output.finish()
 }
 
-/// The run's input rasters, open and checked against the habitat grid.
+/// The run's inputs, open and checked against the habitat grid.
 struct Sources {
     grid: Grid,
     habitat: LazyRaster,
-    protected_areas: Option<LazyRaster>,
+    protected_areas: Option<ProtectedAreas>,
     climates: Vec<LazyRaster>,
     resistance: Option<LazyRaster>,
 }
 
+/// Protected areas as a raster of proportions, or as polygons whose cell coverage gives them.
+enum ProtectedAreas {
+    Raster(LazyRaster),
+    Polygons(Coverage),
+}
+
 impl Sources {
-    fn open(spec: &RunSpec) -> Result<Self> {
+    fn open(spec: &RunSpec, progress: &mut impl FnMut(Progress)) -> Result<Self> {
         let (habitat, grid) = open_single_band(&spec.habitat)?;
         // Memory is bounded only by the machine; the core indexes rows and columns as i32.
         ensure!(
@@ -186,9 +200,26 @@ impl Sources {
         let mut protected_areas = None;
         if spec.indicator == Indicator::Parc {
             let path = spec.protected_areas.as_ref().expect("validated PA path");
-            let (reader, pa_grid) = open_single_band(path)?;
-            matching_grid("Protected areas", &grid, &pa_grid)?;
-            protected_areas = Some(reader);
+            protected_areas = Some(if polygons::is_polygon_file(path) {
+                progress(Progress::ReadingPolygons);
+                let coverage = Coverage::load(path, &grid)?;
+                progress(Progress::PolygonsRead {
+                    features: coverage.features,
+                    layers: coverage.layers,
+                });
+                if coverage.layers > 1 {
+                    eprintln!(
+                        "Warning: {} has {} layers; protected areas were read from the first",
+                        path.display(),
+                        coverage.layers
+                    );
+                }
+                ProtectedAreas::Polygons(coverage)
+            } else {
+                let (reader, pa_grid) = open_single_band(path)?;
+                matching_grid("Protected areas", &grid, &pa_grid)?;
+                ProtectedAreas::Raster(reader)
+            });
         }
         let mut climates = Vec::new();
         if spec.indicator == Indicator::Beri {
@@ -244,8 +275,12 @@ fn compute(
         );
     }
     let mut protected = None;
-    if let Some(reader) = &mut sources.protected_areas {
-        let pa = read_f32(reader, read, spec.protected_areas_scale)?;
+    if let Some(source) = &mut sources.protected_areas {
+        let pa = match source {
+            ProtectedAreas::Raster(reader) => read_f32(reader, read, spec.protected_areas_scale)?,
+            // Coverage is a proportion already, so it is not scaled
+            ProtectedAreas::Polygons(coverage) => pool.install(|| coverage.read(read)),
+        };
         for &value in pa.iter().filter(|v| v.is_finite()) {
             ensure!(
                 (0.0..=1.0).contains(&value),

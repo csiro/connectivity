@@ -165,12 +165,21 @@ fn inputs(ui: &mut egui::Ui) {
                      use condition.",
                 );
             });
-            entry(ui, "Protected-area proportion", |ui| {
+            entry(ui, "Protected areas", |ui| {
                 paragraph(
                     ui,
                     "PARC only. The proportion, 0 to 1, of each cell covered by protected areas \
-                     or OECMs. Fractions are more accurate than a 0/1 mask where cells are large \
-                     relative to protected-area boundaries.",
+                     or OECMs, as a GeoTIFF on the habitat grid or as polygons in a Shapefile, \
+                     GeoPackage or GeoJSON file. Fractions are more accurate than a 0/1 mask \
+                     where cells are large relative to protected-area boundaries.",
+                );
+                paragraph(
+                    ui,
+                    "Polygons are reprojected to the habitat raster's CRS when theirs differs and \
+                     unioned, so overlapping areas count once. Each cell then gets the exact \
+                     share of its area they cover, measured in the raster's coordinates, as \
+                     pixel_coverage gives it in the R and Python packages. From a file with \
+                     several layers, the first is read.",
                 );
             });
             entry(ui, "Climate transgrids", |ui| {

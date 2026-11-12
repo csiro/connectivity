@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: eco-connectivity [--tiles <rows>x<cols>] [--cli <habitat.tif> <output.tif> | --parc <habitat.tif> <pa.tif> <output.tif> | --beri <habitat.tif> <current.tif> [future.tif ...] <output.tif>]";
+const USAGE: &str = "Usage: eco-connectivity [--tiles <rows>x<cols>] [--cli <habitat.tif> <output.tif> | --parc <habitat.tif> <pa.tif|pa.shp|pa.gpkg|pa.geojson> <output.tif> | --beri <habitat.tif> <current.tif> [future.tif ...] <output.tif>]";
 
 /// A layout such as `3x4`: 3 rows of 4 tiles.
 fn parse_tiles(text: &OsStr) -> Option<Tiling> {
@@ -114,6 +114,10 @@ fn main() {
     }
     let started = Instant::now();
     let report = |progress| match progress {
+        Progress::ReadingPolygons => eprintln!("Reading protected-area polygons…"),
+        Progress::PolygonsRead { features, .. } => {
+            eprintln!("{features} protected-area polygon features reach the habitat raster");
+        }
         Progress::Planning => eprintln!("Balancing tiles by valid habitat cells…"),
         Progress::Planned { tiles, memory } if memory.exceeds_available() => {
             eprintln!("{tiles} tiles · Warning: {}", memory.summary());

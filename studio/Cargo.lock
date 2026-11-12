@@ -745,6 +745,7 @@ dependencies = [
  "anyhow",
  "connectivity-core",
  "eframe",
+ "geo",
  "memmap2",
  "rayon",
  "rfd",
@@ -1219,6 +1220,7 @@ checksum = "777d18aa0f12f8b285331cd867133ee14422b3f023f6d388034c47d43e28786a"
 dependencies = [
  "approx",
  "num-traits",
+ "rayon",
  "rstar 0.12.2",
  "serde",
  "spade",
@@ -1447,6 +1449,9 @@ name = "i_key_sort"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d73d122b937fca067feb0ad74f62388920272b27c356d4df2d0cfdd59e044cf0"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "i_overlay"
@@ -1458,6 +1463,7 @@ dependencies = [
  "i_key_sort",
  "i_shape",
  "i_tree",
+ "rayon",
 ]
 
 [[package]]

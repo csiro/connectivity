@@ -3,6 +3,7 @@
 //! `connectivity-core` 0.1.0, and terrio's cache of decoded chunks.
 
 use crate::geo_io::{Grid, open_raster};
+use crate::polygons::is_polygon_file;
 use crate::spec::{Indicator, RunSpec, Tiling};
 use crate::tiles::{self, Tile};
 use anyhow::Result;
@@ -145,7 +146,7 @@ fn max_level(spec: &RunSpec) -> usize {
 struct Headers {
     grid: Grid,
     habitat: f64,
-    protected_areas: Option<f64>,
+    protected_areas: Option<ProtectedAreas>,
     climates: Vec<(f64, f64)>,
     resistance: Option<f64>,
 }
@@ -157,7 +158,13 @@ impl Headers {
         if spec.indicator == Indicator::Parc
             && let Some(path) = &spec.protected_areas
         {
-            protected_areas = Some(layout(path)?.1);
+            protected_areas = Some(if is_polygon_file(path) {
+                ProtectedAreas::Polygons
+            } else {
+                ProtectedAreas::Raster {
+                    sample: layout(path)?.1,
+                }
+            });
         }
         let mut climates = Vec::new();
         if spec.indicator == Indicator::Beri {
@@ -179,6 +186,16 @@ impl Headers {
     }
 }
 
+/// How protected areas enter a window.
+#[derive(Clone, Copy)]
+enum ProtectedAreas {
+    /// Decoded like the other rasters, `sample` bytes a value.
+    Raster { sample: f64 },
+    /// Covered straight into float32 values. The polygons themselves, held from the start of
+    /// the run, are left out: their size depends on their vertices, which headers do not give.
+    Polygons,
+}
+
 /// Band count and decoded bytes per sample.
 fn layout(path: &Path) -> Result<(f64, f64)> {
     let (reader, _) = open_raster(path)?;
@@ -193,8 +210,12 @@ fn layout(path: &Path) -> Result<(f64, f64)> {
 /// bytes when they are smaller.
 fn chunk_cache(headers: &Headers) -> f64 {
     let grid = &headers.grid;
+    let protected_areas = match headers.protected_areas {
+        Some(ProtectedAreas::Raster { sample }) => sample,
+        Some(ProtectedAreas::Polygons) | None => 0.0,
+    };
     let per_cell = headers.habitat
-        + headers.protected_areas.unwrap_or(0.0)
+        + protected_areas
         + headers
             .climates
             .iter()
@@ -245,9 +266,13 @@ fn window_peak(spec: &RunSpec, headers: &Headers, rows: f64, cols: f64) -> f64 {
     let mut layers = 2.0;
     let mut scenarios = 0.0;
     if spec.indicator == Indicator::Parc {
-        if let Some(sample) = headers.protected_areas {
-            peak = peak.max(resident + read(1.0, sample));
-            resident += 4.0 * cells;
+        match headers.protected_areas {
+            Some(ProtectedAreas::Raster { sample }) => {
+                peak = peak.max(resident + read(1.0, sample));
+                resident += 4.0 * cells;
+            }
+            Some(ProtectedAreas::Polygons) => resident += 4.0 * cells,
+            None => {}
         }
         if spec.pa_to_pa {
             layers += 1.0;
