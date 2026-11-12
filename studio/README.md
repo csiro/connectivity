@@ -2,7 +2,7 @@
 
 An early desktop application for three connectivity-based biodiversity indicators on GeoTIFF rasters, following [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V):
 
-- **Connected Habitat**: the share of potential connected habitat that remains around each cell, combined with the cell's own condition.
+- **Connected Habitat**: the share of potential connected habitat that remains around each cell, optionally combined with the cell's own condition.
 - **PARC-connectedness**: how well protected areas connect to each other and to surrounding intact habitat.
 - **BERI**, the Bioclimatic Ecosystem Resilience Index: the capacity of each cell to retain its biodiversity under climate change.
 
