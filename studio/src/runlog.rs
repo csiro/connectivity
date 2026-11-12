@@ -20,7 +20,8 @@ const INDICATORS: [(Indicator, &str); 3] = [
     (Indicator::Beri, "beri"),
 ];
 
-const HABITAT_OUTPUTS: [(HabitatOutput, &str); 3] = [
+/// Connected Habitat outputs by the names run logs and the command line give them.
+pub const HABITAT_OUTPUTS: [(HabitatOutput, &str); 3] = [
     (HabitatOutput::Connectedness, "connectedness"),
     (
         HabitatOutput::ConditionTimesConnectedness,
@@ -29,7 +30,8 @@ const HABITAT_OUTPUTS: [(HabitatOutput, &str); 3] = [
     (HabitatOutput::SquareRoot, "connected_habitat"),
 ];
 
-const WINDOW_MODES: [(WindowMode, &str); 2] = [
+/// Window modes by the names run logs and the command line give them.
+pub const WINDOW_MODES: [(WindowMode, &str); 2] = [
     (WindowMode::Circular, "circular"),
     (WindowMode::Square, "square"),
 ];
@@ -158,6 +160,46 @@ pub struct RunLog {
     pub future_climates: Vec<PathBuf>,
     /// Settings of the log that the app cannot apply, such as a band or polygon mask.
     pub unsupported: Vec<&'static str>,
+}
+
+impl RunLog {
+    /// A run of the log's settings and inputs, as the window restores them, writing `output`.
+    /// Threads and tiles depend on the machine, so they are left to the caller. Fails when the
+    /// log names no habitat condition raster.
+    pub fn spec(&self, output: PathBuf) -> Result<RunSpec> {
+        let habitat = self
+            .habitat
+            .clone()
+            .context("The run log names no habitat condition raster")?;
+        let parc = self.indicator == Indicator::Parc;
+        let beri = self.indicator == Indicator::Beri;
+        Ok(RunSpec {
+            indicator: self.indicator,
+            habitat,
+            resistance: self.resistance.clone(),
+            protected_areas: self.protected_areas.clone().filter(|_| parc),
+            protected_areas_scale: self.protected_areas_scale,
+            pa_to_pa: self.pa_to_pa && parc,
+            current_climate: self.current_climate.clone().filter(|_| beri),
+            future_climates: if beri {
+                self.future_climates.clone()
+            } else {
+                Vec::new()
+            },
+            output,
+            habitat_output: self.habitat_output,
+            levels: self.levels.clone(),
+            lambdas_km: self.lambdas_km.clone(),
+            max_cost: self.max_cost,
+            window_size: self.window_size,
+            outer_window: self.outer_window,
+            window_mode: self.window_mode,
+            threads: None,
+            habitat_scale: self.habitat_scale,
+            resistance_scale: self.resistance_scale,
+            tiling: None,
+        })
+    }
 }
 
 /// Reads the run log at `path`.

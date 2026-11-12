@@ -11,8 +11,8 @@ mod tiles;
 pub use memory::{MemoryCheck, check_memory, suggest_tiling};
 pub use polygons::{POLYGON_EXTENSIONS, is_polygon_file};
 pub use runlog::{
-    LOG_FORMAT, RunLog, format_run_log, is_run_log, log_path, parse_run_log, read_run_log,
-    write_run_log,
+    HABITAT_OUTPUTS, LOG_FORMAT, RunLog, WINDOW_MODES, format_run_log, is_run_log, log_path,
+    parse_run_log, read_run_log, write_run_log,
 };
 pub use spec::{HabitatOutput, Indicator, RunSpec, Tiling};
 

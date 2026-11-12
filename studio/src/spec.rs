@@ -38,7 +38,7 @@ pub struct Tiling {
     pub cols: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RunSpec {
     pub indicator: Indicator,
     pub habitat: PathBuf,

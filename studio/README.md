@@ -14,7 +14,7 @@ cargo run --release
 
 The window accepts local GeoTIFF rasters, and protected-area polygons for PARC. Choose an indicator, its inputs, an output path, then **Validate inputs** and **Run analysis**. An input can also be filled by dropping a GeoTIFF from the file manager onto its box, or a polygon file onto the protected-areas box; several can be dropped onto the future climate list, and other files dropped elsewhere are ignored, except run logs. Analysis runs in a worker thread. The output is a float32 GeoTIFF with NaN NoData. The **Guide** tab briefly explains the method, indicators, inputs and settings, following [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V).
 
-Habitat condition, resistance and protected-area proportions are expected in [0, 1]. Rasters stored on another range, such as percentages or 8-bit values, can be divided into it under **Input scaling** in the **Advanced** tab; headless runs use values as stored.
+Habitat condition, resistance and protected-area proportions are expected in [0, 1]. Rasters stored on another range, such as percentages or 8-bit values, can be divided into it under **Input scaling** in the **Advanced** tab, or with `--habitat-scale`, `--resistance-scale` and `--pa-scale` on the command line.
 
 The Spatial windows row shows the approximate radius reach in kilometres after a habitat raster is selected. It uses the outer window and largest resolution level; geographic rasters show an east–west to north–south range at the raster centre.
 
@@ -26,9 +26,21 @@ cargo run --release -- --cli habitat.tif result.tif
 
 Headless PARC and BERI runs are also available through `--parc <habitat> <protected-areas> <output>`, where the protected areas are a GeoTIFF or a polygon file, and `--beri <habitat> <current-climate> [future-climate ...] <output>`.
 
+Options, before or after the files, set what the window's Analysis and Advanced tabs hold, and the others keep their defaults: `--levels`, `--lambdas`, `--max-cost`, `--window`, `--outer-window`, `--window-mode`, `--resistance`, `--habitat-output`, `--pa-to-pa`, the input scales, `--threads` and `--tiles`. `--levels` takes a number of levels, `6` for 1 to 32, or the levels themselves. `--help` lists the options with their defaults:
+
+```sh
+cargo run --release -- --parc habitat.tif reserves.gpkg parc.tif --levels 5 --lambdas 2,20 --resistance resistance.tif --pa-to-pa
+```
+
 ## Run logs
 
 Each finished run writes a run log beside its output, `result.tif` getting `result.toml`: a small TOML text file of the indicator, settings, inputs and output. It can be turned off under **Run log** in the **Advanced** tab; headless runs always write one. Dropping a run log anywhere on the window restores its settings and the inputs whose files still exist. The output path, threads and tiles are kept, and settings the app does not support, such as a band or polygon mask, are named in the status line.
+
+On the command line, `--log <run.toml> <output.tif>` repeats the run a log records, with its settings and inputs, into a new output. Options given with it replace the log's settings, such as `--threads 8` or `--tiles 2x2`; threads and tiles are never taken from the log, as the window does not restore them either. Settings the app does not support are named in a warning, and the run goes without them. On the Tasmania fixtures, a PARC run repeated from its log was byte-identical to the original; give a tiled run's `--tiles` again to repeat it exactly, as tiled values can differ from whole-raster ones in the last bit:
+
+```sh
+cargo run --release -- --log results/parc.toml results/parc_again.tif --threads 8
+```
 
 The format is shared with the connectivity R and Python packages, so their logs restore here too. It is described in `docs/RUN_LOG.md` of the [connectivity repository](https://github.com/csiro/connectivity).
 
@@ -65,7 +77,7 @@ Headless commands use the installed executable: `Eco-Connectivity.app/Contents/M
 
 ## Large rasters
 
-A run analyses the whole raster at once by default. For a raster too large for memory, choose **Tiles** in the **Advanced** tab, or put `--tiles <rows>x<cols>` before a headless command:
+A run analyses the whole raster at once by default. For a raster too large for memory, choose **Tiles** in the **Advanced** tab, or add `--tiles <rows>x<cols>` to a headless command:
 
 ```sh
 cargo run --release -- --tiles 3x3 --beri habitat.tif current.tif future.tif result.tif
