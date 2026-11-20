@@ -145,7 +145,7 @@ fn inputs(ui: &mut egui::Ui) {
         ui,
         None,
         "Inputs",
-        "GeoTIFF rasters on the same grid; NoData cells are left out.",
+        "GeoTIFF rasters on the same grid; NoData cells hold no habitat.",
         |ui| {
             ui.spacing_mut().item_spacing.y = ENTRY_GAP;
             entry(ui, "Habitat condition raster", |ui| {
@@ -286,6 +286,54 @@ fn settings(ui: &mut egui::Ui) {
     );
 }
 
+fn crossing(ui: &mut egui::Ui) {
+    card(
+        ui,
+        None,
+        "NoData crossing",
+        "How paths cross sea, lakes and rivers, in the Advanced tab.",
+        |ui| {
+            ui.spacing_mut().item_spacing.y = ENTRY_GAP;
+            paragraph(
+                ui,
+                "NoData cells of the habitat raster are never habitat, but paths may cross them \
+                 in gaps up to the widest gap, measured once at the base resolution. Crossed \
+                 NoData costs the crossing cost per unit distance and adds no habitat, protected \
+                 area or climate; wider gaps are never crossed. Cells beyond the raster edge \
+                 count as NoData, so the edge never closes a gap.",
+            );
+            entry(ui, "Modes", |ui| {
+                paragraph(
+                    ui,
+                    "Strict, the default, crosses no wider gap anywhere, at any level, including \
+                     rivers and inlets inside one landmass; routes around them within the search \
+                     window are kept. Landmass links separate landmasses only across such gaps, \
+                     while within one landmass coarse levels still link land across wider water. \
+                     None (legacy) is the handling of Studio 0.2 and the Python package 2.x: \
+                     coarser levels link land across NoData gaps narrower than about twice their \
+                     cell size, at no cost. Without NoData every mode gives the same results.",
+                );
+            });
+            entry(ui, "Widest gap and cost", |ui| {
+                paragraph(
+                    ui,
+                    "The width, in kilometres, is a hard limit; 0 crosses no gap, for NoData that \
+                     marks areas that should not be traversed. The cost is relative to intact \
+                     land: 1 costs as much, 4 four times as much. It is independent of the \
+                     maximum traversal cost and resistance, and may exceed them.",
+                );
+                paragraph(
+                    ui,
+                    "The defaults, strict with 1 km and a cost of 4, are those of the \
+                     eco-connectivity Python package 3.0: pragmatic choices, not calibrated \
+                     ecological thresholds. Suitable values depend on the species, resolution, \
+                     timescale and assessment, such as longer-term climate assessments with BERI.",
+                );
+            });
+        },
+    );
+}
+
 fn tiles(ui: &mut egui::Ui) {
     card(
         ui,
@@ -314,10 +362,10 @@ fn tiles(ui: &mut egui::Ui) {
                 paragraph(
                     ui,
                     "Each tile also reads the raster around it, (outer window + 4) × largest \
-                     level cells beyond each edge, so its cells see the same neighbourhood as in \
-                     a whole-raster run, and the results match it to float32 precision. Many \
-                     small tiles therefore read the same cells many times: use the fewest tiles \
-                     that fit.",
+                     level cells beyond each edge, plus the NoData crossing width, so its cells \
+                     see the same neighbourhood as in a whole-raster run, and the results match \
+                     it to float32 precision. Many small tiles therefore read the same cells many \
+                     times: use the fewest tiles that fit.",
                 );
             });
             entry(ui, "Progress and output", |ui| {
@@ -378,6 +426,7 @@ pub(super) fn show(ui: &mut egui::Ui) {
     indicators(ui);
     inputs(ui);
     settings(ui);
+    crossing(ui);
     tiles(ui);
     run_logs(ui);
     reference(ui);

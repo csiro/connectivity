@@ -1,6 +1,7 @@
 //! Pre-run estimate of peak memory, compared with the RAM the system reports as free.
 //! The model follows `run`, for the whole raster or its largest tile, the allocations of
-//! `connectivity-core` 0.1.0, and terrio's cache of decoded chunks.
+//! `connectivity-core` 0.1.0 and the gap test that 0.3.0 adds for NoData crossing, and terrio's
+//! cache of decoded chunks.
 
 use crate::geo_io::{Grid, open_raster};
 use crate::polygons::is_polygon_file;
@@ -16,6 +17,9 @@ const CORE_CACHE: f64 = (128 << 20) as f64;
 const NODE_BYTES: f64 = 512.0;
 /// Executable, libraries, allocator and thread stacks; about 40 MB measured in the CLI.
 const PROCESS: f64 = (64 << 20) as f64;
+/// Bytes per cell of the NoData crossing's gap test: boolean land, cover and opening grids, and
+/// the f64 and f32 distances of two distance transforms that can coexist.
+const GAP_TEST_BYTES: f64 = 28.0;
 /// Allocator rounding and decoder temporaries the arrays below leave out. Measured peaks of
 /// upsampled Tasmania BERI runs were within 2% of the model at 2 GB.
 const SLACK: f64 = 1.05;
@@ -237,9 +241,10 @@ fn whole_peak(spec: &RunSpec, headers: &Headers) -> f64 {
 /// until it is written.
 fn tiled_peak(spec: &RunSpec, headers: &Headers, tiles: &[Tile]) -> f64 {
     let grid = &headers.grid;
+    let context = tiles::context(grid, max_level(spec), spec.outer_window, spec.crossing);
     let read = tiles
         .iter()
-        .map(|tile| tile.read_window(grid, max_level(spec), spec.outer_window))
+        .map(|tile| tile.read_window(grid, max_level(spec), context))
         .max_by_key(|read| read.width * read.height)
         .expect("at least one tile");
     let core = tiles
@@ -317,8 +322,18 @@ fn window_peak(spec: &RunSpec, headers: &Headers, rows: f64, cols: f64) -> f64 {
             (side * side).min(grid)
         })
         .sum();
+    // The gap test runs on the window set in a NoData border more than half the width deep
+    let gap_test = match spec.crossing {
+        Some(crossing) if crossing.width > 0.0 => {
+            let half = 0.5 * f64::from(crossing.width) / tiles::narrowest_cell_km(&headers.grid);
+            let border = 2.0 * (half.ceil() + 1.0);
+            GAP_TEST_BYTES * (rows + border) * (cols + border)
+        }
+        _ => 0.0,
+    };
     let threads = spec.threads.unwrap_or_else(rayon::current_num_threads) as f64;
     let core = 4.0 * level_cells * layers
+        + gap_test
         + 4.0 * cells // output
         + CORE_CACHE
         + threads * nodes * (NODE_BYTES + 4.0 * scenarios);

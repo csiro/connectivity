@@ -8,7 +8,7 @@ description = "Connected Habitat, PARC-connectedness and BERI for GeoTIFF raster
 [dependencies]
 ab_glyph = "0.2"
 anyhow = "1.0"
-connectivity-core = "=0.2.0"
+connectivity-core = "=0.3.0"
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
 geo = { version = "=0.33.1", default-features = false, features = ["multithreading"] }
 memmap2 = "0.9"

@@ -1,9 +1,10 @@
 //! Tiled runs against whole-raster runs on the Connectivity project's published example data.
 //! Set CONNECTIVITY_DATA_DIR to its `connectivity/data` directory; no fixture is copied here.
 
+use connectivity_core::{Crossing, CrossingMode};
 use eco_connectivity_studio::{
-    Indicator, Progress, RunSpec, Tiling, check_memory, preview_tiles, run, run_with_progress,
-    suggest_tiling,
+    DEFAULT_CROSSING, Indicator, Progress, RunSpec, Tiling, check_memory, preview_tiles, run,
+    run_with_progress, suggest_tiling,
 };
 use std::path::{Path, PathBuf};
 use terrio::{Window, WindowOptions, open_raster_lazy};
@@ -105,6 +106,39 @@ fn tiled_runs_match_whole_raster_runs() {
             vec![(4, 4)],
         ),
         ("beri-short", short(base(Indicator::Beri)), vec![(3, 4)]),
+        // The default is strict crossing; the other NoData handlings, and a width of several
+        // cells, which tiles read further for
+        (
+            "landmass-short",
+            short(RunSpec {
+                crossing: Some(Crossing {
+                    mode: CrossingMode::Landmass,
+                    ..DEFAULT_CROSSING
+                }),
+                ..base(Indicator::ConnectedHabitat)
+            }),
+            vec![(4, 4), (2, 3)],
+        ),
+        (
+            "legacy-short",
+            short(RunSpec {
+                crossing: None,
+                ..base(Indicator::Parc)
+            }),
+            vec![(4, 4)],
+        ),
+        (
+            "strict-wide-short",
+            short(RunSpec {
+                crossing: Some(Crossing {
+                    width: 6.0,
+                    cost: 2.5,
+                    ..DEFAULT_CROSSING
+                }),
+                ..base(Indicator::Beri)
+            }),
+            vec![(4, 4)],
+        ),
     ];
     if let Some(path) = &resistance {
         cases.push((
@@ -219,14 +253,31 @@ fn tile_previews_measure_context() {
         return;
     };
     let habitat = PathBuf::from(data_dir).join("site_condition.tif");
-    // (5 + 4) × 8 pixels of context; 4 × 4 tiles of this raster read about 3.2 times its cells
-    let preview = preview_tiles(&habitat, Tiling { rows: 4, cols: 4 }, 8, 5).unwrap();
-    assert_eq!(preview.context_px, 72);
-    assert!((2.0..3.5).contains(&preview.read_ratio), "{preview:?}");
-    let (east_west, north_south) = preview.context_km;
-    assert!(east_west > 40.0 && north_south > east_west, "{preview:?}");
-    assert!(preview_tiles(&habitat, Tiling { rows: 66, cols: 1 }, 8, 5).is_err());
-    let single = preview_tiles(&habitat, Tiling { rows: 1, cols: 1 }, 8, 5).unwrap();
+    // (5 + 4) × 8 pixels of context without crossing; 4 × 4 tiles of this raster read about 3.2
+    // times its cells
+    let preview = |tiling, crossing| preview_tiles(&habitat, tiling, 8, 5, crossing);
+    let four = Tiling { rows: 4, cols: 4 };
+    let legacy = preview(four, None).unwrap();
+    assert_eq!((legacy.context_px, legacy.crossing_px), (72, 0));
+    assert!((2.0..3.5).contains(&legacy.read_ratio), "{legacy:?}");
+    let (east_west, north_south) = legacy.context_km;
+    assert!(east_west > 40.0 && north_south > east_west, "{legacy:?}");
+    // A 1 km gap is 2 of the narrowest cells, about 0.67 km, plus one: one more cell of level 8
+    let strict = preview(four, Some(DEFAULT_CROSSING)).unwrap();
+    assert_eq!((strict.context_px, strict.crossing_px), (80, 8));
+    assert!(strict.read_ratio > legacy.read_ratio, "{strict:?}");
+    let wide = Crossing {
+        width: 10.0,
+        ..DEFAULT_CROSSING
+    };
+    assert_eq!(preview(four, Some(wide)).unwrap().crossing_px, 16);
+    let none = Crossing {
+        width: 0.0,
+        ..DEFAULT_CROSSING
+    };
+    assert_eq!(preview(four, Some(none)).unwrap(), legacy);
+    assert!(preview(Tiling { rows: 66, cols: 1 }, None).is_err());
+    let single = preview(Tiling { rows: 1, cols: 1 }, Some(DEFAULT_CROSSING)).unwrap();
     assert_eq!((single.context_px, single.read_ratio), (0, 1.0));
 }
 

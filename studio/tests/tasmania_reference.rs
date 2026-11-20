@@ -1,7 +1,10 @@
 //! Optional integration check against the Connectivity project's published example data.
 //! Set CONNECTIVITY_DATA_DIR to its `connectivity/data` directory; no fixture is copied here.
 
-use eco_connectivity_studio::{HabitatOutput, Indicator, RunSpec, approximate_radius_reach_km, run};
+use connectivity_core::{Crossing, CrossingMode};
+use eco_connectivity_studio::{
+    DEFAULT_CROSSING, HabitatOutput, Indicator, RunSpec, approximate_radius_reach_km, run,
+};
 use std::path::{Path, PathBuf};
 use terrio::{Window, WindowOptions, open_raster_lazy};
 
@@ -45,18 +48,66 @@ fn matches_tasmania_reference_means() {
         std::env::temp_dir().join(format!("eco-connectivity-reference-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
 
-    let cases = [
+    // Means of the eco-connectivity Python package 3.0 with window_size=3: the legacy handling
+    // (`nodata_crossing=None`, as in 2.x), its default strict crossing, and landmass crossing
+    let landmass = Crossing {
+        mode: CrossingMode::Landmass,
+        ..DEFAULT_CROSSING
+    };
+    let crossings = [
         (
-            "connectedness",
-            Indicator::ConnectedHabitat,
-            0.3594061735617171,
+            "legacy",
+            None,
+            [
+                0.3594061735617171,
+                0.6910263746707314,
+                0.46590158319867997,
+                0.40609480758632494,
+            ],
         ),
-        ("parc", Indicator::Parc, 0.6910263746707314),
-        ("beri-current", Indicator::Beri, 0.46590158319867997),
-        ("beri-futures", Indicator::Beri, 0.40609480758632494),
+        (
+            "strict",
+            Some(DEFAULT_CROSSING),
+            [
+                0.35487514334528825,
+                0.6747182758496973,
+                0.46372830656714736,
+                0.4026544397717447,
+            ],
+        ),
+        (
+            "landmass",
+            Some(landmass),
+            [
+                0.35450184263749523,
+                0.673661208836009,
+                0.46348871411561654,
+                0.40247557513699084,
+            ],
+        ),
     ];
-    for (name, indicator, reference) in cases {
-        let output = directory.join(format!("{name}.tif"));
+    let indicators = [
+        ("connectedness", Indicator::ConnectedHabitat),
+        ("parc", Indicator::Parc),
+        ("beri-current", Indicator::Beri),
+        ("beri-futures", Indicator::Beri),
+    ];
+    let cases = crossings.iter().flat_map(|(mode, crossing, references)| {
+        indicators
+            .iter()
+            .zip(references)
+            .map(move |(&(name, indicator), &reference)| {
+                (
+                    format!("{name}-{mode}"),
+                    name,
+                    indicator,
+                    *crossing,
+                    reference,
+                )
+            })
+    });
+    for (label, name, indicator, crossing, reference) in cases {
+        let output = directory.join(format!("{label}.tif"));
         let spec = RunSpec {
             indicator,
             habitat: habitat.clone(),
@@ -71,16 +122,17 @@ fn matches_tasmania_reference_means() {
                 Vec::new()
             },
             habitat_output: HabitatOutput::Connectedness,
+            crossing,
             output: output.clone(),
             threads: Some(4),
             ..RunSpec::default()
         };
         run(&spec).unwrap();
         let (actual, count) = finite_mean(&output);
-        assert!(count > 0, "{name} has no finite pixels");
+        assert!(count > 0, "{label} has no finite pixels");
         assert!(
             (actual - reference).abs() <= reference.abs() * 1e-5,
-            "{name}: expected {reference}, found {actual}"
+            "{label}: expected {reference}, found {actual}"
         );
     }
     std::fs::remove_dir_all(directory).unwrap();

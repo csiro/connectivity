@@ -1,3 +1,13 @@
+# Eco-Connectivity Studio (development version)
+
+## NoData crossing
+
+* NoData crossing, from `connectivity-core` 0.3.0 and the eco-connectivity Python package 3.0, with the same options and defaults. **NoData crossing** in the Advanced tab chooses **Strict**, **Landmass** or **None (legacy)**, the **Widest gap** in kilometres and the **Crossing cost** relative to intact land; **Defaults** restores strict, 1 km and 4. Headless runs take `--nodata-crossing strict|landmass|none`, `--crossing-width <km>` and `--crossing-cost <x>`. The Guide tab explains the modes.
+* Breaking: runs now default to strict crossing with a width of 1 km and a cost of 4, as the Python package 3.0 does, so results change wherever NoData lies near land. Choose **None (legacy)**, or `--nodata-crossing none`, to reproduce results of 0.2.
+* Tiles read further under a crossing mode, by the crossing width plus one cell rounded up to cells of the coarsest level, as Python's open-border reads do, so tiled runs still match whole-raster runs; the Advanced tab's context per tile includes it. In landmass mode, land joined only outside a tile's context counts as a separate landmass, which the Advanced tab notes. Memory estimates include the crossing's gap test.
+* Run logs use format 2, which always records `nodata_crossing`, with `crossing_width_km` and `crossing_cost` under a mode, and restore in the window and with `--log`. Format 1 logs, which have no crossing keys, restore the legacy handling their runs used. Studio 0.2 cannot read format 2 logs.
+* Builds against `connectivity-core` 0.3.0. With the legacy handling, the Tasmania outputs match those of 0.2.
+
 # Eco-Connectivity Studio 0.2.0
 
 ## Renamed

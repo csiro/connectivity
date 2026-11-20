@@ -32,7 +32,7 @@ cargo run --release -- --cli habitat.tif result.tif
 
 PARC and BERI runs use `--parc <habitat> <protected-areas> <output>`, where the protected areas are a GeoTIFF or a polygon file, and `--beri <habitat> <current-climate> [future-climate ...] <output>`.
 
-Options, before or after the files, set what the window's Analysis and Advanced tabs hold, and the others keep their defaults: `--band`, `--levels`, `--lambdas`, `--max-cost`, `--window`, `--outer-window`, `--window-mode`, `--resistance`, `--habitat-output`, `--pa-to-pa`, the input scales, `--threads` and `--tiles`. `--levels` takes a number of levels, `6` for 1 to 32, or the levels themselves. `--help` lists the options with their defaults:
+Options, before or after the files, set what the window's Analysis and Advanced tabs hold, and the others keep their defaults: `--band`, `--levels`, `--lambdas`, `--max-cost`, `--window`, `--outer-window`, `--window-mode`, `--nodata-crossing`, `--crossing-width`, `--crossing-cost`, `--resistance`, `--habitat-output`, `--pa-to-pa`, the input scales, `--threads` and `--tiles`. `--levels` takes a number of levels, `6` for 1 to 32, or the levels themselves. `--help` lists the options with their defaults:
 
 ```sh
 cargo run --release -- --parc habitat.tif reserves.gpkg parc.tif --levels 5 --lambdas 2,20 --resistance resistance.tif --pa-to-pa
@@ -44,6 +44,16 @@ cargo run --release -- --parc habitat.tif reserves.gpkg parc.tif --levels 5 --la
 - Habitat condition, resistance and protected-area proportions are expected in [0, 1]. Rasters stored on another range, such as percentages or 8-bit values, can be divided into it under **Input scaling** in the **Advanced** tab, or with `--habitat-scale`, `--resistance-scale` and `--pa-scale`. Values are read as stored, then divided by the scale; TIFF scale and offset metadata are not applied automatically.
 - **Multi-band habitat rasters**, such as a condition time series, are analysed one band at a time. Choose a band from the **Band** list that appears under the path, or with `--band <n>`, numbered from 1 as in GDAL. Without a band, a multi-band habitat raster stops the run. Protected-area and resistance rasters must have one band, used with whichever habitat band is chosen; unlike the R and Python packages, the app does not read them at the same band.
 - **Protected-area polygons** for PARC can be a Shapefile, GeoPackage or GeoJSON (`.shp`, `.gpkg`, `.geojson` or `.json`; any other file is read as a raster). Only the first layer is read. The layer needs a CRS and is reprojected to the habitat raster's CRS when it differs. Overlapping polygons count once, and each cell gets the exact share of its area they cover. Input scaling does not apply. See [docs/POLYGONS.md](docs/POLYGONS.md) for details and timings.
+
+## NoData crossing
+
+NoData cells of the habitat raster, such as sea, lakes and rivers, are never habitat, but paths may cross them in narrow gaps. **NoData crossing** in the **Advanced** tab, or `--nodata-crossing`, `--crossing-width` and `--crossing-cost`, sets how, with the options and defaults of the eco-connectivity Python package 3.0:
+
+- **Strict**, the default, crosses NoData only in gaps up to the widest gap, 1 km by default, anywhere and at any level, including rivers and inlets inside one landmass.
+- **Landmass** links separate landmasses only across such gaps; within one landmass, coarse levels still link land across wider water.
+- **None (legacy)**, `--nodata-crossing none`, is the handling of Studio 0.2 and the Python package 2.x, under which coarser levels link land across NoData gaps narrower than about twice their cell size, at no cost. Use it to reproduce their results.
+
+Crossed NoData costs the crossing cost, 4 by default, per unit distance relative to intact land, independent of the maximum traversal cost and resistance, and adds no habitat, protected area or climate. The width is a hard limit; 0 crosses no gap. The defaults are pragmatic, not calibrated ecological thresholds: suitable values depend on the species, resolution, timescale and assessment. Results change wherever NoData lies near land.
 
 ## Large rasters
 
@@ -67,7 +77,7 @@ On the command line, `--log <run.toml> <output.tif>` repeats the run a log recor
 cargo run --release -- --log results/parc.toml results/parc_again.tif --threads 8
 ```
 
-The format is shared with the connectivity R and Python packages, so their logs restore here too. It is described in `docs/RUN_LOG.md` of the [connectivity repository](https://github.com/csiro/connectivity).
+The format is shared with the connectivity R and Python packages, so their logs restore here too. The app writes format 2, which records the NoData crossing and which Studio 0.2 cannot read; a format 1 log, from Studio 0.2, the R package 0.1 or the Python package 2.x, restores the legacy handling its run used. It is described in `docs/RUN_LOG.md` of the [connectivity repository](https://github.com/csiro/connectivity).
 
 ## Installers
 

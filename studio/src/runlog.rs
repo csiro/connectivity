@@ -1,18 +1,22 @@
 //! Run logs: a text record, beside each output, of the settings that produced it. The format
 //! is shared with the connectivity R and Python packages and described in `docs/RUN_LOG.md`
 //! of the connectivity repository.
+//!
+//! Format 2, written since the Python package 3.0 and Studio 0.3, always records the NoData
+//! crossing. A format 1 log has no crossing keys and describes a run with the legacy handling,
+//! then the only one, so it is restored as `"none"`, never as the newer strict default.
 
 use crate::polygons::is_polygon_file;
 use crate::spec::{HabitatOutput, Indicator, RunSpec};
 use anyhow::{Context, Result, bail, ensure};
-use connectivity_core::WindowMode;
+use connectivity_core::{Crossing, CrossingMode, WindowMode};
 use std::fmt::{Display, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use toml::{Table, Value};
 
 /// The run log format this version writes, and the newest it reads.
-pub const LOG_FORMAT: i64 = 1;
+pub const LOG_FORMAT: i64 = 2;
 
 const INDICATORS: [(Indicator, &str); 3] = [
     (Indicator::ConnectedHabitat, "connected_habitat"),
@@ -34,6 +38,14 @@ pub const HABITAT_OUTPUTS: [(HabitatOutput, &str); 3] = [
 pub const WINDOW_MODES: [(WindowMode, &str); 2] = [
     (WindowMode::Circular, "circular"),
     (WindowMode::Square, "square"),
+];
+
+/// NoData crossing modes by the names run logs and the command line give them; `None`, `"none"`,
+/// is the legacy handling.
+pub const NODATA_CROSSINGS: [(Option<CrossingMode>, &str); 3] = [
+    (Some(CrossingMode::Strict), "strict"),
+    (Some(CrossingMode::Landmass), "landmass"),
+    (None, "none"),
 ];
 
 /// The run log of `output`: its path with a `.toml` extension.
@@ -62,7 +74,10 @@ pub fn format_run_log(spec: &RunSpec, created: SystemTime, elapsed: Duration) ->
     log.entry("format", LOG_FORMAT);
     log.entry(
         "software",
-        quoted(concat!("Eco-Connectivity Studio ", env!("CARGO_PKG_VERSION"))),
+        quoted(concat!(
+            "Eco-Connectivity Studio ",
+            env!("CARGO_PKG_VERSION")
+        )),
     );
     log.entry(
         "engine",
@@ -90,6 +105,13 @@ pub fn format_run_log(spec: &RunSpec, created: SystemTime, elapsed: Duration) ->
     log.entry("window_size", spec.window_size);
     log.entry("outer_window", spec.outer_window);
     log.entry("window_mode", quoted(name(&WINDOW_MODES, spec.window_mode)));
+    // Always written, so a log of a legacy run is never restored with a newer default
+    let mode = spec.crossing.map(|crossing| crossing.mode);
+    log.entry("nodata_crossing", quoted(name(&NODATA_CROSSINGS, mode)));
+    if let Some(crossing) = spec.crossing {
+        log.entry("crossing_width_km", crossing.width);
+        log.entry("crossing_cost", crossing.cost);
+    }
     log.entry("condition_scale", spec.habitat_scale);
     if spec.indicator == Indicator::Parc {
         // Polygon coverage is a proportion already, so it is not scaled
@@ -153,6 +175,8 @@ pub struct RunLog {
     pub window_size: i32,
     pub outer_window: i32,
     pub window_mode: WindowMode,
+    /// The NoData crossing; `None` for the legacy handling, as in every format 1 log.
+    pub crossing: Option<Crossing>,
     pub habitat_scale: f32,
     pub protected_areas_scale: f32,
     pub resistance_scale: f32,
@@ -200,6 +224,7 @@ impl RunLog {
             window_size: self.window_size,
             outer_window: self.outer_window,
             window_mode: self.window_mode,
+            crossing: self.crossing,
             threads: None,
             habitat_scale: self.habitat_scale,
             resistance_scale: self.resistance_scale,
@@ -300,6 +325,30 @@ pub fn parse_run_log(text: &str) -> Result<RunLog> {
                 .context("band must be numbered from 1")
         })
         .transpose()?;
+    let crossing = match parameters.get("nodata_crossing") {
+        // Format 1 knew only the legacy handling
+        None if format < 2 => None,
+        None => bail!("The run log has no nodata_crossing in [parameters]"),
+        Some(_) => match parameters.named(&NODATA_CROSSINGS, "nodata_crossing")? {
+            None => None,
+            Some(mode) => {
+                let width = real(
+                    parameters.required("crossing_width_km")?,
+                    "crossing_width_km",
+                )? as f32;
+                ensure!(
+                    width.is_finite() && width >= 0.0,
+                    "crossing_width_km must be finite and at least 0"
+                );
+                let cost = real(parameters.required("crossing_cost")?, "crossing_cost")? as f32;
+                ensure!(
+                    cost.is_finite() && cost >= 1.0,
+                    "crossing_cost must be finite and at least 1"
+                );
+                Some(Crossing { mode, width, cost })
+            }
+        },
+    };
     let mut unsupported = Vec::new();
     if inputs.get("polygon_mask").is_some() {
         unsupported.push("polygon mask");
@@ -322,6 +371,7 @@ pub fn parse_run_log(text: &str) -> Result<RunLog> {
         window_size,
         outer_window,
         window_mode: parameters.named(&WINDOW_MODES, "window_mode")?,
+        crossing,
         habitat_scale: scale("condition_scale")?,
         protected_areas_scale: scale("protected_areas_scale")?,
         resistance_scale: scale("resistance_scale")?,
@@ -499,7 +549,7 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::Tiling;
+    use crate::spec::{DEFAULT_CROSSING, Tiling};
 
     fn at(seconds: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds)
@@ -511,7 +561,10 @@ mod tests {
             log_path(Path::new("maps/connected_habitat.tif")),
             Path::new("maps/connected_habitat.toml")
         );
-        assert_eq!(log_path(Path::new("beri.v2.TIFF")), Path::new("beri.v2.toml"));
+        assert_eq!(
+            log_path(Path::new("beri.v2.TIFF")),
+            Path::new("beri.v2.toml")
+        );
         assert!(is_run_log(Path::new("maps/parc.TOML")));
         assert!(!is_run_log(Path::new("maps/parc.log")));
         assert!(!is_run_log(Path::new("maps/parc.tif")));
@@ -533,6 +586,7 @@ mod tests {
         assert_eq!(parsed["key"].as_str(), Some(text));
     }
 
+    // The example of `docs/RUN_LOG.md`, written by the Python package 3.0; Studio adds its tiles
     #[cfg(unix)]
     #[test]
     fn writes_the_documented_example() {
@@ -549,7 +603,7 @@ mod tests {
         let log = format_run_log(&spec, at(1_794_366_855), Duration::from_millis(42_480));
         let expected = format!(
             r#"# Connectivity run log
-format = 1
+format = 2
 software = "Eco-Connectivity Studio {}"
 engine = "connectivity-core {}"
 created = "2026-11-11T03:14:15Z"
@@ -564,6 +618,9 @@ max_cost = 2
 window_size = 5
 outer_window = 9
 window_mode = "circular"
+nodata_crossing = "strict"
+crossing_width_km = 1
+crossing_cost = 4
 condition_scale = 1
 resistance_scale = 100
 
@@ -628,6 +685,7 @@ tiles = [2, 2]
                 (spec.max_cost, spec.window_size, spec.outer_window)
             );
             assert_eq!(log.window_mode, spec.window_mode);
+            assert_eq!(log.crossing, spec.crossing);
             assert_eq!(log.habitat_scale, spec.habitat_scale);
             assert_eq!(log.habitat, Some(absolute(&spec.habitat)));
             assert_eq!(log.resistance, spec.resistance.as_deref().map(absolute));
@@ -653,6 +711,74 @@ tiles = [2, 2]
                 }
             }
         }
+    }
+
+    #[test]
+    fn nodata_crossing_is_logged_and_restored() {
+        let spec = |crossing| RunSpec {
+            habitat: "h.tif".into(),
+            output: "o.tif".into(),
+            crossing,
+            ..RunSpec::default()
+        };
+        let landmass = Crossing {
+            mode: CrossingMode::Landmass,
+            width: 0.25,
+            cost: 1.5,
+        };
+        let text = format_run_log(&spec(Some(landmass)), at(0), Duration::ZERO);
+        assert!(
+            text.contains(
+                "window_mode = \"circular\"\nnodata_crossing = \"landmass\"\n\
+                 crossing_width_km = 0.25\ncrossing_cost = 1.5\ncondition_scale = 1\n"
+            ),
+            "{text}"
+        );
+        let log = parse_run_log(&text).unwrap();
+        assert_eq!(log.crossing, Some(landmass));
+        assert_eq!(
+            log.spec("again.tif".into()).unwrap().crossing,
+            Some(landmass)
+        );
+        // The legacy handling is written as "none", without width and cost
+        let legacy = format_run_log(&spec(None), at(0), Duration::ZERO);
+        assert!(
+            legacy.contains("nodata_crossing = \"none\"\ncondition_scale"),
+            "{legacy}"
+        );
+        assert!(!legacy.contains("crossing_width_km") && !legacy.contains("crossing_cost"));
+        assert_eq!(parse_run_log(&legacy).unwrap().crossing, None);
+
+        let error = |text: &str| parse_run_log(text).unwrap_err().to_string();
+        let strict = format_run_log(&spec(Some(DEFAULT_CROSSING)), at(0), Duration::ZERO);
+        assert!(
+            error(&strict.replace("\"strict\"", "\"bridges\""))
+                .contains("\"strict\", \"landmass\", \"none\"")
+        );
+        assert!(
+            error(&strict.replace("crossing_width_km = 1\n", "")).contains("no crossing_width_km")
+        );
+        assert!(
+            error(&strict.replace("crossing_width_km = 1", "crossing_width_km = -1"))
+                .contains("at least 0")
+        );
+        assert!(
+            error(&strict.replace("crossing_cost = 4", "crossing_cost = 0.5"))
+                .contains("at least 1")
+        );
+        assert!(
+            error(&strict.replace("crossing_cost = 4", "crossing_cost = nan"))
+                .contains("at least 1")
+        );
+        // Format 2 always records the crossing; format 1 knew only the legacy handling
+        let unrecorded = strict
+            .lines()
+            .filter(|line| !line.starts_with("nodata_crossing") && !line.starts_with("crossing_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(error(&unrecorded).contains("no nodata_crossing"));
+        let format1 = unrecorded.replace("format = 2", "format = 1");
+        assert_eq!(parse_run_log(&format1).unwrap().crossing, None);
     }
 
     #[test]
@@ -752,7 +878,7 @@ threads = 4
         let error = |text: &str| parse_run_log(text).unwrap_err().to_string();
         assert!(error("2026-11-11 run finished").starts_with("Not a run log"));
         assert!(error("[parameters]\nindicator = \"parc\"").contains("no format number"));
-        assert!(error("format = 2\n[parameters]").contains("newer"));
+        assert!(error("format = 3\n[parameters]").contains("newer"));
         assert!(error("format = 1\n[parameters]\nindicator = \"parc\"").contains("lambdas_km"));
         let bad_levels = "format = 1\n[parameters]\nindicator = \"beri\"\nlambdas_km = [2]\n\
                           levels = [2, 4]\nmax_cost = 2\nwindow_size = 3\nouter_window = 9\n\

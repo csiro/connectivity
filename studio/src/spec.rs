@@ -1,6 +1,16 @@
 use anyhow::{Result, ensure};
-use connectivity_core::WindowMode;
+use connectivity_core::{Crossing, CrossingMode, WindowMode};
 use std::path::PathBuf;
+
+/// The default NoData crossing of the eco-connectivity Python package 3.0 and the R package:
+/// strict, gaps up to 1 km wide, at four times the cost of intact land. `connectivity-core`'s own
+/// `Config::default()` uses a width of 0.5 km. The width and cost are pragmatic defaults, not
+/// calibrated ecological thresholds.
+pub const DEFAULT_CROSSING: Crossing = Crossing {
+    mode: CrossingMode::Strict,
+    width: 1.0,
+    cost: 4.0,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HabitatOutput {
@@ -62,6 +72,10 @@ pub struct RunSpec {
     pub window_size: i32,
     pub outer_window: i32,
     pub window_mode: WindowMode,
+    /// How paths cross NoData cells of the habitat raster; `None` is the legacy handling of
+    /// Studio 0.2 and the Python package 2.x, under which coarse levels link land across narrow
+    /// NoData gaps at no cost.
+    pub crossing: Option<Crossing>,
     pub threads: Option<usize>,
     pub habitat_scale: f32,
     pub resistance_scale: f32,
@@ -89,6 +103,7 @@ impl Default for RunSpec {
             window_size: 3,
             outer_window: 9,
             window_mode: WindowMode::Circular,
+            crossing: Some(DEFAULT_CROSSING),
             threads: None,
             habitat_scale: 1.0,
             resistance_scale: 1.0,
@@ -184,6 +199,16 @@ impl RunSpec {
             self.outer_window >= self.window_size && self.outer_window % 2 == 1,
             "Outer window must be odd and at least the local window"
         );
+        if let Some(crossing) = self.crossing {
+            ensure!(
+                crossing.width.is_finite() && crossing.width >= 0.0,
+                "NoData crossing width must be finite and at least 0 km"
+            );
+            ensure!(
+                crossing.cost.is_finite() && crossing.cost >= 1.0,
+                "NoData crossing cost must be finite and at least 1"
+            );
+        }
         ensure!(
             self.threads.is_none_or(|n| n > 0),
             "CPU threads must be positive"

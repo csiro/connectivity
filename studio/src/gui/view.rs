@@ -50,7 +50,23 @@ const SPATIAL_ROW_WIDTH: f32 = 600.0;
 const GEOTIFF_HINT: &str = "Select or drop a GeoTIFF…";
 const PROTECTED_AREAS_HINT: &str = "Select or drop a proportion GeoTIFF or polygons…";
 
-const CONTEXT_HELP: &str = "Each tile also reads this far beyond its edges, so cells near the edges see the same neighbourhood as in a whole-raster run: (outer window + 4) × largest resolution level, as in the eco-connectivity Python package.";
+const CONTEXT_HELP: &str = "Each tile also reads this far beyond its edges, so cells near the edges see the same neighbourhood as in a whole-raster run: (outer window + 4) × largest resolution level, plus the NoData crossing width, as in the eco-connectivity Python package.";
+
+const CROSSING_MODES: [(Option<CrossingMode>, &str); 3] = [
+    (Some(CrossingMode::Strict), "Strict"),
+    (Some(CrossingMode::Landmass), "Landmass"),
+    (None, "None (legacy)"),
+];
+
+const CROSSING_TOOLTIPS: [&str; 3] = [
+    "No NoData gap wider than the width is crossed anywhere, at any level, including rivers and inlets inside one landmass",
+    "Separate landmasses are linked only across gaps up to the width; within one landmass, coarse levels still link land across wider water",
+    "The legacy handling of Studio 0.2 and the Python package 2.x, which ignores width and cost; reproduces their results",
+];
+
+const CROSSING_WIDTH_HELP: &str = "Widest NoData gap crossed, in kilometres: a hard limit, whatever the cost. 0 crosses no gap; use it when NoData marks areas that should not be traversed.";
+
+const CROSSING_COST_HELP: &str = "Movement cost of crossed NoData per unit distance, relative to intact land, at least 1: 4 costs four times as much. It is independent of the maximum traversal cost and resistance, and may exceed them.";
 
 const REACH_HELP: &str = "Approximate one-sided reach at the raster centre: outer window × largest resolution level × base-cell size. A range shows east–west to north–south reach when the two differ.";
 
@@ -1258,6 +1274,7 @@ impl Studio {
         } else {
             Err(String::new())
         };
+        self.crossing_card(ui, &p);
         card(
             ui,
             None,
@@ -1310,8 +1327,16 @@ impl Studio {
                     ui.horizontal(|ui| match &preview {
                         Ok(preview) => {
                             let km = km_range(preview.context_km);
+                            let help = if preview.crossing_px > 0 {
+                                format!(
+                                    "{CONTEXT_HELP} {} of these cells are for the NoData crossing.",
+                                    preview.crossing_px
+                                )
+                            } else {
+                                CONTEXT_HELP.to_owned()
+                            };
                             value_chip(ui, &format!("{} cells · {km} km", preview.context_px))
-                                .on_hover_text(CONTEXT_HELP);
+                                .on_hover_text(help);
                         }
                         Err(_) => {
                             unit(ui, "—").on_hover_text(
@@ -1321,6 +1346,11 @@ impl Studio {
                     });
                 });
                 match &preview {
+                    Ok(_) if self.crossing_mode == Some(CrossingMode::Landmass) => note(
+                        ui,
+                        "In tiles, landmass crossing treats land joined only outside a tile's context as separate landmasses, so results near such land can differ from a whole-raster run.",
+                        p.warning,
+                    ),
                     Ok(preview) if preview.read_ratio > HIGH_READ_RATIO => note(
                         ui,
                         &format!(
@@ -1400,6 +1430,89 @@ impl Studio {
                     "The log records the indicator, settings, inputs and output of a finished run. Drop a run log anywhere on this window to restore its settings and the inputs that still exist; logs written by the connectivity R and Python packages restore too.",
                     p.muted,
                 );
+            },
+        );
+    }
+
+    /// How paths cross NoData cells of the habitat raster, with the eco-connectivity Python
+    /// package's options and defaults.
+    fn crossing_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        card(
+            ui,
+            None,
+            "NoData crossing",
+            "How paths cross NoData gaps in the habitat raster, such as sea, lakes and rivers.",
+            |ui| {
+                field(ui, "Crossing", false, |ui| {
+                    ui.horizontal(|ui| {
+                        segmented(
+                            ui,
+                            &mut self.crossing_mode,
+                            &CROSSING_MODES,
+                            &CROSSING_TOOLTIPS,
+                            FORM_SEGMENTS,
+                        );
+                        ui.add_space(INLINE_GAP);
+                        let defaults = self.crossing() == Some(DEFAULT_CROSSING);
+                        let reset = side_button(ui, !defaults, "Defaults").on_hover_text(format!(
+                            "Strict, {} km and a cost of {}, as in the eco-connectivity Python package 3.0",
+                            DEFAULT_CROSSING.width, DEFAULT_CROSSING.cost
+                        ));
+                        if reset.clicked() {
+                            self.crossing_mode = Some(DEFAULT_CROSSING.mode);
+                            self.crossing_width = DEFAULT_CROSSING.width;
+                            self.crossing_cost = DEFAULT_CROSSING.cost;
+                        }
+                    });
+                });
+                let legacy = self.crossing_mode.is_none();
+                let ignored = "Ignored by the legacy handling.";
+                field(ui, "Widest gap", false, |ui| {
+                    ui.add_enabled_ui(!legacy, |ui| {
+                        ui.horizontal(|ui| {
+                            number(
+                                ui,
+                                egui::DragValue::new(&mut self.crossing_width)
+                                    .speed(0.05)
+                                    .range(0.0..=f32::MAX)
+                                    .max_decimals(3)
+                                    .update_while_editing(false),
+                            )
+                            .on_hover_text(CROSSING_WIDTH_HELP);
+                            unit(ui, "km");
+                        });
+                    })
+                    .response
+                    .on_disabled_hover_text(ignored);
+                });
+                field(ui, "Crossing cost", false, |ui| {
+                    ui.add_enabled_ui(!legacy && self.crossing_width > 0.0, |ui| {
+                        ui.horizontal(|ui| {
+                            number(
+                                ui,
+                                egui::DragValue::new(&mut self.crossing_cost)
+                                    .speed(0.1)
+                                    .range(1.0..=f32::MAX)
+                                    .max_decimals(3)
+                                    .update_while_editing(false),
+                            )
+                            .on_hover_text(CROSSING_COST_HELP);
+                            unit(ui, "× intact land");
+                        });
+                    })
+                    .response
+                    .on_disabled_hover_text(if legacy {
+                        ignored
+                    } else {
+                        "No gap is crossed at a width of 0, so the cost has no effect."
+                    });
+                });
+                let text = if legacy {
+                    "The legacy handling of Studio 0.2 and the Python package 2.x: the finest level never crosses NoData, but coarser levels link land on both sides of gaps narrower than about twice their cell size, at no cost. Choose it to reproduce results of those versions."
+                } else {
+                    "NoData in gaps up to the widest gap is crossed at the crossing cost and carries no habitat, protected area or climate; wider gaps are never crossed. The defaults, strict with 1 km and a cost of 4, are those of the eco-connectivity Python package 3.0: pragmatic choices, not calibrated ecological thresholds, so suit them to the species, resolution and timescale."
+                };
+                note(ui, text, p.muted);
             },
         );
     }

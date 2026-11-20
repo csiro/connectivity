@@ -11,14 +11,14 @@ mod tiles;
 pub use memory::{MemoryCheck, check_memory, suggest_tiling};
 pub use polygons::{POLYGON_EXTENSIONS, is_polygon_file};
 pub use runlog::{
-    HABITAT_OUTPUTS, LOG_FORMAT, RunLog, WINDOW_MODES, format_run_log, is_run_log, log_path,
-    parse_run_log, read_run_log, write_run_log,
+    HABITAT_OUTPUTS, LOG_FORMAT, NODATA_CROSSINGS, RunLog, WINDOW_MODES, format_run_log,
+    is_run_log, log_path, parse_run_log, read_run_log, write_run_log,
 };
-pub use spec::{HabitatOutput, Indicator, RunSpec, Tiling};
+pub use spec::{DEFAULT_CROSSING, HabitatOutput, Indicator, RunSpec, Tiling};
 
 use anyhow::{Context, Result, bail, ensure};
 use connectivity_core::ndarray::{Array2, s};
-use connectivity_core::{Config, Inputs, connectivity, level_transforms};
+use connectivity_core::{Config, Crossing, Inputs, connectivity, level_transforms};
 use geo_io::{
     BandReader, Grid, OutputWriter, matching_grid, open_band, open_raster, open_single_band,
     read_multiband_f32,
@@ -70,6 +70,9 @@ pub fn band_names(path: &Path) -> Result<Vec<Option<String>>> {
 pub struct TilePreview {
     /// The most base pixels a tile reads beyond its edge.
     pub context_px: usize,
+    /// Of those, the base pixels read for the NoData crossing's gap test, beyond the windows'
+    /// reach; 0 without a crossing mode.
+    pub crossing_px: usize,
     /// That context in kilometres east–west and north–south, at the raster centre.
     pub context_km: (f64, f64),
     /// Cells read per cell computed, over all tiles.
@@ -77,18 +80,22 @@ pub struct TilePreview {
 }
 
 /// Preview `tiling` on the habitat raster for windows reaching `outer_window` cells at
-/// `max_level`. Fails when the raster has too few blocks of `max_level` pixels for the layout.
+/// `max_level`, with the NoData `crossing` of the run. Fails when the raster has too few blocks
+/// of `max_level` pixels for the layout.
 pub fn preview_tiles(
     habitat: &Path,
     tiling: Tiling,
     max_level: usize,
     outer_window: i32,
+    crossing: Option<Crossing>,
 ) -> Result<TilePreview> {
     let (_, grid) = open_raster(habitat)?;
     let tiles = tiles::uniform(&grid, tiling.rows, tiling.cols, max_level)?;
+    let context = tiles::context(&grid, max_level, outer_window, crossing);
+    let crossing_px = tiles::crossing_pad(&grid, crossing, max_level) as usize * max_level;
     let (mut rows, mut cols, mut read_cells) = (0, 0, 0.0);
     for tile in &tiles {
-        let read = tile.read_window(&grid, max_level, outer_window);
+        let read = tile.read_window(&grid, max_level, context);
         rows = rows
             .max(tile.rows.start - read.y)
             .max(read.y + read.height - tile.rows.end);
@@ -100,6 +107,7 @@ pub fn preview_tiles(
     let (east_west, north_south) = geo_io::cell_size_km_at_center(habitat)?;
     Ok(TilePreview {
         context_px: rows.max(cols),
+        crossing_px,
         context_km: (cols as f64 * east_west, rows as f64 * north_south),
         read_ratio: read_cells / (grid.width as f64 * grid.height as f64),
     })
@@ -166,11 +174,12 @@ pub fn run_with_progress(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> 
     });
     let mut output = OutputWriter::create(&spec.output, &grid)?;
     let (mut done, mut fallback, mut computed) = (0, 0, false);
+    let context = tiles::context(&grid, max_level, spec.outer_window, spec.crossing);
     // Balanced tile rows span the full width, so each one completes a band of output rows
     for row in tiles.chunk_by(|a, b| a.rows == b.rows) {
         let mut band = Array2::from_elem((row[0].rows.len(), grid.width), f32::NAN);
         for tile in row {
-            let read = tile.read_window(&grid, max_level, spec.outer_window);
+            let read = tile.read_window(&grid, max_level, context);
             let result = compute(spec, &mut sources, &pool, read, tile.core())
                 .with_context(|| format!("Tile {} of {total}", done + 1))?;
             if let Some((values, cells)) = result {
@@ -381,6 +390,7 @@ fn compute(
         offsets,
         window_mode: spec.window_mode,
         pa_to_pa,
+        crossing: spec.crossing,
     };
     let result = pool.install(|| connectivity(&inputs, &config))?;
     let mut result = if read == core {

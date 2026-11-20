@@ -1,10 +1,10 @@
 //! The command line of headless runs: an indicator's input and output files, or a run log to
 //! repeat, with options for the settings the window's Analysis and Advanced tabs hold.
 
-use connectivity_core::WindowMode;
+use connectivity_core::{Crossing, CrossingMode, WindowMode};
 use eco_connectivity_studio::{
-    HABITAT_OUTPUTS, HabitatOutput, Indicator, POLYGON_EXTENSIONS, RunSpec, Tiling, WINDOW_MODES,
-    read_run_log,
+    DEFAULT_CROSSING, HABITAT_OUTPUTS, HabitatOutput, Indicator, NODATA_CROSSINGS,
+    POLYGON_EXTENSIONS, RunSpec, Tiling, WINDOW_MODES, read_run_log,
 };
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -44,6 +44,10 @@ struct Options {
     window_size: Option<i32>,
     outer_window: Option<i32>,
     window_mode: Option<WindowMode>,
+    /// `Some(None)` asks for the legacy handling.
+    nodata_crossing: Option<Option<CrossingMode>>,
+    crossing_width: Option<f32>,
+    crossing_cost: Option<f32>,
     habitat_output: Option<HabitatOutput>,
     resistance: Option<PathBuf>,
     pa_to_pa: bool,
@@ -67,6 +71,8 @@ pub fn usage() -> String {
     let outputs: Vec<_> = HABITAT_OUTPUTS.iter().map(|(_, name)| *name).collect();
     let lambdas: Vec<_> = defaults.lambdas_km.iter().map(f32::to_string).collect();
     let polygons: Vec<_> = POLYGON_EXTENSIONS.iter().map(|e| format!(".{e}")).collect();
+    let crossings: Vec<_> = NODATA_CROSSINGS.iter().map(|(_, name)| *name).collect();
+    let crossing = defaults.crossing.unwrap_or(DEFAULT_CROSSING);
     format!(
         "Eco-Connectivity Studio: Connected Habitat, PARC-connectedness and BERI for GeoTIFF rasters.
 Without arguments, it opens its window.
@@ -92,6 +98,12 @@ Options:
   --window <cells>          Local window, an odd number of cells [default: {window}]
   --outer-window <cells>    Outer window, odd, at least the local window [default: {outer}]
   --window-mode <mode>      {window_modes} [default: {window_mode}]
+  --nodata-crossing <mode>  How paths cross NoData gaps: {crossings}
+                            [default: {crossing_mode}]; none is the legacy handling
+                            of Studio 0.2 and the Python package 2.x
+  --crossing-width <km>     Widest NoData gap crossed, at least 0 [default: {crossing_width}]
+  --crossing-cost <x>       Cost of crossed NoData per unit distance relative to
+                            intact land, at least 1 [default: {crossing_cost}]
   --resistance <file.tif>   Resistance raster; without one, condition sets movement cost
   --habitat-output <name>   Output of --cli [default: {output}], one of
                             {outputs}
@@ -111,6 +123,10 @@ Options:
         outer = defaults.outer_window,
         window_modes = window_modes.join(" or "),
         window_mode = name_of(&WINDOW_MODES, defaults.window_mode),
+        crossings = crossings.join(", "),
+        crossing_mode = name_of(&NODATA_CROSSINGS, defaults.crossing.map(|c| c.mode)),
+        crossing_width = crossing.width,
+        crossing_cost = crossing.cost,
         outputs = outputs.join(", "),
         output = name_of(&HABITAT_OUTPUTS, defaults.habitat_output),
         habitat_scale = defaults.habitat_scale,
@@ -262,6 +278,11 @@ impl Options {
             "--window" => self.window_size = Some(number(name, text)?),
             "--outer-window" => self.outer_window = Some(number(name, text)?),
             "--window-mode" => self.window_mode = Some(named(name, &WINDOW_MODES, text)?),
+            "--nodata-crossing" => {
+                self.nodata_crossing = Some(named(name, &NODATA_CROSSINGS, text)?);
+            }
+            "--crossing-width" => self.crossing_width = Some(number(name, text)?),
+            "--crossing-cost" => self.crossing_cost = Some(number(name, text)?),
             "--habitat-output" => self.habitat_output = Some(named(name, &HABITAT_OUTPUTS, text)?),
             "--habitat-scale" => self.habitat_scale = Some(number(name, text)?),
             "--resistance-scale" => self.resistance_scale = Some(number(name, text)?),
@@ -305,6 +326,25 @@ impl Options {
         replace(&mut spec.window_size, self.window_size);
         replace(&mut spec.outer_window, self.outer_window);
         replace(&mut spec.window_mode, self.window_mode);
+        // A mode keeps the width and cost of the log, or the defaults after a legacy log
+        if let Some(mode) = self.nodata_crossing {
+            let base = spec.crossing.unwrap_or(DEFAULT_CROSSING);
+            spec.crossing = mode.map(|mode| Crossing { mode, ..base });
+        }
+        if self.crossing_width.is_some() || self.crossing_cost.is_some() {
+            let Some(crossing) = &mut spec.crossing else {
+                let name = if self.crossing_width.is_some() {
+                    "--crossing-width"
+                } else {
+                    "--crossing-cost"
+                };
+                return Err(format!(
+                    "{name} has no effect without a NoData crossing mode; add --nodata-crossing strict or landmass"
+                ));
+            };
+            replace(&mut crossing.width, self.crossing_width);
+            replace(&mut crossing.cost, self.crossing_cost);
+        }
         replace(&mut spec.habitat_output, self.habitat_output);
         replace(&mut spec.habitat_scale, self.habitat_scale);
         replace(&mut spec.resistance_scale, self.resistance_scale);
@@ -465,6 +505,37 @@ mod tests {
         assert_eq!(spec("--cli h.tif o.tif").band, None);
         assert!(error("--cli h.tif o.tif --band 0").contains("numbered from 1"));
         assert!(error("--cli h.tif o.tif --band two").contains("needs a number"));
+        // NoData crossing: the mode, width and cost apart or together
+        assert_eq!(spec("--cli h.tif o.tif").crossing, Some(DEFAULT_CROSSING));
+        assert_eq!(
+            spec("--cli h.tif o.tif --nodata-crossing none").crossing,
+            None
+        );
+        let landmass = Crossing {
+            mode: CrossingMode::Landmass,
+            ..DEFAULT_CROSSING
+        };
+        assert_eq!(
+            spec("--cli h.tif o.tif --nodata-crossing landmass").crossing,
+            Some(landmass)
+        );
+        let custom = Crossing {
+            width: 0.25,
+            cost: 2.0,
+            ..landmass
+        };
+        assert_eq!(
+            spec("--nodata-crossing landmass --crossing-width 0.25 --crossing-cost=2 --cli h.tif o.tif")
+                .crossing,
+            Some(custom)
+        );
+        assert_eq!(
+            spec("--cli h.tif o.tif --crossing-width 0").crossing,
+            Some(Crossing {
+                width: 0.0,
+                ..DEFAULT_CROSSING
+            })
+        );
         // After --, every argument is a file
         assert_eq!(spec("--cli -- -h.tif o.tif").habitat, Path::new("-h.tif"));
     }
@@ -476,6 +547,8 @@ mod tests {
         let text = usage();
         assert!(text.contains("[default: 6]") && text.contains("[default: 2,20,200]"));
         assert!(text.contains("circular or square [default: circular]"));
+        assert!(text.contains("strict, landmass, none\n") && text.contains("[default: strict]"));
+        assert!(text.contains("[default: 1]") && text.contains("[default: 4]"));
     }
 
     #[test]
@@ -530,6 +603,22 @@ mod tests {
                 "Unknown option --frobnicate",
             ),
             ("--cli=h.tif o.tif", "--cli takes no value"),
+            (
+                "--cli h.tif o.tif --nodata-crossing bridges",
+                "strict, landmass, none, not \"bridges\"",
+            ),
+            (
+                "--cli h.tif o.tif --nodata-crossing none --crossing-width 2",
+                "--crossing-width has no effect without a NoData crossing mode",
+            ),
+            (
+                "--cli h.tif o.tif --nodata-crossing none --crossing-cost 2",
+                "--crossing-cost has no effect",
+            ),
+            (
+                "--cli h.tif o.tif --crossing-cost four",
+                "--crossing-cost needs a number",
+            ),
             ("--pa-to-pa=yes --parc h p o", "--pa-to-pa takes no value"),
         ];
         for (text, expected) in cases {
@@ -594,6 +683,25 @@ mod tests {
         assert_eq!(spec.levels, [1, 2]);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("polygon mask"), "{notes:?}");
+
+        // A format 1 log restores the legacy handling; a mode given with it takes the defaults
+        assert_eq!(spec.crossing, None);
+        let text = format!("--log {} o.tif --crossing-width 2", foreign.display());
+        assert!(error(&text).contains("no effect without a NoData crossing mode"));
+        let text = format!(
+            "--log {} o.tif --nodata-crossing strict --crossing-cost 3",
+            foreign.display()
+        );
+        let Ok(Command::Run { spec, .. }) = parse(&args(&text)) else {
+            panic!("{text}");
+        };
+        assert_eq!(
+            spec.crossing,
+            Some(Crossing {
+                cost: 3.0,
+                ..DEFAULT_CROSSING
+            })
+        );
 
         let missing = error(&format!(
             "--log {} o.tif",

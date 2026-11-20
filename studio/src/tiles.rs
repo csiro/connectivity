@@ -4,6 +4,7 @@
 
 use crate::geo_io::{BandReader, Grid};
 use anyhow::{Result, bail, ensure};
+use connectivity_core::Crossing;
 use connectivity_core::ndarray::{Array2, Axis, s};
 use std::ops::Range;
 use terrio::Window;
@@ -31,13 +32,14 @@ impl Tile {
     }
 
     /// The core buffered as `read_raster` buffers a tile polygon for an open border: by
-    /// `(outer_window + 3) * max_level` pixels of the coarser axis plus half a pixel, rounded out
+    /// `(context + 3) * max_level` pixels of the coarser axis plus half a pixel, rounded out
     /// to whole pixels, snapped out to the `max_level` grid and clipped to the raster. For square
-    /// pixels this adds `(outer_window + 4) * max_level` pixels to each inner side.
-    pub fn read_window(&self, grid: &Grid, max_level: usize, outer_window: i32) -> Window {
+    /// pixels this adds `(context + 4) * max_level` pixels to each inner side. `context` is in
+    /// coarsest-level cells: the outer window, plus [`crossing_pad`] under a NoData crossing.
+    pub fn read_window(&self, grid: &Grid, max_level: usize, context: i32) -> Window {
         let (x_size, y_size) = (grid.transform[1].abs(), grid.transform[5].abs());
         let pixel = x_size.max(y_size);
-        let pad = (outer_window as f64 + 3.0) * max_level as f64 * pixel + 0.5 * pixel;
+        let pad = (context as f64 + 3.0) * max_level as f64 * pixel + 0.5 * pixel;
         let span = |range: &Range<usize>, size: usize, cell: f64| {
             let start = (range.start as f64 - pad / cell).floor().max(0.0) as usize;
             let stop = ((range.end as f64 + pad / cell).ceil() as usize).min(size);
@@ -48,6 +50,45 @@ impl Tile {
         let rows = span(&self.rows, grid.height, y_size);
         let cols = span(&self.cols, grid.width, x_size);
         Window::new(cols.start, rows.start, cols.len(), rows.len())
+    }
+}
+
+/// Coarsest-level cells a tile reads beyond its windows' reach under `crossing`, so that NoData
+/// gaps up to its width near the tile's cells are judged as in the whole raster: the width in the
+/// raster's narrowest cells, plus one cell, as `_crossing_pad` of the Python package adds to an
+/// open-border read. 0 without a crossing mode or for a width of 0.
+pub(crate) fn crossing_pad(grid: &Grid, crossing: Option<Crossing>, max_level: usize) -> i32 {
+    let Some(crossing) = crossing.filter(|c| c.width > 0.0) else {
+        return 0;
+    };
+    let cells = (f64::from(crossing.width) / narrowest_cell_km(grid)).ceil() + 1.0;
+    // Saturates for absurd widths or degenerate cells, which the core then refuses
+    (cells / max_level as f64).ceil().min(f64::from(i32::MAX)) as i32
+}
+
+/// The tile context in coarsest-level cells: the outer window, plus [`crossing_pad`].
+pub(crate) fn context(
+    grid: &Grid,
+    max_level: usize,
+    outer_window: i32,
+    crossing: Option<Crossing>,
+) -> i32 {
+    outer_window.saturating_add(crossing_pad(grid, crossing, max_level))
+}
+
+/// The shorter side of the raster's cells in kilometres, measured along rows and columns so that
+/// rotated grids keep their cell size. On geographic grids cells are narrowest at the latitude
+/// farthest from the equator, capped at 89°, on the core's 6371 km sphere.
+pub(crate) fn narrowest_cell_km(grid: &Grid) -> f64 {
+    let t = grid.transform;
+    let (width, height) = (t[1].hypot(t[4]), t[2].hypot(t[5]));
+    if grid.is_geo {
+        let km = 6371.0 * std::f64::consts::PI / 180.0;
+        let (top, bottom) = (t[3], t[3] + t[5] * grid.height as f64);
+        let latitude = top.abs().max(bottom.abs()).min(89.0);
+        (height * km).min(width * km * latitude.to_radians().cos())
+    } else {
+        width.min(height) / 1000.0
     }
 }
 
@@ -352,6 +393,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn crossing_pads_match_python() {
+        use connectivity_core::CrossingMode;
+        // `_crossing_pad` of the Python package 3.0 on the Tasmania raster, by width in km for
+        // coarsest levels 1, 8 and 32
+        let grid = tasmania();
+        let cases = [
+            (0.5, [2, 1, 1]),
+            (1.0, [3, 1, 1]),
+            (2.5, [5, 1, 1]),
+            (10.0, [16, 2, 1]),
+        ];
+        for (width, pads) in cases {
+            for (level, pad) in [1, 8, 32].into_iter().zip(pads) {
+                for mode in [CrossingMode::Strict, CrossingMode::Landmass] {
+                    let crossing = Crossing {
+                        mode,
+                        width,
+                        cost: 4.0,
+                    };
+                    assert_eq!(
+                        crossing_pad(&grid, Some(crossing), level),
+                        pad,
+                        "{width} km at level {level}"
+                    );
+                }
+            }
+        }
+        let none = Crossing {
+            mode: CrossingMode::Strict,
+            width: 0.0,
+            cost: 4.0,
+        };
+        assert_eq!(crossing_pad(&grid, Some(none), 1), 0);
+        assert_eq!(crossing_pad(&grid, None, 1), 0);
+        assert_eq!(context(&grid, 8, 5, None), 5);
+        assert_eq!(
+            context(&grid, 8, i32::MAX, Some(Crossing { width: 1.0, ..none })),
+            i32::MAX
+        );
+        // Projected 250 m cells: 1 km is 4 cells, plus one
+        let projected = Grid {
+            transform: [0.0, 250.0, 0.0, 0.0, 0.0, -250.0],
+            is_geo: false,
+            ..grid
+        };
+        assert_eq!(
+            crossing_pad(&projected, Some(Crossing { width: 1.0, ..none }), 1),
+            5
+        );
+        assert_eq!(
+            crossing_pad(&projected, Some(Crossing { width: 1.0, ..none }), 4),
+            2
+        );
     }
 
     #[test]

@@ -8,9 +8,9 @@ Tiles follow the eco-connectivity Python package's balanced tiles, `make_tiles(b
 
 ## Context
 
-Each tile reads the context Python's `read_raster` reads, (outer window + 4) × largest level cells beyond each inner edge, and computes only its own cells. The exception is **Count only protected destinations**, where the core also reads the mask as protected-area membership, so protected cells in the context are computed too, as in Python.
+Each tile reads the context Python's `read_raster` reads, (outer window + 4) × largest level cells beyond each inner edge, and computes only its own cells. Under a NoData crossing mode it reads further, as Python's open-border reads do: the crossing width in the raster's narrowest cells, plus one cell, rounded up to whole cells of the largest level, so that gaps near the tile's cells are judged as in the whole raster. The exception is **Count only protected destinations**, where the core also reads the mask as protected-area membership, so protected cells in the context are computed too, as in Python.
 
-Context makes small tiles costly: with the default 6 levels and outer window 9, a tile reads 416 cells beyond each inner edge. Use the fewest tiles that fit; the Advanced tab warns when tiles read more than three times the cells they compute.
+Context makes small tiles costly: with the default 6 levels and outer window 9, a tile reads 416 cells beyond each inner edge, and 448 with the default 1 km NoData crossing on cells of 33 m or more. Use the fewest tiles that fit; the Advanced tab warns when tiles read more than three times the cells they compute.
 
 ## Running tiles
 

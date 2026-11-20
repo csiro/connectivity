@@ -3,11 +3,12 @@ mod fonts;
 mod theme;
 mod view;
 
+use connectivity_core::{Crossing, CrossingMode};
 use eco_connectivity_studio::{
-    HabitatOutput, Indicator, MemoryCheck, POLYGON_EXTENSIONS, Progress, RunLog, RunSpec,
-    TilePreview, Tiling, approximate_radius_reach_km, band_names, check_memory, is_polygon_file,
-    is_run_log, log_path, preview_tiles, read_run_log, run_with_progress, suggest_tiling,
-    write_run_log,
+    DEFAULT_CROSSING, HabitatOutput, Indicator, MemoryCheck, POLYGON_EXTENSIONS, Progress, RunLog,
+    RunSpec, TilePreview, Tiling, approximate_radius_reach_km, band_names, check_memory,
+    is_polygon_file, is_run_log, log_path, preview_tiles, read_run_log, run_with_progress,
+    suggest_tiling, write_run_log,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::borrow::Cow;
@@ -157,6 +158,12 @@ struct Studio {
     window_size: i32,
     outer_window: i32,
     square_window: bool,
+    /// The NoData crossing mode; `None` is the legacy handling, which ignores width and cost.
+    crossing_mode: Option<CrossingMode>,
+    /// Widest NoData gap crossed, in kilometres, kept while the legacy handling is chosen.
+    crossing_width: f32,
+    /// Movement cost of crossed NoData relative to intact land, kept like the width.
+    crossing_cost: f32,
     habitat_output: HabitatOutput,
     pa_to_pa: bool,
     threads: String,
@@ -182,7 +189,9 @@ struct Studio {
     dialog: Option<(PathField, Receiver<Vec<PathBuf>>)>,
     reach_key: Option<(String, usize, i32)>,
     reach_label: String,
-    tile_key: Option<(String, Tiling, usize, i32)>,
+    /// The preview's habitat path, layout, coarsest level, outer window, and crossing width in
+    /// kilometres when a crossing mode is chosen.
+    tile_key: Option<(String, Tiling, usize, i32, Option<u32>)>,
     tile_preview: Result<TilePreview, String>,
     /// The habitat raster's bands, read from its header, for the path they belong to.
     bands: Option<(String, Vec<Option<String>>)>,
@@ -213,6 +222,9 @@ impl Studio {
             window_size: 5,
             outer_window: 9,
             square_window: false,
+            crossing_mode: Some(DEFAULT_CROSSING.mode),
+            crossing_width: DEFAULT_CROSSING.width,
+            crossing_cost: DEFAULT_CROSSING.cost,
             habitat_output: HabitatOutput::SquareRoot,
             pa_to_pa: false,
             threads: String::new(),
@@ -252,6 +264,15 @@ impl Studio {
         }
     }
 
+    /// The NoData crossing a run uses: `None` for the legacy handling.
+    fn crossing(&self) -> Option<Crossing> {
+        self.crossing_mode.map(|mode| Crossing {
+            mode,
+            width: self.crossing_width,
+            cost: self.crossing_cost,
+        })
+    }
+
     /// Levels are continuous powers of two from 1, so a count defines them.
     fn levels(&self) -> Vec<usize> {
         (0..self.level_count).map(|i| 1 << i).collect()
@@ -281,11 +302,24 @@ impl Studio {
             return Err(String::new());
         }
         let max_level = 1 << self.level_count.saturating_sub(1);
-        let key = (path.to_owned(), self.tiling(), max_level, self.outer_window);
+        let crossing = self.crossing();
+        let width = crossing.map(|crossing| crossing.width.to_bits());
+        let key = (
+            path.to_owned(),
+            self.tiling(),
+            max_level,
+            self.outer_window,
+            width,
+        );
         if self.tile_key.as_ref() != Some(&key) {
-            self.tile_preview =
-                preview_tiles(Path::new(path), self.tiling(), max_level, self.outer_window)
-                    .map_err(|e| format!("{e:#}"));
+            self.tile_preview = preview_tiles(
+                Path::new(path),
+                self.tiling(),
+                max_level,
+                self.outer_window,
+                crossing,
+            )
+            .map_err(|e| format!("{e:#}"));
             self.tile_key = Some(key);
         }
         self.tile_preview.clone()
@@ -347,6 +381,7 @@ impl Studio {
             } else {
                 connectivity_core::WindowMode::Circular
             },
+            crossing: self.crossing(),
             threads,
             pa_to_pa: self.pa_to_pa,
             habitat_scale: self.habitat_scale,
@@ -708,6 +743,11 @@ impl Studio {
         self.lambdas = lambdas.join(", ");
         self.max_cost = log.max_cost;
         self.square_window = log.window_mode == connectivity_core::WindowMode::Square;
+        // The legacy handling keeps the width and cost shown, for switching back to a mode
+        self.crossing_mode = log.crossing.map(|crossing| crossing.mode);
+        if let Some(crossing) = log.crossing {
+            (self.crossing_width, self.crossing_cost) = (crossing.width, crossing.cost);
+        }
         self.habitat_scale = log.habitat_scale;
         self.resistance_scale = log.resistance_scale;
         // The inputs clamp to what they offer, so a value beyond that is kept out and named
