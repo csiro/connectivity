@@ -6,7 +6,7 @@ An early desktop application for three connectivity-based biodiversity indicator
 - **PARC-connectedness**: how well protected areas connect to each other and to surrounding intact habitat.
 - **BERI**, the Bioclimatic Ecosystem Resilience Index: the capacity of each cell to retain its biodiversity under climate change.
 
-The numerical engine is the published [`connectivity-core` 0.2.0](https://crates.io/crates/connectivity-core) crate. This repository contains only the desktop interface, raster preparation and GeoTIFF output code.
+The numerical engine is the published [`connectivity-core` 0.3.0](https://crates.io/crates/connectivity-core) crate. This repository contains only the desktop interface, raster preparation and GeoTIFF output code.
 
 ![Eco-Connectivity Studio desktop interface showing the Connected Habitat analysis settings](assets/eco-connectivity-studio.png)
 
@@ -51,7 +51,7 @@ NoData cells of the habitat raster, such as sea, lakes and rivers, are never hab
 
 - **Strict**, the default, crosses NoData only in gaps up to the widest gap, 1 km by default, anywhere and at any level, including rivers and inlets inside one landmass.
 - **Landmass** links separate landmasses only across such gaps; within one landmass, coarse levels still link land across wider water.
-- **None (legacy)**, `--nodata-crossing none`, is the handling of Studio 0.2 and the Python package 2.x, under which coarser levels link land across NoData gaps narrower than about twice their cell size, at no cost. Use it to reproduce their results.
+- **None (legacy)**, `--nodata-crossing none`, is the handling of Eco-Connectivity 0.1 and the Python package 2.x, under which coarser levels link land across NoData gaps narrower than about twice their cell size, at no cost. Use it to reproduce their results.
 
 Crossed NoData costs the crossing cost, 4 by default, per unit distance relative to intact land, independent of the maximum traversal cost and resistance, and adds no habitat, protected area or climate. The width is a hard limit; 0 crosses no gap. The defaults are pragmatic, not calibrated ecological thresholds: suitable values depend on the species, resolution, timescale and assessment. Results change wherever NoData lies near land.
 
@@ -77,7 +77,7 @@ On the command line, `--log <run.toml> <output.tif>` repeats the run a log recor
 cargo run --release -- --log results/parc.toml results/parc_again.tif --threads 8
 ```
 
-The format is shared with the connectivity R and Python packages, so their logs restore here too. The app writes format 2, which records the NoData crossing and which Studio 0.2 cannot read; a format 1 log, from Studio 0.2, the R package 0.1 or the Python package 2.x, restores the legacy handling its run used. It is described in `docs/RUN_LOG.md` of the [connectivity repository](https://github.com/csiro/connectivity).
+The format is shared with the connectivity R and Python packages, so their logs restore here too. The app writes format 2, which records the NoData crossing; a format 1 log, from the R package 0.1 or the Python package 2.x, restores the legacy handling its run used. It is described in `docs/RUN_LOG.md` of the [connectivity repository](https://github.com/csiro/connectivity).
 
 ## Installers
 

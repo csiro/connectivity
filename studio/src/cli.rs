@@ -100,7 +100,7 @@ Options:
   --window-mode <mode>      {window_modes} [default: {window_mode}]
   --nodata-crossing <mode>  How paths cross NoData gaps: {crossings}
                             [default: {crossing_mode}]; none is the legacy handling
-                            of Studio 0.2 and the Python package 2.x
+                            of Eco-Connectivity 0.1 and the Python package 2.x
   --crossing-width <km>     Widest NoData gap crossed, at least 0 [default: {crossing_width}]
   --crossing-cost <x>       Cost of crossed NoData per unit distance relative to
                             intact land, at least 1 [default: {crossing_cost}]

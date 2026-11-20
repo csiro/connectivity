@@ -61,7 +61,7 @@ const CROSSING_MODES: [(Option<CrossingMode>, &str); 3] = [
 const CROSSING_TOOLTIPS: [&str; 3] = [
     "No NoData gap wider than the width is crossed anywhere, at any level, including rivers and inlets inside one landmass",
     "Separate landmasses are linked only across gaps up to the width; within one landmass, coarse levels still link land across wider water",
-    "The legacy handling of Studio 0.2 and the Python package 2.x, which ignores width and cost; reproduces their results",
+    "The legacy handling of Eco-Connectivity 0.1 and the Python package 2.x, which ignores width and cost; reproduces their results",
 ];
 
 const CROSSING_WIDTH_HELP: &str = "Widest NoData gap crossed, in kilometres: a hard limit, whatever the cost. 0 crosses no gap; use it when NoData marks areas that should not be traversed.";
@@ -1508,7 +1508,7 @@ impl Studio {
                     });
                 });
                 let text = if legacy {
-                    "The legacy handling of Studio 0.2 and the Python package 2.x: the finest level never crosses NoData, but coarser levels link land on both sides of gaps narrower than about twice their cell size, at no cost. Choose it to reproduce results of those versions."
+                    "The legacy handling of Eco-Connectivity 0.1 and the Python package 2.x: the finest level never crosses NoData, but coarser levels link land on both sides of gaps narrower than about twice their cell size, at no cost. Choose it to reproduce results of those versions."
                 } else {
                     "NoData in gaps up to the widest gap is crossed at the crossing cost and carries no habitat, protected area or climate; wider gaps are never crossed. The defaults, strict with 1 km and a cost of 4, are those of the eco-connectivity Python package 3.0: pragmatic choices, not calibrated ecological thresholds, so suit them to the species, resolution and timescale."
                 };

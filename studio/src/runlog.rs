@@ -2,7 +2,7 @@
 //! is shared with the connectivity R and Python packages and described in `docs/RUN_LOG.md`
 //! of the connectivity repository.
 //!
-//! Format 2, written since the Python package 3.0 and Studio 0.3, always records the NoData
+//! Format 2, written since the Python package 3.0 and Studio 0.2, always records the NoData
 //! crossing. A format 1 log has no crossing keys and describes a run with the legacy handling,
 //! then the only one, so it is restored as `"none"`, never as the newer strict default.
 

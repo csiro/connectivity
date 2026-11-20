@@ -73,7 +73,7 @@ pub struct RunSpec {
     pub outer_window: i32,
     pub window_mode: WindowMode,
     /// How paths cross NoData cells of the habitat raster; `None` is the legacy handling of
-    /// Studio 0.2 and the Python package 2.x, under which coarse levels link land across narrow
+    /// Eco-Connectivity 0.1 and the Python package 2.x, under which coarse levels link land across narrow
     /// NoData gaps at no cost.
     pub crossing: Option<Crossing>,
     pub threads: Option<usize>,

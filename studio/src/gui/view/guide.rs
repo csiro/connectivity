@@ -309,9 +309,10 @@ fn crossing(ui: &mut egui::Ui) {
                      rivers and inlets inside one landmass; routes around them within the search \
                      window are kept. Landmass links separate landmasses only across such gaps, \
                      while within one landmass coarse levels still link land across wider water. \
-                     None (legacy) is the handling of Studio 0.2 and the Python package 2.x: \
-                     coarser levels link land across NoData gaps narrower than about twice their \
-                     cell size, at no cost. Without NoData every mode gives the same results.",
+                     None (legacy) is the handling of Eco-Connectivity 0.1 and the Python package \
+                     2.x: coarser levels link land across NoData gaps narrower than about twice \
+                     their cell size, at no cost. Without NoData every mode gives the same \
+                     results.",
                 );
             });
             entry(ui, "Widest gap and cost", |ui| {
