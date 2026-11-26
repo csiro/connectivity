@@ -1,4 +1,4 @@
-# connectivity (development version)
+# connectivity 0.2.0
 
 ## Breaking changes
 
@@ -72,8 +72,7 @@
   writes. It always records the NoData crossing: `nodata_crossing` is
   `"strict"`, `"landmass"` or `"none"` (`NULL`), with `crossing_width_km` and
   `crossing_cost` under a mode. Dropping a log on Eco-Connectivity Studio's
-  window restores its settings; Studio 0.2 reads format 1 only and refuses
-  these logs until it supports format 2. Logs
+  window restores its settings, from Studio 0.2, which reads both formats. Logs
   are on by default: `save_log = FALSE` turns them off for one call,
   `options(connectivity.save_log = FALSE)` for a session, and the environment
   variable `CONNECTIVITY_SAVE_LOG` set to `0`, `false`, `no` or `off` for a

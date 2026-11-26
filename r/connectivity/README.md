@@ -2,10 +2,13 @@
 
 [![R CMD check](https://github.com/csiro/connectivity/actions/workflows/r-cmd-check.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/r-cmd-check.yml)
 [![R versions](https://img.shields.io/badge/R-%E2%89%A54.2-blue)](https://www.r-project.org/)
+[![CRAN version](https://www.r-pkg.org/badges/version/connectivity)](https://CRAN.R-project.org/package=connectivity)
+[![CRAN downloads](https://cranlogs.r-pkg.org/badges/grand-total/connectivity)](https://CRAN.R-project.org/package=connectivity)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
 - [connectivity: multi-resolution landscape connectivity in R](#connectivity-multi-resolution-landscape-connectivity-in-r)
   - [Installation](#installation)
+    - [Install from CRAN](#install-from-cran)
     - [Install from GitHub](#install-from-github)
     - [Build a source archive](#build-a-source-archive)
   - [Connectivity analysis](#connectivity-analysis)
@@ -36,14 +39,29 @@ the full method.
 
 ## Installation
 
-The package is not yet on CRAN. Installing from source needs **R >= 4.2** and
+### Install from CRAN
+
+Install the released version from
+[CRAN](https://CRAN.R-project.org/package=connectivity):
+
+```r
+install.packages("connectivity")
+```
+
+CRAN has version 0.1.0 until 0.2.0 is accepted. This README and the vignette
+describe 0.2.0, which changes the default handling of NoData and requires
+arguments after `condition_file` to be named (see [NEWS](NEWS.md)); install it
+from GitHub to follow them.
+
+CRAN binaries for Windows and macOS need no Rust toolchain. Installing from
+source, including from CRAN on Linux and from GitHub, needs **R >= 4.2** and
 **Rust >= 1.86** with Cargo, for example from [rustup](https://rustup.rs/).
 Windows also needs the Rtools version matching R and the Rust GNU target
 (`rustup target add x86_64-pc-windows-gnu`).
 
 ### Install from GitHub
 
-Install the development version from the
+Install the latest version from the
 [GitHub repository](https://github.com/csiro/connectivity) with `pak`:
 
 ```r

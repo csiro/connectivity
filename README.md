@@ -4,6 +4,7 @@
 [![R](https://github.com/csiro/connectivity/actions/workflows/r-cmd-check.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/r-cmd-check.yml)
 [![Rust core](https://github.com/csiro/connectivity/actions/workflows/core.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/core.yml)
 [![PyPI version](https://img.shields.io/pypi/v/eco-connectivity)](https://pypi.org/project/eco-connectivity/)
+[![CRAN version](https://www.r-pkg.org/badges/version/connectivity)](https://CRAN.R-project.org/package=connectivity)
 [![crates.io](https://img.shields.io/crates/v/connectivity-core)](https://crates.io/crates/connectivity-core)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
@@ -16,7 +17,7 @@ Each package has its own installation instructions, documentation and changelog:
 | Package | Directory | Install |
 |---|---|---|
 | Python, [`eco-connectivity`](https://pypi.org/project/eco-connectivity/) (imported as `connectivity`) | [`python/`](python/) | `pip install eco-connectivity` |
-| R, `connectivity` (not yet on CRAN) | [`r/connectivity/`](r/connectivity/) | Build from source; see its [README](r/connectivity/README.md#installation) |
+| R, [`connectivity`](https://CRAN.R-project.org/package=connectivity) | [`r/connectivity/`](r/connectivity/) | `install.packages("connectivity")` |
 | Rust, [`connectivity-core`](https://crates.io/crates/connectivity-core) | [`crates/connectivity-core/`](crates/connectivity-core/) | `connectivity-core = "0.3"` in `Cargo.toml` |
 
 ## Development

@@ -1,7 +1,7 @@
 Package: connectivity
 Title: Multi-Resolution Landscape Connectivity
-Version: 0.1.0.9000
-Date: 2026-10-30
+Version: 0.2.0
+Date: 2026-11-27
 Authors@R: c(
     person(given = "Roozbeh", family = "Valavi", email = "roozbeh.valavi@csiro.au",
            role = c("aut", "cre")))
@@ -20,7 +20,8 @@ Description: Implements an efficient multi-resolution least-cost algorithm for
 License: MIT + file LICENSE
 Copyright: Commonwealth Scientific and Industrial Research Organisation
     (CSIRO). Vendored Rust crates: see file LICENSE.note.
-URL: https://github.com/csiro/connectivity
+URL: https://github.com/csiro/connectivity,
+    https://github.com/csiro/connectivity/tree/main/r/connectivity
 BugReports: https://github.com/csiro/connectivity/issues
 Imports:
     terra (>= 1.8.0),

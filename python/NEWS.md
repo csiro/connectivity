@@ -36,8 +36,8 @@ For upgrade instructions, see [Migrating from 2.x to 3.0](README.md#migrating-fr
 - Run logs use format 2 to record `nodata_crossing` (`"strict"`, `"landmass"`
   or `"none"`), plus `crossing_width_km` and `crossing_cost` in strict and
   landmass modes. A format 1 log without `nodata_crossing` restores legacy routing.
-  Readers that support only format 1, including Eco-Connectivity Studio 0.2,
-  reject format 2 logs.
+  Readers that support only format 1 reject format 2 logs; Eco-Connectivity
+  Studio 0.2 reads both.
 
 ## Added
 

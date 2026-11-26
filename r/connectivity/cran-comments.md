@@ -1,9 +1,13 @@
-## Resubmission
+## Update
 
-This is a resubmission. In this version I have:
+This is an early update of version 0.1.0, released on CRAN in November 2026.
+I apologise for submitting again so soon.
 
-* Replaced the relative `LICENSE.md` link in `README.md`, which pointed to a
-  file not included in the package, with the licence's URL on GitHub.
+Shortly after submitting 0.1.0 I found a bug in how NoData cells are handled
+in the main functions. The fix changes their default results, so I have raised
+the version to 0.2.0 rather than releasing a patch. Details are in `NEWS.md`.
+
+No further update is planned for the foreseeable future.
 
 ## Test environments
 
@@ -19,12 +23,11 @@ This is a resubmission. In this version I have:
 * The warning only reports that the `checkbashisms` script is not installed
   locally. `configure`, `configure.win`, `cleanup` and `cleanup.win` are
   single-command POSIX `sh` scripts.
-* This is a new submission.
 * The tarball is about 35 MB. Of this, 32 MB are the example rasters in
   `inst/extdata`, used by the vignette to reproduce the published Tasmania
   example of the companion Python package with all four indicators. The
   GeoTIFFs are already DEFLATE-compressed; lossless recompression saves less
-  than 2%. We would welcome advice if a separate data package is preferred.
+  than 2%. I would welcome advice if a separate data package is preferred.
 
 ## Example data licence
 
