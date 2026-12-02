@@ -89,6 +89,8 @@
   `connectedness()`; results are unchanged.
 * Builds against `connectivity-core` 0.3.0, which checks its inputs before any
   work and adds the NoData crossing.
+* Links the Windows `synchronization` library, which the Rust standard library
+  needs from Rust 1.100, so the package builds on Windows with current Rust.
 
 # connectivity 0.1.0
 
