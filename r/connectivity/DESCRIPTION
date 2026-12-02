@@ -1,7 +1,7 @@
 Package: connectivity
 Title: Multi-Resolution Landscape Connectivity
 Version: 0.2.0
-Date: 2026-11-27
+Date: 2026-12-03
 Authors@R: c(
     person(given = "Roozbeh", family = "Valavi", email = "roozbeh.valavi@csiro.au",
            role = c("aut", "cre")))

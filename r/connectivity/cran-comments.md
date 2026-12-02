@@ -11,18 +11,19 @@ No further update is planned for the foreseeable future.
 
 ## Test environments
 
-* Local: macOS 27.0 (aarch64), R 4.6.1, rustc 1.99.1.
-* GitHub Actions: ubuntu-latest and macos-latest (R 4.6.1, `--as-cran`), and
-  windows-latest (R 4.6.1, without `--as-cran` because `checkbashisms` is
+* Local: macOS 27.0.1 (aarch64), R 4.6.1, rustc 1.99.1.
+* GitHub Actions: ubuntu-latest and macos-latest (R 4.6.2, `--as-cran`), and
+  windows-latest (R 4.6.2, without `--as-cran` because `checkbashisms` is
   unavailable on Windows).
+* CRAN checks of version 0.1.0: OK on all flavours reported so far, including
+  r-oldrel-windows-x86_64.
 
 ## R CMD check results
 
-0 errors | 1 warning | 1 note
+0 errors | 0 warnings | 2 notes
 
-* The warning only reports that the `checkbashisms` script is not installed
-  locally. `configure`, `configure.win`, `cleanup` and `cleanup.win` are
-  single-command POSIX `sh` scripts.
+* The HTML manual note only reports that the 'V8' package is not installed
+  locally, so math rendering was not checked.
 * The tarball is about 35 MB. Of this, 32 MB are the example rasters in
   `inst/extdata`, used by the vignette to reproduce the published Tasmania
   example of the companion Python package with all four indicators. The
