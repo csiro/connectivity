@@ -10,11 +10,11 @@ The app reads and writes GeoTIFF rasters, also takes protected areas as polygons
 
 ## Download
 
-<!-- Point each button at its installer once the first studio-v* release lists the file names -->
+<!-- Each button downloads that release's installer: update the version in all three links with each studio-v* release -->
 <p align="center">
-  <a href="https://github.com/csiro/connectivity/releases?q=studio-v&amp;expanded=true"><img alt="Download for Windows" src="assets/download-windows.svg" height="48"></a>&nbsp;&nbsp;&ensp;
-  <a href="https://github.com/csiro/connectivity/releases?q=studio-v&amp;expanded=true"><img alt="Download for macOS" src="assets/download-macos.svg" height="48"></a>&nbsp;&nbsp;&ensp;
-  <a href="https://github.com/csiro/connectivity/releases?q=studio-v&amp;expanded=true"><img alt="Download for Linux" src="assets/download-linux.svg" height="48"></a>
+  <a href="https://github.com/csiro/connectivity/releases/download/studio-v0.2.0/eco-connectivity-studio_0.2.0_x64-setup.exe"><img alt="Download for Windows" src="assets/download-windows.svg" height="48"></a>&nbsp;&nbsp;&ensp;
+  <a href="https://github.com/csiro/connectivity/releases/download/studio-v0.2.0/Eco-Connectivity.Studio_0.2.0_universal.dmg"><img alt="Download for macOS" src="assets/download-macos.svg" height="48"></a>&nbsp;&nbsp;&ensp;
+  <a href="https://github.com/csiro/connectivity/releases/download/studio-v0.2.0/eco-connectivity-studio_0.2.0_x86_64.AppImage"><img alt="Download for Linux" src="assets/download-linux.svg" height="48"></a>
 </p>
 
 Each release has a Windows setup program, a macOS disk image for Apple silicon and Intel Macs, and a Debian package and an AppImage for Linux. Studio releases are tagged `studio-vX.Y.Z`, separately from the Python, R and Rust packages. The installers are not signed by a registered developer; see [Installers](#installers) for how to open them the first time. Changes are listed in [NEWS.md](NEWS.md).
