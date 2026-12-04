@@ -1,0 +1,55 @@
+[package]
+name = "eco-connectivity-studio"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Connected Habitat, PARC-connectedness and BERI for GeoTIFF rasters"
+license = "MIT"
+repository = "https://github.com/csiro/connectivity"
+# Released as installers on GitHub; only connectivity-core goes to crates.io
+publish = false
+
+# Studio has its own dependency lock and release cycle, and builds against the published
+# connectivity-core release. Do not add it to the root Python/core workspace.
+[workspace]
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1.0"
+connectivity-core = "=0.3.0"
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+geo = { version = "=0.33.1", default-features = false, features = ["multithreading"] }
+memmap2 = "0.9"
+rayon = "1.11"
+rfd = "=0.15.4"
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+terrio = { version = "=0.8.0", default-features = false, features = ["geotiff", "ndarray", "sqlite"] }
+toml = "1.1"
+unicode-normalization = "0.1"
+wbprojection = "=0.3.3"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+# Installers, built with `cargo packager --release`; see "Installers" in the README
+[package.metadata.packager]
+product-name = "Eco-Connectivity Studio"
+identifier = "org.eco-connectivity.studio"
+publisher = "CSIRO"
+category = "Education"
+icons = ["packaging/icons/*.png", "assets/icon.png", "packaging/icons/icon.ico"]
+before-packaging-command = "cargo build --release"
+out-dir = "target/dist"
+
+[package.metadata.packager.macos]
+# Ad hoc: without a Developer ID, an unsigned bundle downloaded on Apple silicon is reported damaged
+signing-identity = "-"
+
+[package.metadata.packager.nsis]
+installer-icon = "packaging/icons/icon.ico"
+
+[package.metadata.packager.deb]
+desktop-template = "packaging/linux/eco-connectivity-studio.desktop"
+section = "science"
+# Loaded at run time, so the package's linked libraries do not list them
+depends = ["libgl1", "libegl1", "libxkbcommon0", "libxkbcommon-x11-0"]
