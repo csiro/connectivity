@@ -7,7 +7,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/eco-connectivity)](https://pypi.org/project/eco-connectivity/)
 [![CRAN version](https://www.r-pkg.org/badges/version/connectivity)](https://CRAN.R-project.org/package=connectivity)
 [![crates.io](https://img.shields.io/crates/v/connectivity-core)](https://crates.io/crates/connectivity-core)
-[![Studio release](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcsiro%2Fconnectivity%2Fmain%2Fstudio%2FCargo.toml&query=%24.package.version&prefix=v&label=Studio&color=blue)](https://github.com/csiro/connectivity/releases?q=studio-v&expanded=true)
+[![Studio release](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcsiro%2Fconnectivity%2Fmain%2Fstudio%2FCargo.toml&query=%24.package.version&prefix=v&label=Studio&color=blue)](https://github.com/csiro/connectivity/releases/tag/studio-v0.2.0)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
 This repository implements an efficient multi-resolution least-cost algorithm for calculating connectivity-based biodiversity indicators, including **Connected Habitat** (connectivity-adjusted condition), the **Protected Area Connectedness Index (PARC-connectedness)**, and the **Bioclimatic Ecosystem Resilience Index (BERI)**. It combines habitat condition, least-cost paths and dispersal kernels to estimate how much surrounding habitat is accessible across dispersal scales. The algorithm retains fine spatial resolution near each focal cell and progressively coarsens with distance, enabling analysis of large landscapes. PARC-connectedness incorporates protected-area coverage, while BERI uses current and future climate-related compositional similarity to assess ecosystem resilience under climate change. The software is built around a shared Rust numerical engine, [`connectivity-core`](crates/connectivity-core/), with R and Python packages for spatial data processing and analysis, and a desktop application, Eco-Connectivity Studio, for running the indicators without code. See [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V) for the full method.
@@ -21,7 +21,7 @@ Each package has its own installation instructions, documentation and changelog:
 | Python, [`eco-connectivity`](https://pypi.org/project/eco-connectivity/) (imported as `connectivity`) | [`python/`](python/) | `pip install eco-connectivity` |
 | R, [`connectivity`](https://CRAN.R-project.org/package=connectivity) | [`r/connectivity/`](r/connectivity/) | `install.packages("connectivity")` |
 | Rust, [`connectivity-core`](https://crates.io/crates/connectivity-core) | [`crates/connectivity-core/`](crates/connectivity-core/) | `connectivity-core = "0.3"` in `Cargo.toml` |
-| Desktop app and CLI, [Eco-Connectivity Studio](studio/) for Windows, macOS and Linux | [`studio/`](studio/) | Installers from [Studio releases](https://github.com/csiro/connectivity/releases?q=studio-v&expanded=true) |
+| Desktop app and CLI, [Eco-Connectivity Studio](studio/README.md) for Windows, macOS and Linux | [`studio/`](studio/) | Installers from the [Studio release](https://github.com/csiro/connectivity/releases/tag/studio-v0.2.0) |
 
 ## Development
 

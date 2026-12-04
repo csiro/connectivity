@@ -1,7 +1,7 @@
 # Eco-Connectivity Studio: multi-resolution landscape connectivity on the desktop
 
 [![Studio](https://github.com/csiro/connectivity/actions/workflows/studio.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/studio.yml)
-[![Studio release](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcsiro%2Fconnectivity%2Fmain%2Fstudio%2FCargo.toml&query=%24.package.version&prefix=v&label=Studio&color=blue)](https://github.com/csiro/connectivity/releases?q=studio-v&expanded=true)
+[![Studio release](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcsiro%2Fconnectivity%2Fmain%2Fstudio%2FCargo.toml&query=%24.package.version&prefix=v&label=Studio&color=blue)](https://github.com/csiro/connectivity/releases/tag/studio-v0.2.0)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
 Eco-Connectivity Studio is a desktop application for Windows, macOS and Linux that implements an efficient multi-resolution least-cost algorithm for calculating connectivity-based biodiversity indicators, including **Connected Habitat** (connectivity-adjusted condition), the **Protected Area Connectedness Index (PARC-connectedness)**, and the **Bioclimatic Ecosystem Resilience Index (BERI)**. It combines habitat condition, least-cost paths and dispersal kernels to estimate how much surrounding habitat is accessible across dispersal scales. The algorithm retains fine spatial resolution near each focal cell and progressively coarsens with distance, enabling analysis of large landscapes. PARC-connectedness incorporates protected-area coverage, while BERI uses current and future climate-related compositional similarity to assess ecosystem resilience under climate change.
@@ -10,7 +10,7 @@ The app reads and writes GeoTIFF rasters, also takes protected areas as polygons
 
 ## Download
 
-<!-- Each button downloads that release's installer: update the version in all three links with each studio-v* release -->
+<!-- Each button downloads that release's installer. With each studio-v* release, update the version in these three links, the release badge links here and in ../README.md, and the Studio row of ../README.md -->
 <p align="center">
   <a href="https://github.com/csiro/connectivity/releases/download/studio-v0.2.0/eco-connectivity-studio_0.2.0_x64-setup.exe"><img alt="Download for Windows" src="assets/download-windows.svg" height="48"></a>&nbsp;&nbsp;&ensp;
   <a href="https://github.com/csiro/connectivity/releases/download/studio-v0.2.0/Eco-Connectivity.Studio_0.2.0_universal.dmg"><img alt="Download for macOS" src="assets/download-macos.svg" height="48"></a>&nbsp;&nbsp;&ensp;
