@@ -1,0 +1,70 @@
+name: Studio downloads
+
+# Once a day, sums the download counts GitHub keeps for every studio-v* release file, by
+# operating system, and writes them to the count-data branch: studio-downloads.json (latest
+# totals, per OS and per release) and studio-downloads.csv (one row per day). That branch holds
+# only these files and is never merged into main. The counts themselves live on the releases,
+# so the files can always be rebuilt; deleting a release or one of its files loses its count.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: studio-downloads
+
+jobs:
+  count:
+    name: Count Studio downloads
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: count-data
+    steps:
+      - name: Sum the downloads of every Studio release
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name | startswith("studio-v"))
+                  | {tag: .tag_name, assets: [.assets[] | {name, n: .download_count}]}' \
+            | jq -s --arg date "$(date -u +%F)" '
+                def os: if test("\\.exe$") then "windows"
+                        elif test("\\.dmg$") then "macos"
+                        elif test("\\.(deb|AppImage)$") then "linux"
+                        else "other" end;
+                def sums: reduce .[] as $a ({windows: 0, macos: 0, linux: 0};
+                            .[$a.name | os] += $a.n) | .total = (.windows + .macos + .linux);
+                (map({key: .tag, value: (.assets | sums)}) | from_entries) as $releases
+                | {updated: $date}
+                  + ([.[].assets[]] | sums)
+                  + {releases: $releases}' > /tmp/studio-downloads.json
+          cat /tmp/studio-downloads.json
+
+      - name: Write the counts to the data branch
+        run: |
+          mkdir data && cd data
+          git init -q
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth 1 origin "$BRANCH" 2>/dev/null; then
+            git checkout -q -b "$BRANCH" FETCH_HEAD
+          else
+            git checkout -q --orphan "$BRANCH"
+          fi
+          cp /tmp/studio-downloads.json .
+          # One row per day: a second run on the same day replaces that day's row
+          csv=studio-downloads.csv
+          [ -f "$csv" ] || echo "date,total,windows,macos,linux" > "$csv"
+          row=$(jq -r '[.updated, .total, .windows, .macos, .linux] | join(",")' studio-downloads.json)
+          grep -v "^${row%%,*}," "$csv" > "$csv.tmp" && mv "$csv.tmp" "$csv"
+          echo "$row" >> "$csv"
+          git add studio-downloads.json "$csv"
+          if git diff --cached --quiet; then
+            echo "No change"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Studio downloads on $(jq -r .updated studio-downloads.json)"
+          git push -q origin "HEAD:$BRANCH"
