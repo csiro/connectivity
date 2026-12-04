@@ -1,6 +1,7 @@
 # Eco-Connectivity Studio: multi-resolution landscape connectivity on the desktop
 
 [![Studio](https://github.com/csiro/connectivity/actions/workflows/studio.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/studio.yml)
+[![Studio release](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcsiro%2Fconnectivity%2Fmain%2Fstudio%2FCargo.toml&query=%24.package.version&prefix=v&label=Studio&color=blue)](https://github.com/csiro/connectivity/releases?q=studio-v&expanded=true)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
 Eco-Connectivity Studio is a desktop application for Windows, macOS and Linux that implements an efficient multi-resolution least-cost algorithm for calculating connectivity-based biodiversity indicators, including **Connected Habitat** (connectivity-adjusted condition), the **Protected Area Connectedness Index (PARC-connectedness)**, and the **Bioclimatic Ecosystem Resilience Index (BERI)**. It combines habitat condition, least-cost paths and dispersal kernels to estimate how much surrounding habitat is accessible across dispersal scales. The algorithm retains fine spatial resolution near each focal cell and progressively coarsens with distance, enabling analysis of large landscapes. PARC-connectedness incorporates protected-area coverage, while BERI uses current and future climate-related compositional similarity to assess ecosystem resilience under climate change.
