@@ -1,5 +1,5 @@
 //! Optional integration check against the Connectivity project's published example data.
-//! Set CONNECTIVITY_DATA_DIR to its `connectivity/data` directory; no fixture is copied here.
+//! Set CONNECTIVITY_DATA_DIR to `python/connectivity/data` in this repository; no fixture is copied here.
 
 use connectivity_core::{Crossing, CrossingMode};
 use eco_connectivity_studio::{

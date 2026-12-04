@@ -1,7 +1,7 @@
 name: Rust core
 
-# The connectivity-core crate on its own: no Python, its minimum supported Rust version, and a
-# crates.io packaging dry run.
+# The connectivity-core crate on its own: no Python, its minimum supported Rust version, a
+# crates.io packaging dry run, and Eco-Connectivity Studio (studio/) built against it.
 # Core releases are tagged connectivity-core-vX.Y.Z. Those tags never reach the PyPI
 # workflow (publish.yml, vX.Y.Z tags), and this workflow publishes nothing: after a core tag
 # passes, the crate is published manually with `cargo publish -p connectivity-core`.
@@ -74,3 +74,31 @@ jobs:
           echo "MSRV=$msrv" >> "$GITHUB_ENV"
       - name: Build the core, its tests and example
         run: cargo +"$MSRV" check -p connectivity-core --all-targets --locked
+
+  studio:
+    # Studio releases build against the published core (studio.yml). This job catches a core
+    # change that would break Studio's next update before the core is released.
+    name: Studio against this core
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@v7
+      - name: Drop local CPU tuning
+        working-directory: .
+        run: rm -f .cargo/config.toml
+      # A [patch] would be ignored, and crates.io used, once the core's version no longer meets
+      # Studio's pin, so swap the pin for a path dependency. The lock file then changes here only.
+      - name: Point Studio at this checkout's core
+        run: |
+          sed -i 's|^connectivity-core = .*|connectivity-core = { path = "../crates/connectivity-core" }|' Cargo.toml
+          grep -qxF 'connectivity-core = { path = "../crates/connectivity-core" }' Cargo.toml
+      - name: Test Studio
+        env:
+          CONNECTIVITY_DATA_DIR: ${{ github.workspace }}/python/connectivity/data
+        run: cargo test --release
+      - name: Check Studio used this checkout's core
+        run: |
+          cargo tree -i connectivity-core -e normal | head -n 1 | tee /dev/stderr \
+            | grep -F "($GITHUB_WORKSPACE/crates/connectivity-core)"

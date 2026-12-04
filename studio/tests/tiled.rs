@@ -1,5 +1,5 @@
 //! Tiled runs against whole-raster runs on the Connectivity project's published example data.
-//! Set CONNECTIVITY_DATA_DIR to its `connectivity/data` directory; no fixture is copied here.
+//! Set CONNECTIVITY_DATA_DIR to `python/connectivity/data` in this repository; no fixture is copied here.
 
 use connectivity_core::{Crossing, CrossingMode};
 use eco_connectivity_studio::{
@@ -45,9 +45,9 @@ fn tiled_runs_match_whole_raster_runs() {
     let data = PathBuf::from(data_dir);
     let habitat = data.join("site_condition.tif");
     assert!(habitat.is_file(), "Fixture missing: {}", habitat.display());
-    // The Connectivity checkout keeps a resistance raster on the same grid at its root
-    let resistance = data.join("../../resistance_tass.tif");
-    let resistance = resistance.is_file().then_some(resistance);
+    // No resistance raster ships with the example data; the condition raster is on the same
+    // grid and in [0, 1], which is all a tiled-against-whole comparison needs
+    let resistance = habitat.clone();
     let directory =
         std::env::temp_dir().join(format!("eco-connectivity-tiled-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -140,18 +140,14 @@ fn tiled_runs_match_whole_raster_runs() {
             vec![(4, 4)],
         ),
     ];
-    if let Some(path) = &resistance {
-        cases.push((
-            "resistance-short",
-            short(RunSpec {
-                resistance: Some(path.clone()),
-                ..base(Indicator::ConnectedHabitat)
-            }),
-            vec![(3, 3)],
-        ));
-    } else {
-        eprintln!("No resistance raster beside the data directory; skipping that case");
-    }
+    cases.push((
+        "resistance-short",
+        short(RunSpec {
+            resistance: Some(resistance),
+            ..base(Indicator::ConnectedHabitat)
+        }),
+        vec![(3, 3)],
+    ));
 
     for (name, spec, layouts) in cases {
         let output = directory.join(format!("{name}.tif"));

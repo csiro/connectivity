@@ -1,6 +1,6 @@
 //! Run logs: a text record, beside each output, of the settings that produced it. The format
 //! is shared with the connectivity R and Python packages and described in `docs/RUN_LOG.md`
-//! of the connectivity repository.
+//! of this repository.
 //!
 //! Format 2, written since the Python package 3.0 and Studio 0.2, always records the NoData
 //! crossing. A format 1 log has no crossing keys and describes a run with the legacy handling,

@@ -1,0 +1,149 @@
+name: Studio
+
+# Eco-Connectivity Studio, the desktop app in studio/. It has its own Cargo workspace and lock
+# file and builds against the published connectivity-core release; core.yml checks it against
+# the core in this checkout. Studio releases are tagged studio-vX.Y.Z. Those tags never reach
+# the PyPI workflow (publish.yml, v[0-9]* tags) or the core workflow (connectivity-core-v*).
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "studio-v*"
+    # GitHub does not evaluate path filters for tag pushes, so Studio tags always run
+    paths:
+      - "studio/**"
+      - "python/connectivity/data/**"
+      - ".github/workflows/studio.yml"
+  pull_request:
+    paths:
+      - "studio/**"
+      - "python/connectivity/data/**"
+      - ".github/workflows/studio.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: studio
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Drop local CPU tuning
+        working-directory: .
+        run: rm -f .cargo/config.toml
+      - name: Check the tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/studio-v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "eco-connectivity-studio") | .version')
+          test "$TAG" = "studio-v$version"
+      # The Tasmania reference and tiling tests read the Python package's example data
+      - name: Run the tests
+        env:
+          CONNECTIVITY_DATA_DIR: ${{ github.workspace }}/python/connectivity/data
+        run: cargo test --release --locked
+
+  package:
+    # Each system packages only for itself
+    name: Installer (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            # The oldest supported glibc, so the packages also run on older distributions
+            os: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Drop local CPU tuning
+        # .cargo/config.toml sets target-cpu=native for local builds, but installers must
+        # run on any CPU
+        working-directory: .
+        run: rm -f .cargo/config.toml
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+
+      # One app for Apple silicon and Intel: the runner builds its own arm64 binary, then an
+      # x86_64 one, and lipo joins them where the packager looks for a universal build.
+      # Runners ship with rustup; this repository does not allow third-party setup actions.
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --locked
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/eco-connectivity-studio \
+            target/release/eco-connectivity-studio target/x86_64-apple-darwin/release/eco-connectivity-studio
+          cargo packager --release --target universal-apple-darwin --formats dmg
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        run: cargo packager --release --formats nsis
+
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        env:
+          # linuxdeploy is itself an AppImage, and runners cannot mount one
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: cargo packager --release --formats deb,appimage
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: studio-installer-${{ matrix.name }}
+          path: |
+            studio/target/dist/*.dmg
+            studio/target/dist/*-setup.exe
+            studio/target/dist/*.deb
+            studio/target/dist/*.AppImage
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub release
+    if: startsWith(github.ref, 'refs/tags/studio-v')
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    # Only this job may write releases, and only on a Studio tag
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: studio-installer-*
+          path: installers
+          merge-multiple: true
+      - name: Check every installer was built
+        run: |
+          for pattern in '*.dmg' '*-setup.exe' '*.deb' '*.AppImage'; do
+            compgen -G "installers/$pattern" > /dev/null || { echo "No $pattern" >&2; exit 1; }
+          done
+      # A draft cannot be marked latest. When publishing it, untick "Set as the latest release"
+      # so the repository's latest release stays the Python package's.
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#studio-v}
+          gh release create "$TAG" installers/* --draft --verify-tag --latest=false \
+            --title "Eco-Connectivity Studio $version" \
+            --notes "Installers for Windows, macOS and Linux. Changes are listed in [studio/NEWS.md](https://github.com/$GH_REPO/blob/$TAG/studio/NEWS.md)."

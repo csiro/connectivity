@@ -8,7 +8,7 @@ Raster windows use `terrio =0.8.0` with its `ndarray` feature. Climate windows a
 
 ## Against the Python workflows
 
-On the Connectivity repository's Tasmania fixtures, Connected Habitat, PARC, BERI current-only and BERI with three future climates matched the existing Python workflows **bit for bit** on every finite float32 cell, with identical NaN masks. This was checked on macOS with `connectivity-core =0.1.0` and `terrio =0.4.2` on 25 October 2026. `connectivity-core =0.2.0`, which only adds up-front input checks, wrote byte-identical GeoTIFFs to 0.1.0 for Connected Habitat, PARC and BERI with two future climates in 2 × 2 tiles on 11 November 2026. The external fixtures stay in the Connectivity checkout and are not copied into this project.
+On the Connectivity repository's Tasmania fixtures, Connected Habitat, PARC, BERI current-only and BERI with three future climates matched the existing Python workflows **bit for bit** on every finite float32 cell, with identical NaN masks. This was checked on macOS with `connectivity-core =0.1.0` and `terrio =0.4.2` on 25 October 2026. `connectivity-core =0.2.0`, which only adds up-front input checks, wrote byte-identical GeoTIFFs to 0.1.0 for Connected Habitat, PARC and BERI with two future climates in 2 × 2 tiles on 11 November 2026. The fixtures are the Python package's example data in `python/connectivity/data`; they are not copied into `studio/`.
 
 ## Tiled runs
 
@@ -33,8 +33,10 @@ Protected-area polygons were checked on 12 November 2026 against the eco-connect
 
 ## Running the checks
 
-The checks against these fixtures run when `CONNECTIVITY_DATA_DIR` points at the Connectivity checkout's `connectivity/data` directory:
+The checks against these fixtures run when `CONNECTIVITY_DATA_DIR` points at the Python package's example data, `python/connectivity/data`, as the Studio workflow does. From `studio/`:
 
 ```sh
-CONNECTIVITY_DATA_DIR=../connectivity/connectivity/data cargo test --release
+CONNECTIVITY_DATA_DIR=../python/connectivity/data cargo test --release
 ```
+
+The tiling test uses the condition raster as its resistance surface, since the example data has no resistance raster of its own.

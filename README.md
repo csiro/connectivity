@@ -3,12 +3,13 @@
 [![Python](https://github.com/csiro/connectivity/actions/workflows/publish.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/publish.yml)
 [![R](https://github.com/csiro/connectivity/actions/workflows/r-cmd-check.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/r-cmd-check.yml)
 [![Rust core](https://github.com/csiro/connectivity/actions/workflows/core.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/core.yml)
+[![Studio](https://github.com/csiro/connectivity/actions/workflows/studio.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/studio.yml)
 [![PyPI version](https://img.shields.io/pypi/v/eco-connectivity)](https://pypi.org/project/eco-connectivity/)
 [![CRAN version](https://www.r-pkg.org/badges/version/connectivity)](https://CRAN.R-project.org/package=connectivity)
 [![crates.io](https://img.shields.io/crates/v/connectivity-core)](https://crates.io/crates/connectivity-core)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
-This repository implements an efficient multi-resolution least-cost algorithm for calculating connectivity-based biodiversity indicators, including **Connected Habitat** (connectivity-adjusted condition), the **Protected Area Connectedness Index (PARC-connectedness)**, and the **Bioclimatic Ecosystem Resilience Index (BERI)**. It combines habitat condition, least-cost paths and dispersal kernels to estimate how much surrounding habitat is accessible across dispersal scales. The algorithm retains fine spatial resolution near each focal cell and progressively coarsens with distance, enabling analysis of large landscapes. PARC-connectedness incorporates protected-area coverage, while BERI uses current and future climate-related compositional similarity to assess ecosystem resilience under climate change. The software is built around a shared Rust numerical engine, [`connectivity-core`](crates/connectivity-core/), with R and Python packages for spatial data processing and analysis. See [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V) for the full method.
+This repository implements an efficient multi-resolution least-cost algorithm for calculating connectivity-based biodiversity indicators, including **Connected Habitat** (connectivity-adjusted condition), the **Protected Area Connectedness Index (PARC-connectedness)**, and the **Bioclimatic Ecosystem Resilience Index (BERI)**. It combines habitat condition, least-cost paths and dispersal kernels to estimate how much surrounding habitat is accessible across dispersal scales. The algorithm retains fine spatial resolution near each focal cell and progressively coarsens with distance, enabling analysis of large landscapes. PARC-connectedness incorporates protected-area coverage, while BERI uses current and future climate-related compositional similarity to assess ecosystem resilience under climate change. The software is built around a shared Rust numerical engine, [`connectivity-core`](crates/connectivity-core/), with R and Python packages for spatial data processing and analysis, and a desktop application, Eco-Connectivity Studio, for running the indicators without code. See [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V) for the full method.
 
 ## Packages
 
@@ -19,10 +20,11 @@ Each package has its own installation instructions, documentation and changelog:
 | Python, [`eco-connectivity`](https://pypi.org/project/eco-connectivity/) (imported as `connectivity`) | [`python/`](python/) | `pip install eco-connectivity` |
 | R, [`connectivity`](https://CRAN.R-project.org/package=connectivity) | [`r/connectivity/`](r/connectivity/) | `install.packages("connectivity")` |
 | Rust, [`connectivity-core`](https://crates.io/crates/connectivity-core) | [`crates/connectivity-core/`](crates/connectivity-core/) | `connectivity-core = "0.3"` in `Cargo.toml` |
+| Desktop app and CLI, [Eco-Connectivity Studio](studio/) for Windows, macOS and Linux | [`studio/`](studio/) | Installers from [Studio releases](https://github.com/csiro/connectivity/releases?q=studio-v&expanded=true) |
 
 ## Development
 
-The repository root is a Cargo workspace containing the core crate and the PyO3 extension in `python/`. The R binding has its own Cargo workspace and lockfile, and builds against the published `connectivity-core` release.
+The repository root is a Cargo workspace containing the core crate and the PyO3 extension in `python/`. The R binding and Studio each have their own Cargo workspace and lockfile, and build against the published `connectivity-core` release; the core workflow also tests Studio against the core in the checkout.
 
 ```bash
 cargo test --workspace          # every Rust test (the extension links libpython)
@@ -39,8 +41,9 @@ Each package has its own version and release tags:
 | Python, `eco-connectivity` | `vX.Y.Z` | CI publishes the wheels and sdist to PyPI and creates the GitHub Release |
 | Rust, `connectivity-core` | `connectivity-core-vX.Y.Z` | CI checks the tag; the crate is published with `cargo publish -p connectivity-core` |
 | R, `connectivity` | `r-vX.Y.Z` | Tag only; the package is submitted to CRAN separately |
+| Eco-Connectivity Studio | `studio-vX.Y.Z` | CI builds the installers and creates a draft GitHub Release; publish it without setting it as the latest release |
 
-Only Python releases appear under GitHub Releases. The Python version is set in `python/Cargo.toml`. Changes are listed in [python/NEWS.md](python/NEWS.md), [crates/connectivity-core/CHANGELOG.md](crates/connectivity-core/CHANGELOG.md) and [r/connectivity/NEWS.md](r/connectivity/NEWS.md).
+Python and Studio releases appear under GitHub Releases; the latest release is always the Python package's. The Python version is set in `python/Cargo.toml` and the Studio version in `studio/Cargo.toml`. Changes are listed in [python/NEWS.md](python/NEWS.md), [crates/connectivity-core/CHANGELOG.md](crates/connectivity-core/CHANGELOG.md), [r/connectivity/NEWS.md](r/connectivity/NEWS.md) and [studio/NEWS.md](studio/NEWS.md).
 
 ## Citation
 To cite `connectivity` in publications and reports, please use:

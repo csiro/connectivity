@@ -4,6 +4,14 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Connected Habitat, PARC-connectedness and BERI for GeoTIFF rasters"
+license = "MIT"
+repository = "https://github.com/csiro/connectivity"
+# Released as installers on GitHub; only connectivity-core goes to crates.io
+publish = false
+
+# Studio has its own dependency lock and release cycle, and builds against the published
+# connectivity-core release. Do not add it to the root Python/core workspace.
+[workspace]
 
 [dependencies]
 ab_glyph = "0.2"
