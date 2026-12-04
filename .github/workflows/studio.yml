@@ -101,7 +101,16 @@ jobs:
         env:
           # linuxdeploy is itself an AppImage, and runners cannot mount one
           APPIMAGE_EXTRACT_AND_RUN: 1
-        run: cargo packager --release --formats deb,appimage
+        # cargo-packager 0.11.8 downloads AppRun with mode 764 and copies it into the AppDir as
+        # 744, which appimagetool now rejects. It skips files already in its cache, so place
+        # AppRun there first with mode 755.
+        run: |
+          cache="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$cache"
+          curl -fsSL -o "$cache/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$cache/AppRun-x86_64"
+          cargo packager --release --formats deb,appimage
 
       - uses: actions/upload-artifact@v7
         with:
