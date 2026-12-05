@@ -1,15 +1,15 @@
 {
-  "updated": "2026-12-04",
-  "windows": 4,
+  "updated": "2026-12-05",
+  "windows": 5,
   "macos": 3,
   "linux": 4,
-  "total": 11,
+  "total": 12,
   "releases": {
     "studio-v0.2.0": {
-      "windows": 4,
+      "windows": 5,
       "macos": 3,
       "linux": 4,
-      "total": 11
+      "total": 12
     }
   }
 }
