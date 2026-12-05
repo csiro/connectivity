@@ -5,7 +5,7 @@
 [![Rust core](https://github.com/csiro/connectivity/actions/workflows/core.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/core.yml)
 [![Studio](https://github.com/csiro/connectivity/actions/workflows/studio.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/studio.yml)
 [![PyPI version](https://img.shields.io/pypi/v/eco-connectivity)](https://pypi.org/project/eco-connectivity/)
-[![CRAN version](https://www.r-pkg.org/badges/version/connectivity)](https://CRAN.R-project.org/package=connectivity)
+[![CRAN version](https://img.shields.io/cran/v/connectivity?label=CRAN&color=4c1)](https://CRAN.R-project.org/package=connectivity)
 [![crates.io](https://img.shields.io/crates/v/connectivity-core)](https://crates.io/crates/connectivity-core)
 [![Studio release](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcsiro%2Fconnectivity%2Fmain%2Fstudio%2FCargo.toml&query=%24.package.version&prefix=v&label=Studio&color=blue)](https://github.com/csiro/connectivity/releases/tag/studio-v0.2.0)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)

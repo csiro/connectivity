@@ -2,7 +2,7 @@
 
 [![R CMD check](https://github.com/csiro/connectivity/actions/workflows/r-cmd-check.yml/badge.svg?branch=main)](https://github.com/csiro/connectivity/actions/workflows/r-cmd-check.yml)
 [![R versions](https://img.shields.io/badge/R-%E2%89%A54.2-blue)](https://www.r-project.org/)
-[![CRAN version](https://www.r-pkg.org/badges/version/connectivity)](https://CRAN.R-project.org/package=connectivity)
+[![CRAN version](https://img.shields.io/cran/v/connectivity?label=CRAN&color=4c1)](https://CRAN.R-project.org/package=connectivity)
 [![CRAN downloads](https://cranlogs.r-pkg.org/badges/grand-total/connectivity)](https://CRAN.R-project.org/package=connectivity)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
@@ -47,11 +47,6 @@ Install the released version from
 ```r
 install.packages("connectivity")
 ```
-
-CRAN has version 0.1.0 until 0.2.0 is accepted. This README and the vignette
-describe 0.2.0, which changes the default handling of NoData and requires
-arguments after `condition_file` to be named (see [NEWS](NEWS.md)); install it
-from GitHub to follow them.
 
 CRAN binaries for Windows and macOS need no Rust toolchain. Installing from
 source, including from CRAN on Linux and from GitHub, needs **R >= 4.2** and

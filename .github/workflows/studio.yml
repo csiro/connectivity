@@ -15,11 +15,15 @@ on:
       - "studio/**"
       - "python/connectivity/data/**"
       - ".github/workflows/studio.yml"
+      # Markdown-only changes (READMEs, NEWS) need no build
+      - "!**/*.md"
   pull_request:
     paths:
       - "studio/**"
       - "python/connectivity/data/**"
       - ".github/workflows/studio.yml"
+      # Markdown-only changes (READMEs, NEWS) need no build
+      - "!**/*.md"
   workflow_dispatch:
 
 permissions:

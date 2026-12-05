@@ -6,10 +6,16 @@ on:
     paths:
       - "r/**"
       - ".github/workflows/r-cmd-check.yml"
+      # Markdown-only changes need no check, except NEWS.md, which R CMD check parses
+      - "!**/*.md"
+      - "r/connectivity/NEWS.md"
   pull_request:
     paths:
       - "r/**"
       - ".github/workflows/r-cmd-check.yml"
+      # Markdown-only changes need no check, except NEWS.md, which R CMD check parses
+      - "!**/*.md"
+      - "r/connectivity/NEWS.md"
   workflow_dispatch:
 
 permissions:

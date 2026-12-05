@@ -15,6 +15,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/publish.yml"
+      # Markdown-only changes (READMEs, NEWS) need no build
+      - "!**/*.md"
   pull_request:
     paths:
       - "python/**"
@@ -22,6 +24,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/publish.yml"
+      # Markdown-only changes (READMEs, NEWS) need no build
+      - "!**/*.md"
   workflow_dispatch:
 
 permissions:
