@@ -76,7 +76,7 @@ pub fn beri_score(
             let exp_term = (t * t) / DENOM_VAL;
             (-exp_term).exp() * nodes.cond[v] * area
         };
-        // Calculate denominator weight with the intact distance
+        // Calculate denominator weight with the intact reference path cost
         let weight_denom: f32 = {
             let t = paths.geo[k] * inv_lambda;
             let exp_term = (t * t) / DENOM_VAL;

@@ -134,8 +134,11 @@ relative to intact land (finite, at least 1; default 4): a penalty on
 permitted crossings, so 1 costs as much as intact land and 4 four times as
 much. It is independent of condition, resistance and \code{max_cost}, and may
 exceed \code{max_cost}; a coarse cell holding land and crossable NoData costs
-the mean of their costs. No effect when \code{crossing_width} is 0; ignored
-when \code{nodata_crossing} is \code{NULL}, with a message when changed.
+the mean of their costs. The intact reference landscape pays the same
+cost, so water never lowers the score of intact land by itself; it still
+makes habitat across water count for less. No effect when
+\code{crossing_width} is 0; ignored when \code{nodata_crossing} is \code{NULL}, with a
+message when changed.
 
 Width and cost are both independent of \code{lambdas}. Their defaults are
 pragmatic, literature-informed choices, not universally calibrated

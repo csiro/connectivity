@@ -267,7 +267,10 @@ as habitat. The multi-resolution graph aggregates cells into coarser levels, and
 `crossing_cost` penalises the crossings it permits, as a movement cost per unit
 distance relative to intact land: 1 costs as much as intact land, 4 four times
 as much. It is independent of condition, resistance and `max_cost`, and neither
-setting depends on `lambdas`. Crossed NoData only carries movement: it adds no
+setting depends on `lambdas`. The intact landscape each score is measured against
+pays the same cost, since lakes and rivers belong to it: water never lowers the
+score of intact land by itself, but habitat across water still counts for less.
+Crossed NoData only carries movement: it adds no
 habitat area, protected area or climate. The defaults are pragmatic,
 literature-informed choices, not universally calibrated ecological parameters;
 appropriate values depend on the species, spatial resolution, timescale and

@@ -40,7 +40,8 @@
 #'   legacy NoData handling of 0.1.0; see [connectedness()].
 #' @param crossing_width Widest NoData gap crossed, in kilometres (finite, >= 0).
 #' @param crossing_cost Path weight of crossed NoData per unit distance
-#'   (finite, >= 1), independent of `max_cost`.
+#'   (finite, >= 1), independent of `max_cost`, paid by the adjusted and the
+#'   intact reference path alike.
 #' @param n_threads Optional positive integer number of worker threads.
 #'   `NULL` uses Rayon's default thread count.
 #' @return A numeric matrix with the dimensions and dimnames of `condition`.

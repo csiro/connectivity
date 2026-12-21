@@ -110,7 +110,8 @@ fn dijkstra(
 }
 
 /// Destinations in adjusted settlement order (source excluded) with the raw adjusted
-/// distance summed along the adjusted tree and the intact path cost in kilometres.
+/// distance summed along the adjusted tree and the intact reference path cost in kilometres
+/// (crossable NoData at the crossing cost, land at 1).
 #[derive(Default)]
 pub struct Paths {
     pub node: Vec<u32>,
@@ -149,7 +150,7 @@ impl Router {
     /// exceeds `u32::MAX`.
     pub fn route(&mut self, csr: &Csr, source: u32) -> Result<()> {
         dijkstra(csr, source, &mut self.altered, &mut self.heap, |e| e.adj_cost)?;
-        dijkstra(csr, source, &mut self.intact, &mut self.heap, |e| e.geo_cost)?;
+        dijkstra(csr, source, &mut self.intact, &mut self.heap, |e| e.ref_cost)?;
 
         self.sums.clear();
         self.sums.resize(csr.offsets.len() - 1, 0.0);
@@ -262,7 +263,7 @@ mod tests {
                         let (s, e) = (graph.offsets[u as usize], graph.offsets[u as usize + 1]);
                         graph.edges[s as usize..e as usize]
                             .iter()
-                            .map(move |e| (e.to, if adjusted { e.adj_cost } else { e.geo_cost }))
+                            .map(move |e| (e.to, if adjusted { e.adj_cost } else { e.ref_cost }))
                     };
                     let expected = dijkstra_all(&source, successors);
                     let tree = if adjusted { &router.altered } else { &router.intact };

@@ -1,3 +1,20 @@
+# Unreleased
+
+## Bug fixes
+
+- Under a NoData crossing mode, the intact landscape that `connectedness()` and
+  `beri()` measure against now crosses NoData at `crossing_cost`, as the
+  condition-adjusted landscape does, instead of at no extra cost. Lakes and
+  rivers are part of the intact landscape, so they no longer lower scores by
+  themselves: fully intact land under unchanged climate now scores 1 whatever
+  the crossing cost. Before, gaps up to `crossing_width` lowered the scores of
+  intact land while wider gaps did not, which depressed scores in lake-rich and
+  coastal areas. Water still shapes movement: habitat across it counts for less,
+  and under degradation or climate change it still affects scores. Results
+  change wherever permitted crossings are reached; results with
+  `nodata_crossing=None`, `crossing_width=0`, or without NoData within the
+  crossing width of land are unchanged.
+
 # Version 3.0.0
 
 For upgrade instructions, see [Migrating from 2.x to 3.0](README.md#migrating-from-2x-to-30).

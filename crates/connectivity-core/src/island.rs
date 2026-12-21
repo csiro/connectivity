@@ -507,6 +507,9 @@ const MODES: [Mode; 7] = [
 ];
 /// Traversal value of crossable NoData: 0 costs as much as fully degraded land.
 const CROSS: f32 = 2.0; // crossing cost: these scenes' max_cost, as the earlier traversal 0
+/// Crossing cost of the shortcut checks: at 1 the intact reference path costs its distance, as the
+/// reference path pays the crossing cost too.
+const DIST: f32 = 1.0;
 
 fn score(cond: &Array2<f32>, focal: &Array2<bool>, mode: Mode) -> Array2<f32> {
     let mask = Array2::from_shape_fn(cond.dim(), |ij| !focal[ij] || cond[ij].is_nan());
@@ -747,6 +750,11 @@ use crate::builder::Context;
 
 /// Build and route the graph of focal cell (i, j), then hand it to `check`.
 fn inspect<T>(cond: &Array2<f32>, i: usize, j: usize, mode: Mode, check: impl FnOnce(&Context, &Scratch, f32) -> T) -> T {
+    inspect_at(cond, i, j, mode, CROSS, check)
+}
+
+/// `inspect` at crossing cost `t`.
+fn inspect_at<T>(cond: &Array2<f32>, i: usize, j: usize, mode: Mode, t: f32, check: impl FnOnce(&Context, &Scratch, f32) -> T) -> T {
     let mask = cond.mapv(f32::is_nan);
     let rows = cond.nrows() as f64;
     let transforms = level_transforms((RES, 0.0, 0.0, 0.0, -RES, rows * RES), DEFAULT.levels, (0, 0));
@@ -754,9 +762,9 @@ fn inspect<T>(cond: &Array2<f32>, i: usize, j: usize, mode: Mode, check: impl Fn
     let cfg = config(&DEFAULT);
     let ctx = match mode {
         Mode::Current => prepare(&inputs, &cfg).unwrap(),
-        Mode::Width(w) => prepare_gated(&inputs, &cfg, w, CROSS).unwrap(),
-        Mode::Strict(w) => prepare_strict(&inputs, &cfg, w, CROSS).unwrap(),
-        Mode::Relaxed(w) => relaxed_ctx(&inputs, &cfg, w),
+        Mode::Width(w) => prepare_gated(&inputs, &cfg, w, t).unwrap(),
+        Mode::Strict(w) => prepare_strict(&inputs, &cfg, w, t).unwrap(),
+        Mode::Relaxed(w) => relaxed_ctx(&inputs, &cfg, w, t),
     };
     let mut s = Scratch::new(&ctx);
     let value = s.eval(&ctx, i, j).unwrap();
@@ -827,8 +835,8 @@ fn pieces(a: Rect, usable: &impl Fn(usize, usize) -> bool) -> usize {
 /// Does the routed graph respect the mask? Counts, for one focal cell, the shortest-path edges
 /// whose two cells have no touching usable base cells, and reached cells whose usable base cells
 /// form several pieces. Usable means the focal cell's group under a mask, any land otherwise.
-fn relaxed_ctx<'a>(inputs: &Inputs<'a>, cfg: &Config<'a>, w: f64) -> Context<'a> {
-    let mut ctx = prepare_strict(inputs, cfg, w, CROSS).unwrap();
+fn relaxed_ctx<'a>(inputs: &Inputs<'a>, cfg: &Config<'a>, w: f64, t: f32) -> Context<'a> {
+    let mut ctx = prepare_strict(inputs, cfg, w, t).unwrap();
     ctx.strict.as_mut().unwrap().relax = true;
     ctx
 }
@@ -921,16 +929,18 @@ fn proto_cost_and_area() {
                 (s.router.paths.node.clone(), s.router.paths.adj.clone(), s.router.paths.geo.clone(), s.nodes.count.clone(), v)
             });
             let nodata = inspect(&stream, i, j, Mode::Current, |_, s, v| (s.nodes.count.iter().map(|&c| c as f64).sum::<f64>(), s.nodes.len(), v));
-            // Same destinations in the same order, with identical adjusted and intact path lengths
+            // Same destinations in the same order, with identical adjusted path lengths; the intact
+            // reference crosses the river at the crossing cost, where the degraded scene's crosses
+            // its land at 1, so its path lengths are no shorter
             assert_eq!(masked.0, degraded.0, "destinations");
             assert!(masked.1.iter().zip(&degraded.1).all(|(a, b)| a.to_bits() == b.to_bits()), "adjusted path lengths");
-            assert!(masked.2.iter().zip(&degraded.2).all(|(a, b)| a.to_bits() == b.to_bits()), "intact path lengths");
+            assert!(masked.2.iter().zip(&degraded.2).all(|(a, b)| a >= b), "intact path lengths");
             // Habitat area: equal to the land-only total of the current engine, below the filled one
             let area = |c: &[f32]| c.iter().map(|&x| x as f64).sum::<f64>();
             let transit = masked.3.iter().filter(|&&c| c == 0.0).count();
             assert!((area(&masked.3) - nodata.0).abs() <= 1.0e-6 * nodata.0, "habitat area");
             println!(
-                "{}: river {width} wide, focal {} cells from the water: {} destinations with identical path lengths to the degraded-land scene; \
+                "{}: river {width} wide, focal {} cells from the water: {} destinations with identical adjusted path lengths to the degraded-land scene; \
                  habitat area {:.1} (land only {:.1}, degraded-land scene {:.1}); zero-area cells {transit}; \
                  scores: mask {:.4}, river as degraded land {:.4}, current {:.4}",
                 mode.name(),
@@ -1213,7 +1223,7 @@ fn shortcut(cond: &Array2<f32>, i: usize, j: usize, mode: Mode) -> String {
     };
     let dom = domain(cond, width);
     let geo = geodesic(&dom, i, j);
-    inspect(cond, i, j, mode, |ctx, s, value| {
+    inspect_at(cond, i, j, mode, DIST, |ctx, s, value| {
         let paths = &s.router.paths;
         let (mut unreachable, mut unreachable_area, mut total_area) = (0, 0.0f64, 0.0f64);
         let (mut worst, mut worst_level, mut beyond) = (f64::NEG_INFINITY, 0, 0);
@@ -1447,9 +1457,9 @@ fn proto_real_shortcut() {
     for mode in modes {
         let ctx = match mode {
             Mode::Current => prepare(&inputs, &cfg).unwrap(),
-            Mode::Width(wd) => prepare_gated(&inputs, &cfg, wd, CROSS).unwrap(),
-            Mode::Strict(wd) => prepare_strict(&inputs, &cfg, wd, CROSS).unwrap(),
-            Mode::Relaxed(wd) => relaxed_ctx(&inputs, &cfg, wd),
+            Mode::Width(wd) => prepare_gated(&inputs, &cfg, wd, DIST).unwrap(),
+            Mode::Strict(wd) => prepare_strict(&inputs, &cfg, wd, DIST).unwrap(),
+            Mode::Relaxed(wd) => relaxed_ctx(&inputs, &cfg, wd, DIST),
         };
         let width = match mode {
             Mode::Current => 0.0,
@@ -1909,8 +1919,8 @@ fn components(cells: &[(usize, usize)]) -> Vec<usize> {
 
 // Every node's path weight is the mean of the weights of its base cells that have one, worked out
 // here from the definition: land at (1 - max_cost) t + max_cost for its traversal value t,
-// crossable NoData at the crossing cost, whatever max_cost and the traversal values on NoData.
-// Covers base cells, coarse cells mixing land and crossable NoData, cells split into several
+// crossable NoData at the crossing cost, whatever max_cost and the traversal values on NoData;
+// its intact reference weight is the same mean with land at 1. Covers base cells, coarse cells mixing land and crossable NoData, cells split into several
 // pieces (strict) and group parts (landmass), with costs below, at and above max_cost
 #[test]
 fn check_weights() {
@@ -1952,14 +1962,17 @@ fn check_weights() {
     let mut checked = [0usize; 3]; // nodes of base cells, coarse single parts, coarse multi parts
     for (max_cost, cost) in [(2.0f32, 4.0f32), (2.0, 1.0), (20.0, 4.0), (1.0, 4.0), (2.0, 30.0)] {
         f.max_cost = max_cost;
-        let weight = |(i, j): (usize, usize)| -> f64 {
+        // Path weight of a base cell, or with `intact` its reference weight: land intact at 1
+        let weight = |(i, j): (usize, usize), intact: bool| -> f64 {
             if cells[[i, j]] {
                 cost as f64
+            } else if intact {
+                1.0
             } else {
                 (1.0 - max_cost as f64) * trav[[i, j]] as f64 + max_cost as f64
             }
         };
-        let mean = |list: &[(usize, usize)]| list.iter().map(|&c| weight(c)).sum::<f64>() / list.len() as f64;
+        let mean = |list: &[(usize, usize)], intact: bool| list.iter().map(|&c| weight(c, intact)).sum::<f64>() / list.len() as f64;
         for (mode, relax) in ALL {
             let cross = Crossing { mode, width: 1.5, cost };
             let ctx = prepare_cross(&f.inputs(), &f.config(), &cross, relax).unwrap();
@@ -1978,27 +1991,42 @@ fn check_weights() {
                         .flat_map(|i| (c0..(c0 + size).min(w)).map(move |j| (i, j)))
                         .filter(|&(i, j)| domain(i, j))
                         .collect();
-                    let mut expected: Vec<f64> = match mode {
-                        // Pieces: 8-connected parts of the cell's traversable cells
-                        CrossingMode::Strict => {
-                            let parts = components(&inside);
-                            (0..=*parts.iter().max().unwrap())
-                                .map(|p| mean(&inside.iter().zip(&parts).filter(|(_, &q)| q == p).map(|(&c, _)| c).collect::<Vec<_>>()))
-                                .collect()
-                        }
-                        // The focal cell's group within the cell
-                        CrossingMode::Landmass => {
-                            let own = group_of(focal);
-                            vec![mean(&inside.iter().copied().filter(|&c| group_of(c) == own).collect::<Vec<_>>())]
-                        }
+                    let expect = |intact: bool| -> Vec<f64> {
+                        let mut list: Vec<f64> = match mode {
+                            // Pieces: 8-connected parts of the cell's traversable cells
+                            CrossingMode::Strict => {
+                                let parts = components(&inside);
+                                (0..=*parts.iter().max().unwrap())
+                                    .map(|p| mean(&inside.iter().zip(&parts).filter(|(_, &q)| q == p).map(|(&c, _)| c).collect::<Vec<_>>(), intact))
+                                    .collect()
+                            }
+                            // The focal cell's group within the cell
+                            CrossingMode::Landmass => {
+                                let own = group_of(focal);
+                                vec![mean(&inside.iter().copied().filter(|&c| group_of(c) == own).collect::<Vec<_>>(), intact)]
+                            }
+                        };
+                        list.sort_by(f64::total_cmp);
+                        list
                     };
-                    let mut actual: Vec<f64> = n.weight[u..end].iter().map(|&v| v as f64).collect();
-                    expected.sort_by(f64::total_cmp);
-                    actual.sort_by(f64::total_cmp);
+                    let sorted = |v: &[f32]| {
+                        let mut list: Vec<f64> = v.iter().map(|&x| x as f64).collect();
+                        list.sort_by(f64::total_cmp);
+                        list
+                    };
                     let at = format!("{} max_cost {max_cost} cost {cost} focal {focal:?} level {l} cell {cell:?}", label(mode, relax));
-                    assert_eq!(actual.len(), expected.len(), "{at}");
-                    for (a, e) in actual.iter().zip(&expected) {
-                        assert!((a - e).abs() <= 1.0e-5 * e, "{at}: {a} vs {e}");
+                    for (actual, expected, what) in [
+                        (sorted(&n.weight[u..end]), expect(false), "weight"),
+                        (sorted(&n.reference[u..end]), expect(true), "reference"),
+                    ] {
+                        assert_eq!(actual.len(), expected.len(), "{at}");
+                        for (a, e) in actual.iter().zip(&expected) {
+                            assert!((a - e).abs() <= 1.0e-5 * e, "{at} {what}: {a} vs {e}");
+                        }
+                    }
+                    // Land alone has a reference weight of exactly 1
+                    if !inside.iter().any(|&(i, j)| cells[[i, j]]) {
+                        assert!(n.reference[u..end].iter().all(|&r| r == 1.0), "{at}");
                     }
                     checked[if l == 0 { 0 } else if end - u > 1 { 2 } else { 1 }] += end - u;
                     u = end;

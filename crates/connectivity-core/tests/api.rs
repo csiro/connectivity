@@ -211,18 +211,20 @@ fn strip_config(max_cost: f32, crossing: Option<Crossing>) -> Config<'static> {
     Config { levels: &[1], lambdas: &[2.0, 20.0], max_cost, window_size: 3, outer_window: 3, crossing, ..Config::default() }
 }
 
-// The crossing cost is the path weight of crossed NoData per kilometre, independent of max_cost:
-// from A, the only route to B steps 1 km into X at the crossing cost c, then 1 km into B at B's
-// weight, so a_B = c + (1 - max_cost) 0.5 + max_cost against an intact g_B = 2. The focal cell is
-// not a destination and X adds no habitat area, so connectedness is the mean over lambdas of
-// 0.5 exp(-a_B / lambda) / exp(-2 / lambda), worked out here independently
+// The crossing cost is the path weight of crossed NoData per kilometre, independent of max_cost,
+// in the adjusted and the intact reference path alike: from A, the only route to B steps 1 km
+// into X at the crossing cost c, then 1 km into B at B's weight, so a_B = c + (1 - max_cost) 0.5 +
+// max_cost against an intact g_B = c + 1 (B's land intact). The focal cell is not a destination
+// and X adds no habitat area, so connectedness is the mean over lambdas of
+// 0.5 exp(-a_B / lambda) / exp(-g_B / lambda), worked out here independently
 #[test]
 fn crossing_cost() {
     let (condition, mask, transforms) = strip();
     let inputs = Inputs { condition: &condition, mask: &mask, traversal: None, transgrids: None, transforms: &transforms };
     let expected = |max_cost: f64, cost: f64| {
         let a = cost + (1.0 - max_cost) * 0.5 + max_cost;
-        [2.0f64, 20.0].iter().map(|l| 0.5 * (-a / l).exp() / (-2.0 / l).exp()).sum::<f64>() / 2.0
+        let g = cost + 1.0;
+        [2.0f64, 20.0].iter().map(|l| 0.5 * (-a / l).exp() / (-g / l).exp()).sum::<f64>() / 2.0
     };
     // Costs of exactly 1 and 4, below, at and above max_cost, and max_cost 1 (land weight 1)
     for (max_cost, cost) in [(2.0, 1.0), (2.0, 4.0), (1.0, 1.0), (1.0, 4.0), (20.0, 4.0), (2.0, 30.0), (4.0, 4.0)] {
@@ -234,21 +236,69 @@ fn crossing_cost() {
             assert!(out[[0, 1]].is_nan() && out[[0, 2]].is_nan());
         }
     }
-    // Cost 1 on intact land (condition 1): every adjusted path equals the intact one, a score of 1
+    // Intact land (condition 1): every adjusted path equals the intact one, a score of 1 at any cost
     let intact = condition.mapv(|v| if v.is_nan() { v } else { 1.0 });
-    let config = strip_config(2.0, Some(Crossing { mode: CrossingMode::Strict, width: 1.5, cost: 1.0 }));
-    let out = connectivity(&Inputs { condition: &intact, ..inputs }, &config).unwrap();
-    assert!((out[[0, 0]] - 1.0).abs() < 1.0e-6, "{}", out[[0, 0]]);
+    for cost in [1.0, 4.0, 30.0] {
+        let config = strip_config(2.0, Some(Crossing { mode: CrossingMode::Strict, width: 1.5, cost }));
+        let out = connectivity(&Inputs { condition: &intact, ..inputs }, &config).unwrap();
+        assert!((out[[0, 0]] - 1.0).abs() < 1.0e-6, "cost {cost}: {}", out[[0, 0]]);
+    }
     // Not crossed, under legacy NoData or a width below the gap: B is out of reach, so A scores as
-    // without B (an isolated cell's synthetic neighbour, as in earlier versions), whatever the cost
+    // without B (an isolated cell's synthetic neighbour, as in earlier versions), whatever the cost.
+    // B differs from A here, so reaching B would change the score; with B like A, a synthetic copy
+    // of A 1 km away would score as B across X, as X costs as much in both paths
+    let mut other = condition.clone();
+    other[[0, 2]] = 0.8;
     let mut alone = condition.clone();
     alone[[0, 2]] = f32::NAN;
+    let crossed = strip_config(2.0, Some(Crossing { mode: CrossingMode::Strict, width: 1.5, cost: 4.0 }));
+    let reached = connectivity(&Inputs { condition: &other, ..inputs }, &crossed).unwrap();
     for crossing in [None, Some(Crossing { mode: CrossingMode::Strict, width: 0.0, cost: 4.0 })] {
         let config = strip_config(2.0, crossing);
-        let out = connectivity(&inputs, &config).unwrap();
+        let out = connectivity(&Inputs { condition: &other, ..inputs }, &config).unwrap();
         let without = connectivity(&Inputs { condition: &alone, ..inputs }, &config).unwrap();
         assert_eq!(out[[0, 0]].to_bits(), without[[0, 0]].to_bits(), "{crossing:?}");
-        assert!((out[[0, 0]] as f64 - expected(2.0, 4.0)).abs() > 1.0e-3);
+        assert!((out[[0, 0]] - reached[[0, 0]]).abs() > 1.0e-3, "{crossing:?}");
+    }
+}
+
+// Lakes and rivers belong to the intact landscape: on intact land (condition 1) with unchanged
+// climate, connectedness and BERI score 1 whatever the crossing cost, across levels, in both
+// modes, with a crossable channel and a crossable island. The only departure from 1 is the
+// 10 m rounding of the intact path costs, as on land without NoData (about 0.001 here); it weighs
+// more on the long paths of a high cost under BERI's Gaussian kernel, but stays far below the drop
+// of an intact reference that crosses NoData at no extra cost (here 0.15 for BERI and 0.5 for
+// connectedness at cost 4)
+#[test]
+fn crossing_intact_reference() {
+    let (h, w) = (31, 24);
+    let lake = Array2::from_shape_fn((h, w), |(i, j)| match (i, j) {
+        (_, 10..=12) => f32::NAN,                   // a channel 3 km wide
+        (12..=16, 16..=18) => 1.0,                  // an island in the lake beyond it
+        (10..=18, 14..=20) => f32::NAN,             // the lake, 2 km wide around the island
+        _ => 1.0,
+    });
+    let land = lake.mapv(|_| 1.0f32);
+    let transforms = level_transforms((1000.0, 0.0, 0.0, 0.0, -1000.0, 31_000.0), &LEVELS, (0, 0));
+    let climate: Vec<Array3<f32>> = vec![Array3::from_shape_fn((h, w, 2), |(i, j, k)| ((i * 3 + j * 5 + k) % 7) as f32 * 0.1); 2];
+    for beri in [false, true] {
+        let run = |cond: &Array2<f32>, crossing| {
+            let mask = cond.mapv(|v| !v.is_finite());
+            let config = Config { levels: &LEVELS, lambdas: &[2.0, 20.0], window_size: 3, outer_window: 5, crossing, ..Config::default() };
+            let transgrids = beri.then_some(climate.as_slice());
+            let inputs = Inputs { condition: cond, mask: &mask, traversal: None, transgrids, transforms: &transforms };
+            let out = connectivity(&inputs, &config).unwrap();
+            out.iter().filter(|v| v.is_finite()).fold(0.0f32, |m, v| m.max((v - 1.0).abs()))
+        };
+        // Rounding alone, on land without NoData
+        let rounding = run(&land, None);
+        assert!(rounding < 2.0e-3, "beri {beri}: {rounding}");
+        for mode in [CrossingMode::Strict, CrossingMode::Landmass] {
+            for cost in [1.0, 2.0, 4.0, 30.0] {
+                let off = run(&lake, Some(Crossing { mode, width: 3.5, cost }));
+                assert!(off < 2.0e-3, "beri {beri} {mode:?} cost {cost}: {off}");
+            }
+        }
     }
 }
 
