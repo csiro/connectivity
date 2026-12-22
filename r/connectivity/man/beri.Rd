@@ -18,6 +18,8 @@ beri(
   levels = c(2, 4, 8, 16, 32),
   window_size = 5L,
   outer_window = 9L,
+  radius_km = NULL,
+  lat_correction = FALSE,
   window_mode = "circular",
   polygon_mask = NULL,
   closed_border = FALSE,
@@ -77,11 +79,31 @@ averaged across bandwidths.}
 \item{levels}{Aggregation levels. Positive integers are rounded to the
 nearest power of two, with ties rounded down; level 1 is included. The
 result must be a continuous power-of-two sequence. Aggregated grids are
-computed from the base-resolution values.}
+computed from the base-resolution values. \code{"auto"} needs \code{radius_km}: it
+uses levels 1, 2, 4, ... up to the first whose window of \code{window_size}
+reaches the radius. No other setting adds levels.}
 
 \item{window_size}{Positive odd window size for non-coarsest levels.}
 
-\item{outer_window}{Positive odd coarsest window size, at least \code{window_size}.}
+\item{outer_window}{Positive odd coarsest window size, at least \code{window_size}.
+Ignored when \code{radius_km} is given.}
+
+\item{radius_km}{Optional search radius in kilometres, used instead of
+\code{outer_window}: the straight-line radius of a circular window, or half the
+side of a square one. The coarsest level covers the distances from the
+window of the level before it, \code{max(levels) / 2 * window_size} cells, to
+the radius, and must have some to cover; cells cut by the radius count with
+the fraction inside it. With few levels a large radius needs many cells and
+is slow. Geographic rasters also need \code{lat_correction = TRUE}.}
+
+\item{lat_correction}{If \code{TRUE}, on geographic rasters, whose cells narrow
+towards the poles, widen the coarsest level's window east-west to reach as
+many kilometres as north-south, with \code{outer_window} or \code{radius_km}. Without
+it the east-west reach shrinks with the cosine of the latitude, to half at
+60 degrees. The width follows the focal cell's latitude; focal cells beyond
+85 degrees raise an error. Finer levels keep their windows, so at higher
+latitudes coarser cells start at shorter distances east-west. Ignored on
+projected rasters, with a message.}
 
 \item{window_mode}{Either \code{"circular"} (default) or \code{"square"}.}
 

@@ -35,7 +35,7 @@ mod extract;
 ///   "square" for source-centered square annuli.
 /// * `traversal` - Optional 2D array (same shape as `condition`) of pre-inverted, [0, 1]
 ///   traversal values (high = easy passage, i.e. `1 - resistance`) used only for the path
-///   weight `w`. `None` falls back to `condition`, giving bit-identical output. Indicator
+///   weight `w`. `None` falls back to `condition`, giving identical output. Indicator
 ///   values (habitat area and the condition multiplier) always use `condition`, not this.
 /// * `pa_to_pa` - PARC edition only. When `true`, only nodes on a protected area are
 ///   counted as destinations (weighted by their protected fraction); paths still route through
@@ -47,15 +47,19 @@ mod extract;
 /// * `crossing_width` - Widest NoData gap crossed, in kilometres (finite, >= 0; default 0.5).
 /// * `crossing_cost` - Path weight of crossed NoData per unit distance (finite, >= 1; default
 ///   4), independent of `max_cost`: 1 costs as much as intact land.
+/// * `radius_km` - Radius of the whole window in kilometres, instead of `outer_window`, or `None`.
+///   Geographic coordinates also need `lat_correction`.
+/// * `lat_correction` - Widen the coarsest level's window along columns to reach as many
+///   kilometres as along rows, on geographic coordinates.
 ///
 /// The crossing defaults are those of `connectivity_core::Config::default()`, which the module
 /// exposes as `DEFAULT_CROSSING`.
 ///
 /// # Returns
 /// A 2D array of connectivity values for each cell at the native resolution.
-#[pyfunction(signature = (condition, mask, transgrid_list, transforms, levels, lambdas, is_geo, max_cost, window_size, outer_window, offsets, traversal=None, n_threads=None, window_mode="circular", pa_to_pa=false, nodata_crossing=Some("strict"), crossing_width=0.5, crossing_cost=4.0))]
+#[pyfunction(signature = (condition, mask, transgrid_list, transforms, levels, lambdas, is_geo, max_cost, window_size, outer_window, offsets, traversal=None, n_threads=None, window_mode="circular", pa_to_pa=false, nodata_crossing=Some("strict"), crossing_width=0.5, crossing_cost=4.0, radius_km=None, lat_correction=false))]
 // Spelled out because PyO3 shows the `Some("strict")` default as `...`
-#[pyo3(text_signature = "(condition, mask, transgrid_list, transforms, levels, lambdas, is_geo, max_cost, window_size, outer_window, offsets, traversal=None, n_threads=None, window_mode='circular', pa_to_pa=False, nodata_crossing='strict', crossing_width=0.5, crossing_cost=4.0)")]
+#[pyo3(text_signature = "(condition, mask, transgrid_list, transforms, levels, lambdas, is_geo, max_cost, window_size, outer_window, offsets, traversal=None, n_threads=None, window_mode='circular', pa_to_pa=False, nodata_crossing='strict', crossing_width=0.5, crossing_cost=4.0, radius_km=None, lat_correction=False)")]
 fn connectivity(
     py: Python<'_>,
     condition: &Bound<PyAny>,
@@ -76,6 +80,8 @@ fn connectivity(
     nodata_crossing: Option<&str>,
     crossing_width: f32,
     crossing_cost: f32,
+    radius_km: Option<f64>,
+    lat_correction: bool,
 ) -> PyResult<Py<PyArray2<f32>>> {
     // Get the Numpy array
     let cond_array = extract::to_array(condition)
@@ -150,6 +156,8 @@ fn connectivity(
         max_cost,
         window_size,
         outer_window,
+        radius_km,
+        lat_correction,
         offsets,
         window_mode,
         pa_to_pa,

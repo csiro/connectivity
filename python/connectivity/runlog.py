@@ -8,6 +8,9 @@ Format 2 (Python 3.0) always records the NoData crossing: `nodata_crossing` is "
 and `crossing_cost` under a mode. A format 1 log, written by earlier versions, without
 `nodata_crossing` describes a run with the legacy handling, which was then the only one; a
 reader must restore it as "none", never as the newer strict default.
+
+Format 3 is written only for runs with `radius_km`, logged instead of `outer_window`, or
+`lat_correction`, so that readers of format 2 refuse them instead of ignoring those settings.
 """
 
 import os
@@ -85,6 +88,8 @@ def _format_log(
         max_cost,
         window_size,
         outer_window,
+        radius_km=None,
+        lat_correction: bool = False,
         window_mode: str,
         condition,
         output: str,
@@ -112,7 +117,7 @@ def _format_log(
     if software is None:
         software = f"eco-connectivity Python package {_package_version()}"
     log = _Writer(_HEADER)
-    log.entry("format", LOG_FORMAT)
+    log.entry("format", LOG_FORMAT if radius_km is None and not lat_correction else 3)
     log.entry("software", _quoted(software))
     log.entry("engine", _quoted(f"connectivity-core {CORE_VERSION}"))
     log.entry("created", _quoted(created.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
@@ -128,7 +133,12 @@ def _format_log(
     log.entry("levels", _array([_integer(v) for v in levels]))
     log.entry("max_cost", _real(max_cost))
     log.entry("window_size", _integer(window_size))
-    log.entry("outer_window", _integer(outer_window))
+    if radius_km is None:
+        log.entry("outer_window", _integer(outer_window))
+    else:
+        log.entry("radius_km", _real(radius_km))
+    if lat_correction:
+        log.entry("lat_correction", _boolean(lat_correction))
     log.entry("window_mode", _quoted(window_mode))
     # Always written, so a log of a legacy run is never restored with a newer default
     log.entry("nodata_crossing", _quoted("none" if nodata_crossing is None else nodata_crossing))

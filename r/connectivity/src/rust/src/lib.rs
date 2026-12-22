@@ -44,6 +44,8 @@ fn connectivity_matrix_impl(
     max_cost: f64,
     window_size: i32,
     outer_window: i32,
+    radius_km: Vec<f64>,
+    lat_correction: bool,
     offsets: Vec<i32>,
     window_mode: &str,
     pa_to_pa: bool,
@@ -146,6 +148,8 @@ fn connectivity_matrix_impl(
         max_cost: max_cost as f32,
         window_size,
         outer_window,
+        radius_km: radius_km.first().copied(), // empty for NULL
+        lat_correction,
         offsets,
         window_mode: WindowMode::parse(window_mode).map_err(error)?,
         pa_to_pa,

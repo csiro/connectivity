@@ -4,6 +4,34 @@
 [![crates.io version](https://img.shields.io/crates/v/connectivity-core)](https://crates.io/crates/connectivity-core)
 [![API documentation](https://img.shields.io/docsrs/connectivity-core)](https://docs.rs/connectivity-core)
 
+> [!WARNING]
+> **Numerical correction: NoData crossing cost**
+>
+> Version 0.3.0 applied the NoData crossing cost (`Crossing::cost`) inconsistently: to paths
+> through the condition-adjusted landscape, but not to those through the intact reference
+> landscape. As a result, Connected Habitat, PARC-connectedness and BERI may be
+> underestimated wherever the search window reaches NoData gaps narrow enough to cross, such
+> as small lakes, rivers and inlets. The default settings are affected.
+>
+> | Package | Affected | Corrected in |
+> |---|---|---|
+> | Python, `eco-connectivity` | 3.0.0 | 3.1.0 |
+> | R, `connectivity` | 0.2.0 | 0.3.0 |
+> | Rust engine, `connectivity-core` | 0.3.0 | 0.4.0 |
+> | Eco-Connectivity Studio | 0.2.0 | 0.3.0 |
+>
+> **Not affected:** earlier versions, runs with `crossing: None`, a `Crossing::width` of 0
+> or a `Crossing::cost` of 1, and grids without NoData gaps up to `Crossing::width` wide.
+>
+> **Recommended:** reassess potentially affected results with a corrected version. Existing
+> run logs of the Python and R packages and Studio show the crossing settings and the engine
+> version (`engine = "connectivity-core 0.3.0"` is affected).
+>
+> See the
+> [changelog](https://github.com/csiro/connectivity/blob/main/crates/connectivity-core/CHANGELOG.md)
+> for details. This correction is separate from the new `Config::radius_km` and
+> `Config::lat_correction`, which are off by default.
+
 This Rust library implements an efficient multi-resolution least-cost algorithm underlying
 connectivity-based biodiversity indicators, including **Connected Habitat**
 (connectivity-adjusted condition), the **Protected Area Connectedness Index
@@ -52,7 +80,8 @@ let connectedness = connectivity(&inputs, &config)?;
   current climate followed by future scenarios (each `(rows, cols, bands)`). Returns an array
   with the condition array's shape, NaN where the mask is `true`.
 - `Inputs`: borrowed condition, mask, optional traversal and transgrids, and level transforms.
-- `Config`: levels, lambdas (km), `is_geo`, `max_cost`, window sizes, global tile offsets,
+- `Config`: levels, lambdas (km), `is_geo`, `max_cost`, window sizes or a search radius (km),
+  latitude correction of the outermost window on geographic grids, global tile offsets,
   window mode, PARC `pa_to_pa` gating and the NoData crossing. `Config::default()` matches
   the defaults of the Python package 3.0 except `window_size`, which is 3 here and 5 in
   Python and R.
@@ -73,7 +102,7 @@ let connectedness = connectivity(&inputs, &config)?;
 The crate documentation covers array shapes, mask semantics, NoData and the crossing modes,
 BERI scenario and band order, coordinate units, tile offsets, the preparation and post-processing left to callers, and the
 errors returned for invalid inputs. Work runs on the current Rayon thread pool; results are
-bit-identical for any number of threads on the same build and platform.
+identical for any number of threads on the same build and platform.
 
 `cargo run --release -p connectivity-core --example synthetic` runs every indicator on
 synthetic arrays.

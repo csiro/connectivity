@@ -8,8 +8,8 @@ use crate::graph::{geo_cost, Csr, Edge, Nodes, COLS, NONE, ROWS};
 use crate::metrics;
 use crate::routing::Router;
 use crate::tables::{Row, Tables, BOUNDED, STATUSES, SYNTHETIC};
-use crate::template::Templates;
-use crate::window::{circle_frac, square_frac, WindowMode};
+use crate::template::{Geom, Outer, RowShape, Shape, Templates};
+use crate::window::WindowMode;
 use anyhow::Result;
 use ndarray::{Array2, CowArray, Ix2};
 
@@ -33,6 +33,7 @@ pub struct Context<'a> {
     pub transforms: Vec<Option<Affine>>,
     pub fringe: Vec<bool>, // links to the next level (it is twice this one)
     pub clip: Vec<[bool; 4]>, // first/last row and column cells are cut by the tile edge
+    pub outer: Option<Outer>, // coarsest level's outer boundary, when it has its own
     pub templates: Templates,
     pub tables: Tables,
     pub base_shape: (i32, i32),
@@ -63,10 +64,9 @@ impl Context<'_> {
         self.cond[0][at].is_finite() || self.cross.as_ref().is_some_and(|x| x[0][at] == 1.0)
     }
 
-    /// Level-l area fraction and outer-edge flag of local cell (li, lj) whose footprint is cut by
-    /// the tile edge, computed as `collect_annulus` does on the clipped footprint.
-    fn clipped(&self, l: usize, li: i32, lj: i32, base_i: i32, base_j: i32) -> (f32, bool) {
-        let shape = &self.templates.shapes[l];
+    /// Area fraction and outer-edge flag of local cell (li, lj) of the window `shape` whose footprint
+    /// is cut by the tile edge, computed as `collect_annulus` does on the clipped footprint.
+    fn clipped(&self, shape: &Shape, li: i32, lj: i32, base_i: i32, base_j: i32) -> (f32, bool) {
         let level = shape.level;
         let (tile_row0, tile_col0) = (self.offsets.0 as i32, self.offsets.1 as i32);
         let tile_r0 = tile_row0 as f64;
@@ -84,13 +84,7 @@ impl Context<'_> {
         let cell_c1 = cell_c0 + level as f64;
         let (r0, r1) = (cell_r0.max(tile_r0), cell_r1.min(tile_r1));
         let (c0, c1) = (cell_c0.max(tile_c0), cell_c1.min(tile_c1));
-        match self.mode {
-            WindowMode::Circular => circle_frac(r0, r1, c0, c1, source_r, source_c, shape.inner, shape.outer),
-            WindowMode::Square => (
-                square_frac(r0, r1, c0, c1, source_r, source_c, shape.inner, shape.outer),
-                false,
-            ),
-        }
+        shape.footprint(self.mode, (r0, r1), (c0, c1), (source_r, source_c))
     }
 }
 
@@ -207,6 +201,7 @@ pub struct Scratch {
     pub pieces: Vec<u16>, // pieces in each node's cell under mode 2
     multi: Vec<u32>,      // `Strict::multi_id` of each node's cell under mode 2
     linked: Vec<u16>,     // mode 2: pieces of a neighbouring cell linked to one node
+    window: RowShape,     // coarsest level's window where it depends on the focal row
 }
 
 impl Scratch {
@@ -218,10 +213,10 @@ impl Scratch {
         for l in 0..n_levels {
             // A level admits at most the search box's cells inside the tile's level grid
             let (height, width) = ctx.cond[l].dim();
-            let side = ctx.templates.shapes[l].side as usize;
+            let side = ctx.templates.shapes[l].side;
             let cells = ctx.templates.shapes[l].len().min(height * width);
             let mut grid = Grid::default();
-            grid.index.reserve(Grid::padded((side.min(height), side.min(width))));
+            grid.index.reserve(Grid::padded((height.min(side.0 as usize), width.min(side.1 as usize))));
             scratch.grids.push(grid);
             nodes += cells;
         }
@@ -251,6 +246,9 @@ impl Scratch {
         scratch.ranges.reserve(n_levels);
         scratch.bounds.reserve(n_levels);
         scratch.numerator.reserve(ctx.n_scen());
+        if ctx.outer.as_ref().is_some_and(Outer::by_row) {
+            scratch.window = RowShape::new(&ctx.templates.shapes[n_levels - 1], ctx.cond[0].ncols());
+        }
         scratch
     }
 
@@ -270,6 +268,7 @@ impl Scratch {
             + (self.piece.capacity() + self.pieces.capacity()) * 2
             + self.multi.capacity() * 4
             + self.linked.capacity() * 2
+            + self.window.bytes()
     }
 
     /// Indicator value of focal cell ij; fails on a path-cost overflow.
@@ -391,31 +390,64 @@ impl Scratch {
     }
 
     /// Admit level `l`'s window cells in template (row-major) order, as `collect_annulus` does.
+    #[inline]
     fn admit<const MODE: u8>(&mut self, ctx: &Context, l: usize, base_i: i32, base_j: i32) {
-        let shape = &ctx.templates.shapes[l];
-        let level = shape.level;
-        let start = self.nodes.len() as u32;
-        let mut bounds = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-
         // Source position: phase inside its level cell, parent-grid parity and local cell
+        let level = ctx.levels[l];
         let global = (ctx.offsets.0 as i32 + base_i, ctx.offsets.1 as i32 + base_j);
         let phase = (global.0.rem_euclid(level), global.1.rem_euclid(level));
         let cell = (global.0.div_euclid(level), global.1.div_euclid(level));
         self.parity[l] = (cell.0.rem_euclid(2) * 2 + cell.1.rem_euclid(2)) as usize;
         let origin = ((ctx.offsets.0 as i32).div_euclid(level), (ctx.offsets.1 as i32).div_euclid(level));
         self.src[l] = (cell.0 - origin.0, cell.1 - origin.1);
-        let first = (self.src[l].0 + shape.start, self.src[l].1 + shape.start);
+
+        match &ctx.outer {
+            Some(outer) if l + 1 == ctx.levels.len() && outer.by_row() => {
+                self.admit_row::<MODE>(ctx, outer, (base_i, base_j), phase)
+            }
+            _ => {
+                let (shape, cached) = (&ctx.templates.shapes[l], ctx.templates.geom(l, phase));
+                self.admit_cells::<MODE>(ctx, l, shape, cached, (base_i, base_j), phase)
+            }
+        }
+    }
+
+    /// `admit` for a coarsest level whose window depends on the focal row, out of line so that other
+    /// runs do not carry it.
+    #[inline(never)]
+    fn admit_row<const MODE: u8>(&mut self, ctx: &Context, outer: &Outer, base: (i32, i32), phase: (i32, i32)) {
+        let l = ctx.levels.len() - 1;
+        let mut window = std::mem::take(&mut self.window);
+        let (shape, cached) = window.at(ctx.mode, base, phase, || {
+            ctx.templates.shapes[l].stretched(outer.stretch[base.0 as usize], ctx.cond[l].ncols())
+        });
+        self.admit_cells::<MODE>(ctx, l, shape, cached, base, phase);
+        self.window = window;
+    }
+
+    /// Admit the cells of level `l`'s window `shape` around base cell `base` at `phase`, whose geometry
+    /// is `cached` or else computed cell by cell with the same function.
+    #[inline(always)]
+    fn admit_cells<const MODE: u8>(
+        &mut self,
+        ctx: &Context,
+        l: usize,
+        shape: &Shape,
+        cached: Geom,
+        base: (i32, i32),
+        phase: (i32, i32),
+    ) {
+        let start = self.nodes.len() as u32;
+        let mut bounds = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        let first = (self.src[l].0 + shape.start.0, self.src[l].1 + shape.start.1);
         self.first[l] = first;
 
         // Box candidates inside the tile's level grid, row-major
         let (height, width) = (ctx.cond[l].nrows() as i32, ctx.cond[l].ncols() as i32);
-        let rows = (-first.0).max(0)..shape.side.min(height - first.0);
-        let cols = (-first.1).max(0)..shape.side.min(width - first.1);
+        let rows = (-first.0).max(0)..shape.side.0.min(height - first.0);
+        let cols = (-first.1).max(0)..shape.side.1.min(width - first.1);
         let extent = ((rows.end - rows.start).max(0), (cols.end - cols.start).max(0));
         self.grids[l].reset((first.0 + rows.start, first.1 + cols.start), extent);
-
-        // Geometry of this phase: cached, or computed cell by cell with the same function
-        let cached = ctx.templates.geom(l, phase);
         let clip = ctx.clip[l];
         for r in rows {
             let li = first.0 + r;
@@ -424,9 +456,9 @@ impl Scratch {
                 let lj = first.1 + q;
                 let clipped = row_clipped || (lj == 0 && clip[2]) || (lj == width - 1 && clip[3]);
                 let (fraction, rim) = if clipped {
-                    ctx.clipped(l, li, lj, base_i, base_j)
+                    ctx.clipped(shape, li, lj, base.0, base.1)
                 } else if let Some((frac, rims)) = cached {
-                    let c = (r * shape.side + q) as usize;
+                    let c = (r * shape.side.1 + q) as usize;
                     (frac[c], rims[c])
                 } else {
                     shape.cell_geom(ctx.mode, phase, r, q)
@@ -1083,7 +1115,7 @@ pub mod tests {
         }
     }
 
-    // Bit-identical output for 1, 2 and all available threads, equal to the canonical reference
+    // Identical output for 1, 2 and all available threads, equal to the canonical reference
     #[test]
     fn thread_counts() {
         for seed in [3, 8, 21, 42, 77] {
@@ -1127,7 +1159,7 @@ pub mod tests {
         let outer = if f.outer_window < f.window_size { f.window_size } else { f.outer_window };
         let effective: Vec<i32> = (0..n).map(|l| if l + 1 == n { outer } else { f.window_size }).collect();
         ctx.templates = Templates::new(
-            &ctx.levels, &effective, f.window_size, f.mode, &f.mask, f.offsets, budget, order,
+            &ctx.levels, &effective, f.window_size, ctx.outer.as_ref(), f.mode, &f.mask, f.offsets, budget, order,
         );
     }
 
@@ -1157,7 +1189,8 @@ pub mod tests {
             let reserve = budget.saturating_sub(Templates::fixed(n));
             let tables = Tables::new(&ctx.levels, &ctx.transforms, &dims, ctx.offsets, &ctx.fringe, ctx.is_geo, reserve);
             let rest = budget.saturating_sub(tables.bytes);
-            let templates = Templates::new(&ctx.levels, &effective, f.window_size, f.mode, &f.mask, ctx.offsets, rest, None);
+            let outer = ctx.outer.as_ref();
+            let templates = Templates::new(&ctx.levels, &effective, f.window_size, outer, f.mode, &f.mask, ctx.offsets, rest, None);
             let retained = (alloc::live() - before) as usize;
             let peak = (alloc::peak() - before) as usize;
             (tables, templates, retained, peak)
@@ -1216,6 +1249,60 @@ pub mod tests {
             assert!(ctx.templates.linked.iter().all(|&l| !l));
             compare_ctx(&f, &ctx);
         }
+    }
+
+    // A coarsest level with its own outer boundary gives the same values whether its geometry is cached
+    // for the call, for one focal row or not at all, on any number of threads. The caches stay within
+    // their budgets, and evaluating cells again allocates nothing
+    #[test]
+    fn outer_caches() {
+        use crate::testkit::{alloc, Rng};
+        use crate::Config;
+        let mut kinds = [0; 2]; // same window for every row, and one per row
+        for seed in 0..80 {
+            let f = Fixture::random(seed);
+            let mut rng = Rng::new(seed);
+            let base = &f.transforms[&1];
+            let km = if f.is_geo { 111.2 } else { 0.001 };
+            let edge = crate::template::inner_edge(*f.levels.last().unwrap() as i32, f.window_size).max(0.5);
+            let radius = edge * base.x_scale.max(-base.y_scale) * km * (1.01 + 2.0 * rng.unit());
+            let radius_km = (!f.is_geo || rng.chance(0.7)).then_some(radius);
+            let config = Config { radius_km, lat_correction: true, ..f.config() };
+            let mut ctx = prepare(&f.inputs(), &config).unwrap();
+            let expected = evaluate(&ctx, &f);
+            for threads in [1, 3, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let out = pool.install(|| crate::core::conn(&f.inputs(), &config).unwrap());
+                let values: Vec<u32> = out.iter().zip(&f.mask).filter(|(_, &m)| !m).map(|(v, _)| v.to_bits()).collect();
+                assert_eq!(values, expected, "seed {seed}, {threads} threads");
+            }
+
+            let by_row = ctx.outer.as_ref().unwrap().by_row();
+            kinds[by_row as usize] += 1;
+            let mut scratch = Scratch::new(&ctx);
+            assert_eq!(scratch.window.bytes() > 0, by_row, "seed {seed}");
+            let cells: Vec<(usize, usize)> = f.mask.indexed_iter().filter(|(_, &m)| !m).map(|(c, _)| c).collect();
+            let mut values = || -> Vec<u32> { cells.iter().map(|&(i, j)| scratch.eval(&ctx, i, j).unwrap().to_bits()).collect() };
+            values();
+            let window = scratch.window.bytes();
+            let start = alloc::count();
+            cells.iter().for_each(|&(i, j)| _ = scratch.eval(&ctx, i, j).unwrap());
+            assert_eq!(alloc::count() - start, 0, "seed {seed}: steady-state allocations");
+            assert_eq!(window, Scratch::new(&ctx).window.bytes(), "seed {seed}: the row cache grew");
+            scratch.window = RowShape::default(); // no row cache
+            let mut values = || -> Vec<u32> { cells.iter().map(|&(i, j)| scratch.eval(&ctx, i, j).unwrap().to_bits()).collect() };
+            assert_eq!(values(), expected, "seed {seed}: no row cache");
+
+            let full = ctx.templates.bytes + ctx.tables.bytes;
+            for budget in [full, full / 2, 0] {
+                let (tables, templates, retained, peak) = measured(&ctx, &f, budget);
+                assert_eq!(retained, tables.bytes + templates.bytes, "seed {seed}, budget {budget}");
+                assert!(peak <= budget.max(tables.fixed + templates.fixed), "seed {seed}, budget {budget}: peak {peak}");
+                (ctx.tables, ctx.templates) = (tables, templates);
+                assert_eq!(evaluate(&ctx, &f), expected, "seed {seed}, budget {budget}");
+            }
+        }
+        assert!(kinds.iter().all(|&n| n > 15), "{kinds:?}");
     }
 
     // Maximum levels 32 to 512 on small, sparse tiles: the measured cache stays within its budget

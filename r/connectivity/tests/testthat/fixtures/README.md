@@ -21,6 +21,13 @@ pixels. Python crops open-border results for such a polygon to fewer edge rows
 and columns than the polygon touches, so only its closed-border result is a
 reference.
 
+`radius`, `geographic_radius`, `geographic_corrected` and
+`geographic_beri_radius` were added with Python 3.0.1-dev0 and Rust core
+0.3.1-dev0, which introduced these settings: a radius of 8.3 km on the projected
+grid and 7.7 km with `lat_correction` on the geographic one, and a corrected
+window with `levels = 2` and `outer_window = 3`. The other settings are as above,
+with the legacy NoData handling.
+
 These are end-to-end workflow references, covering raster preparation and
 habitat post-processing as well as the shared Rust engine. Tests compare all
 cells and missing-value locations with absolute tolerance 1e-6. Python is not

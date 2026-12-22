@@ -76,6 +76,43 @@ test_that("default levels and clamped thresholds match the Python helper", {
     expect_equal(plan$reach, 360 * 2^(0:9))
 })
 
+test_that("a radius or a corrected window shows each level's band as in Python", {
+    # The grid of the bundled Tasmania rasters; values from the Python helper
+    grid <- terra::rast(nrows = 516, ncols = 588, xmin = 143.8, xmax = 148.7,
+                        ymin = -43.7, ymax = -39.4, crs = "EPSG:4326")
+    cell <- 6371 * pi / 180 / 120
+    narrow <- cell * cos(43.7 * pi / 180)
+    output <- capture.output(plan <- resolution_info(grid, radius_km = 140, lat_correction = TRUE))
+    expect_named(plan, c("level", "width", "height", "cells", "percent_base", "x_resolution",
+                         "y_resolution", "reach", "reach_km", "start_ns_km", "start_ew_km",
+                         "reach_ew_km", "band_cells", "note"))
+    expect_equal(plan$reach_km, rep(c(140, NA), c(6, 4)))
+    expect_equal(plan$reach_ew_km, plan$reach_km)
+    expect_equal(plan$start_ns_km[1:6], c(0, 5, 10, 20, 40, 80) * cell)
+    expect_equal(plan$start_ew_km[1:6], c(0, 5, 10, 20, 40, 80) * narrow)
+    expect_equal(round(plan$band_cells[4:6]), c(1530, 368, 77))
+    expect_equal(plan$note, rep(c("", "coarsest of levels = \"auto\"", "too coarse for the radius"),
+                                c(5, 1, 4)))
+    expect_match(output, "Outer window: radius of 140 km, corrected for latitude", fixed = TRUE, all = FALSE)
+    expect_match(output, "74.13-140 +53.59-140 +77 coarsest of levels", all = FALSE)
+    capture.output(auto <- resolution_info(grid, levels = "auto", radius_km = 140, lat_correction = TRUE))
+    expect_equal(auto$level, 2^(0:5))
+    # A corrected window reaches as far east-west as north-south
+    capture.output(plan <- resolution_info(grid, levels = 32, outer_window = 9, lat_correction = TRUE))
+    expect_equal(plan$reach_km, 288 * cell)
+    expect_equal(plan$band_cells, pi * (9 * 9 * cell / narrow - 2.5^2))
+    # but on projected rasters each axis keeps its own reach
+    tall <- terra::rast(nrows = 40, ncols = 80, xmin = 0, xmax = 80000,
+                        ymin = 0, ymax = 80000, crs = "EPSG:3857")
+    output <- capture.output(plan <- resolution_info(tall, levels = 4, outer_window = 9,
+                                                     lat_correction = TRUE))
+    expect_match(output, "20-72 +10-36", all = FALSE)
+    expect_equal(c(plan$reach_km, plan$reach_ew_km), c(72, 36))
+    expect_error(resolution_info(grid, radius_km = 140), "needs lat_correction = TRUE")
+    expect_error(resolution_info(grid, radius_km = 0), "radius_km must be")
+    expect_error(resolution_info(grid, levels = "auto"), "needs radius_km")
+})
+
 test_that("invalid planning arguments fail with useful errors", {
     grid <- terra::rast()
     for (levels in list(numeric(), 0, -1, 1.5, NA_real_, Inf, "2", 2^31)) {

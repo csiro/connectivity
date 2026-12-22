@@ -131,6 +131,39 @@ test_that("Connected Habitat runs write a log of the settings they used", {
     ))
 })
 
+test_that("runs with a radius or a corrected window are logged in format 3", {
+    fixture <- raster_fixture()
+    geographic <- geographic_fixture(fixture)
+    out <- tempfile(fileext = ".tif")
+    logged <- function(fun, ...) {
+        suppressMessages(do.call(fun, list(..., window_size = 3, lambdas = c(2, 20), n_threads = 1,
+                                           filename = out, overwrite = TRUE)))
+        lines <- log_lines(read_log(sub("\\.tif$", ".toml", out)))
+        first <- which(startsWith(lines, "levels = "))
+        return(c(lines[[2L]], lines[first:(which(startsWith(lines, "window_mode = ")) - 1L)]))
+    }
+    for (extra in list(list(connectedness), list(beri, current_file = geographic$current))) {
+        run <- function(...) {
+            return(do.call(logged, c(extra, list(condition_file = geographic$condition,
+                                                 lat_correction = TRUE, ...))))
+        }
+        # The levels are those used, and the radius takes the place of outer_window
+        expect_identical(run(levels = "auto", radius_km = 10.5), c(
+            "format = 3", "levels = [1, 2, 4]", "max_cost = 2", "window_size = 3",
+            "radius_km = 10.5", "lat_correction = true"))
+        expect_identical(run(levels = 2, outer_window = 5), c(
+            "format = 3", "levels = [1, 2]", "max_cost = 2", "window_size = 3",
+            "outer_window = 5", "lat_correction = true"))
+    }
+    # Correction does nothing on projected rasters, so it is not logged there
+    expect_identical(logged(connectedness, condition_file = fixture$condition, levels = 2,
+                            outer_window = 5, lat_correction = TRUE), c(
+        "format = 2", "levels = [1, 2]", "max_cost = 2", "window_size = 3", "outer_window = 5"))
+    expect_identical(logged(connectedness, condition_file = fixture$condition, levels = 2,
+                            radius_km = 8, lat_correction = TRUE), c(
+        "format = 3", "levels = [1, 2]", "max_cost = 2", "window_size = 3", "radius_km = 8"))
+})
+
 test_that("PARC logs name protected areas, scales and polygon masks", {
     fixture <- raster_fixture(93L, 101L)
     pa <- write_tif(fixture$pa)

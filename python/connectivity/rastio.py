@@ -16,6 +16,7 @@ import rasterio
 import geopandas as gpd
 from rasterio.errors import CRSError
 from rust_conn import pixel_coverage as _rust_pixel_coverage
+from .utils import _check_radius, _normalise_levels
 
 
 def _guess_geographic(src):
@@ -203,13 +204,92 @@ def _crossing_pad(file_path: str, width_km: float, is_geo: bool, metres: float, 
     return math.ceil((math.ceil(width_km / cell) + 1) / max_level)
 
 
+def _cell_km(src, is_geo: bool, metres: float, polygon=None):
+    """Height and width of a raster's cells in kilometres, and their least width over the focal
+    cells: those `polygon` touches, or all. On geographic grids the width is that at the equator."""
+    t = src.transform
+    # Arc lengths on the engine's 6371 km sphere; lengths of a row and a column step
+    unit = 6371.0 * math.pi / 180.0 if is_geo else metres / 1000.0
+    height, width = math.hypot(t.b, t.e) * unit, math.hypot(t.a, t.d) * unit
+    if not is_geo:
+        return height, width, width
+    lat = max(abs(src.bounds.top), abs(src.bounds.bottom))
+    if polygon is not None:
+        _, south, _, north = polygon.total_bounds
+        lat = min(lat, max(abs(south), abs(north)) + abs(t.e))
+    # The engine corrects for latitude up to 85 degrees
+    return height, width, width * math.cos(math.radians(min(lat, 85.0)))
+
+
+# As the engine's message; it checks these settings too, but only once the rasters are read
+_NEEDS_CORRECTION = (
+    "radius_km needs lat_correction=True on geographic rasters, whose cells narrow towards the poles"
+)
+
+
+def _auto_levels(radius_km: float, window_size: int, cell: float) -> list[int]:
+    """The levels of levels="auto" for cells of `cell` km: up to the first whose window reaches
+    `radius_km`. The margin is that by which the engine requires a radius to pass the window of the
+    level before the coarsest (`RADIUS_MARGIN` in connectivity-core)."""
+    levels = [1]
+    while levels[-1] < radius_km / (window_size * cell * (1.0 + 1.0e-6)):
+        levels.append(2 * levels[-1])
+    return levels
+
+
+def _band_cells(level: int, rows: float, cols: float, window_size: int, window_mode: str = "circular") -> float:
+    """Area, in cells of the coarsest `level`, of its part of a window that reaches `rows` and
+    `cols` of them: beyond the window of the level before it."""
+    inner = 0.0 if level == 1 else window_size / 2
+    return (math.pi if window_mode == "circular" else 4.0) * (rows * cols - inner**2)
+
+
+def _outer_reach(
+    file_path, polygon, levels, window_size, outer_window, radius_km, lat_correction, window_mode, is_geo, metres
+):
+    """The levels of a run, with "auto" resolved, whether it corrects for latitude, and how many
+    cells of the coarsest level its window reaches along rows and columns, at most."""
+    if lat_correction and not is_geo:
+        print("Notice: 'lat_correction' is ignored because the raster has projected coordinates.")
+    lat_correction = bool(lat_correction) and is_geo
+    if radius_km is None and not lat_correction:
+        return levels, False, (outer_window, outer_window)
+    if is_geo and not lat_correction:
+        raise ValueError(_NEEDS_CORRECTION)
+    with rasterio.open(file_path) as src:
+        height, width, least = _cell_km(src, is_geo, metres, polygon)
+    if radius_km is None:
+        return levels, True, (outer_window, math.ceil(outer_window * max(1.0, height / least)))
+
+    cell = max(height, width)
+    auto = _auto_levels(radius_km, window_size, cell)
+    if levels == "auto":
+        levels = auto
+        print(f"Notice: levels='auto' uses levels up to {auto[-1]} for a radius of {radius_km:g} km.")
+    top = max(levels)
+    if top > auto[-1]:
+        raise ValueError(
+            f"radius_km = {radius_km:g} leaves level {top} without cells, since the window of level {top // 2} "
+            f"already reaches {top // 2 * window_size * cell:.4g} km: use a larger radius, levels up to {auto[-1]}, "
+            "or levels='auto'"
+        )
+    rows, cols = radius_km / (top * height), radius_km / (top * least)
+    cells = _band_cells(top, rows, cols, window_size, window_mode)
+    if top < auto[-1] and cells > 1000:
+        print(
+            f"Notice: radius_km = {radius_km:g} adds about {cells:,.0f} cells of level {top} per focal cell, which "
+            f"is slow; levels='auto' would use coarser cells far away, with levels up to {auto[-1]}."
+        )
+    return levels, lat_correction, (math.ceil(rows), math.ceil(cols))
+
+
 # reading full or masked raster
 def read_raster(
     file_path: str,
     polygon: gpd.GeoDataFrame | None = None,
     levels: list[int] | None = None,
     scale: float | None = None,
-    expand_px: int = 0,
+    expand_px: int | tuple[int, int] = 0,
     *,
     band: int | None = None,
 ):
@@ -220,8 +300,8 @@ def read_raster(
         - polygon (GeoPandas): Optional polygon to mask the raster.
         - levels (list of int): List of overview reduction factors (e.g., [1, 2, 4, 8]).
         - scale (float or None): Scaling factor. If None, 0, or 1, data returned unchanged; otherwise divided by scale.
-        - expand_px (int): Number of pixels to buffer the polygon for read-window context.
-          0 means closed boundary (tight crop).
+        - expand_px (int or tuple): Number of pixels of the coarsest level to buffer the polygon for
+          read-window context, or a pair for rows and columns. 0 means closed boundary (tight crop).
         - band (int or None, keyword-only): 1-based band to read, numbered as in GDAL, rasterio
           and terra, giving a single-band result. None (default) reads every band.
 
@@ -280,8 +360,13 @@ def read_raster(
                 max_level = max(levels)
                 eps = 0.5 * float(max(base_res_x, base_res_y)) # add half-pixel to avoid missing rows/cols
                 # add an offset to expand to ensure all required cells are taken.
-                pad_size = float(expand_px + 3) * float(max_level) * float(max(base_res_x, base_res_y)) + eps
-                extent_geoms = [box(*geom.buffer(pad_size).bounds) for geom in polygon.geometry]
+                rows, cols = expand_px if isinstance(expand_px, tuple) else (expand_px, expand_px)
+                pad_size = float(rows + 3) * float(max_level) * float(max(base_res_x, base_res_y)) + eps
+                more = float(cols - rows) * float(max_level) * float(max(base_res_x, base_res_y))  # along columns
+                extent_geoms = [
+                    box(x0 - more, y0, x1 + more, y1)
+                    for x0, y0, x1, y1 in (geom.buffer(pad_size).bounds for geom in polygon.geometry)
+                ]
 
             # Compute exact dataset-pixel offsets for this crop
             win0 = geometry_window(
@@ -616,18 +701,43 @@ def _resolution_km(x_res: float, y_res: float, crs, bounds):
 
 def resolution_info(
     file_path: str,
-    levels: list[int] | None = None,
+    levels: list[int] | str | None = None,
     min_dimension: int = 16,
     outer_window: int = 5,
+    *,
+    window_size: int = 5,
+    radius_km: float | None = None,
+    lat_correction: bool = False,
 ):
     """Display expected dimensions and search reach for candidate raster levels.
 
     This is a planning helper for choosing levels that are not too coarse for a
     given input raster. Levels are generated internally by the Rust library; no
     external GeoTIFF overview layers are required.
+
+    With `radius_km` or `lat_correction`, as in `connectedness()`, each level is shown as the
+    coarsest of a run: the distances north-south and east-west that it covers beyond the finer
+    levels, whose windows use `window_size`, and about how many of its cells that takes for each
+    focal cell with a circular window, at the raster's latitude nearest a pole, where windows are
+    widest. The note marks the coarsest level of `levels="auto"`, which lists only the levels it
+    uses, and levels too coarse for the radius.
     """
+    _check_radius(radius_km, window_size)
+    outer = radius_km is not None or bool(lat_correction)
+    auto = []
+    if outer:
+        _, is_geo, metres = _coordinate_info(file_path)
+        if is_geo and not lat_correction:
+            raise ValueError(_NEEDS_CORRECTION)
+        with rasterio.open(file_path) as ds:
+            height_km, width_km, least_km = _cell_km(ds, is_geo, metres)
+        if radius_km is not None:
+            auto = _auto_levels(radius_km, window_size, max(height_km, width_km))
     if levels is None:
         levels = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    elif isinstance(levels, str):
+        _normalise_levels(levels, radius_km)
+        levels = auto
     levels = sorted({int(level) for level in levels})
     if not levels or any(level <= 0 for level in levels):
         raise ValueError(f"levels must be positive integers, got: {levels}")
@@ -653,15 +763,30 @@ def resolution_info(
         print(f"Bands: {ds.count}")
         print(f"Data type(s): {', '.join(ds.dtypes)}")
         print(f"Nodata: {ds.nodata}")
-        print(f"Outer window: {outer_window}")
+        if outer:
+            outer_window = max(outer_window, window_size)
+            boundary = f"{outer_window}" if radius_km is None else f"radius of {radius_km:g} km"
+            print(f"Outer window: {boundary}{', corrected for latitude' if is_geo else ''}")
+            print(f"Window size: {window_size}")
+            if is_geo:
+                latitude = math.degrees(math.acos(least_km / width_km))
+                km_note = (
+                    f"east-west distances and band cells are at {latitude:.1f} degrees latitude, "
+                    "where windows are widest"
+                )
+        else:
+            print(f"Outer window: {outer_window}")
         print(f"Small-dimension warning threshold: < {min_dimension} cells")
         if km_note is not None:
             print(f"Distance note: {km_note}")
 
-        print("\nCandidate internally generated levels:")
+        print("\nCandidate internally generated levels" + (", each as the coarsest:" if outer else ":"))
         print(
             f"{'Level':>7} {'Width':>8} {'Height':>8} {'Cells':>10} "
-            f"{'% base':>8} {'Resolution':>20} {'Reach':>16} {'Reach km':>12}  Note"
+            f"{'% base':>8} {'Resolution':>20} "
+            + (f"{'Band N-S km':>15} {'Band E-W km':>15} {'Band cells':>10}" if outer
+               else f"{'Reach':>16} {'Reach km':>12}")
+            + "  Note"
         )
         for level in levels:
             width = (base_width + level - 1) // level
@@ -675,10 +800,27 @@ def resolution_info(
             else:
                 reach_km = f"{_format_compact(outer_window * level * max(x_res_km, y_res_km))} km"
             note = "small grid; review" if min(width, height) < min_dimension else ""
+            reach = f"{reach_native + ' ' + unit:>16} {reach_km:>12}"
+            if auto and level > auto[-1]:
+                reach = f"{'-':>15} {'-':>15} {'-':>10}"
+                note = "too coarse for the radius"
+            elif outer:
+                # The level's part of the window starts where that of the level before it ends
+                start = 0.0 if level == 1 else level * window_size / 2
+                rows = radius_km or level * outer_window * height_km
+                cols = radius_km or level * outer_window * (max(height_km, least_km) if is_geo else least_km)
+                band = _band_cells(level, rows / (level * height_km), cols / (level * least_km), window_size)
+                spans = [
+                    f"{_format_compact(start * cell)}-{_format_compact(end)}"
+                    for cell, end in ((height_km, rows), (least_km, cols))
+                ]
+                reach = f"{spans[0]:>15} {spans[1]:>15} {_format_compact(round(band)):>10}"
+                if auto and level == auto[-1]:
+                    note = "; ".join(filter(None, ("coarsest of levels='auto'", note)))
             print(
                 f"{level:>7} {width:>8} {height:>8} "
                 f"{_format_compact(cells):>10} {pct_base:>7.3f}% "
-                f"{level_res:>20} {reach_native + ' ' + unit:>16} {reach_km:>12}  {note}"
+                f"{level_res:>20} {reach}  {note}"
             )
 
 

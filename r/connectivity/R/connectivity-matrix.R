@@ -30,6 +30,10 @@
 #' @param max_cost Finite relative traversal cost, at least 1.
 #' @param window_size Positive odd window size for non-coarsest levels.
 #' @param outer_window Positive odd coarsest window size, at least `window_size`.
+#' @param radius_km Optional radius of the whole window in kilometres, instead of
+#'   `outer_window`; see [connectedness()].
+#' @param lat_correction Whether the coarsest level's window reaches as many
+#'   kilometres along columns as along rows, on geographic coordinates.
 #' @param offsets Non-negative, zero-based `(row, column)` offset of a tile in
 #'   the full raster. Defaults to `(0, 0)` for a whole raster.
 #' @param window_mode Either `"circular"` (default) or `"square"`.
@@ -52,7 +56,8 @@ connectivity_matrix <- function(
     condition, transform, mask = is.na(condition), traversal = NULL,
     transgrids = NULL, levels = c(1, 2, 4, 8, 16, 32),
     lambdas = c(2, 20, 200), is_geo = FALSE, max_cost = 2,
-    window_size = 5L, outer_window = 9L, offsets = c(0L, 0L),
+    window_size = 5L, outer_window = 9L, radius_km = NULL,
+    lat_correction = FALSE, offsets = c(0L, 0L),
     window_mode = c("circular", "square"), pa_to_pa = FALSE,
     nodata_crossing = "strict", crossing_width = .CROSSING_WIDTH,
     crossing_cost = .CROSSING_COST, n_threads = NULL) {
@@ -108,6 +113,8 @@ connectivity_matrix <- function(
     if (window_size %% 2 != 1 || outer_window %% 2 != 1 || outer_window < window_size) {
         stop("window sizes must be odd and outer_window must be at least window_size", call. = FALSE)
     }
+    .check_radius(radius_km)
+    .check_flag(lat_correction, "lat_correction")
     .check_integers(offsets, "offsets", length = 2L, minimum = 0L)
     .check_flag(is_geo, "is_geo")
     .check_flag(pa_to_pa, "pa_to_pa")
@@ -122,7 +129,8 @@ connectivity_matrix <- function(
         as.double(condition), as.integer(mask), shape, as.double(transform),
         as.double(traversal), lapply(transgrids, as.double), as.integer(bands),
         levels, as.double(lambdas), is_geo, as.double(max_cost),
-        as.integer(window_size), as.integer(outer_window), as.integer(offsets),
+        as.integer(window_size), as.integer(outer_window), as.double(radius_km),
+        lat_correction, as.integer(offsets),
         window_mode, pa_to_pa,
         if (is.null(crossing$nodata_crossing)) "none" else crossing$nodata_crossing,
         crossing$crossing_width, crossing$crossing_cost,

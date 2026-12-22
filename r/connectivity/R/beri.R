@@ -121,6 +121,8 @@ beri <- function(condition_file, ...,
                  levels = c(2, 4, 8, 16, 32),
                  window_size = 5L,
                  outer_window = 9L,
+                 radius_km = NULL,
+                 lat_correction = FALSE,
                  window_mode = "circular",
                  polygon_mask = NULL,
                  closed_border = FALSE,
@@ -140,10 +142,12 @@ beri <- function(condition_file, ...,
     }
     .check_flag(save_log, "save_log")
     settings <- .normalise_settings(levels, lambdas, max_cost, window_size,
-                                    outer_window, window_mode, n_threads,
+                                    outer_window, radius_km, lat_correction,
+                                    window_mode, n_threads,
                                     nodata_crossing, crossing_width, crossing_cost)
     .check_scale(scale)
     prepared <- .prepare_landscape(condition_file, polygon_mask, closed_border, settings, scale, band)
+    settings <- prepared$settings
     
     if (is.null(future_files)) future_files <- list()
     if (inherits(future_files, "SpatRaster")) future_files <- list(future_files)

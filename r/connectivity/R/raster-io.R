@@ -135,6 +135,9 @@
 .CROSSING_WIDTH <- 1
 .CROSSING_COST <- 4
 
+# An argument as a message shows it
+.shown <- function(x) return(paste(deparse(x, width.cutoff = 60L, nlines = 1L), collapse = ""))
+
 # The NoData crossing settings, after checking them: `nodata_crossing` is
 # "strict", "landmass" or NULL (the legacy handling of 0.1.0), the width is in
 # kilometres. Under NULL the width and cost are ignored, with a message when
@@ -152,13 +155,12 @@
     number <- function(x, minimum) {
         return(is.numeric(x) && length(x) == 1L && is.finite(x) && x >= minimum)
     }
-    shown <- function(x) return(paste(deparse(x, width.cutoff = 60L, nlines = 1L), collapse = ""))
     if (!number(crossing_width, 0)) {
         stop("crossing_width must be a finite number of kilometres >= 0, got ",
-             shown(crossing_width), call. = FALSE)
+             .shown(crossing_width), call. = FALSE)
     }
     if (!number(crossing_cost, 1)) {
-        stop("crossing_cost must be a finite number >= 1, got ", shown(crossing_cost),
+        stop("crossing_cost must be a finite number >= 1, got ", .shown(crossing_cost),
              call. = FALSE)
     }
     if (notice && is.null(nodata_crossing) &&
@@ -190,23 +192,61 @@
     return(ceiling((ceiling(width / cell) + 1) / max_level))
 }
 
+# Checks radius_km, unless it is NULL; the message matches Python's.
+.check_radius <- function(radius_km) {
+    if (!is.null(radius_km) && (!is.numeric(radius_km) || length(radius_km) != 1L ||
+                                !is.finite(radius_km) || radius_km <= 0)) {
+        stop("radius_km must be a finite number of kilometres > 0, got ", .shown(radius_km),
+             call. = FALSE)
+    }
+    return(invisible(NULL))
+}
+
+# Whether `levels` is "auto", which needs a radius; other text fails.
+.auto_wanted <- function(levels, radius_km) {
+    if (!is.character(levels)) return(FALSE)
+    if (length(levels) != 1L || !identical(tolower(trimws(levels)), "auto")) {
+        stop("levels must be integers or \"auto\"", call. = FALSE)
+    }
+    if (is.null(radius_km)) {
+        stop("levels = \"auto\" needs radius_km, the distance that the levels must reach",
+             call. = FALSE)
+    }
+    return(TRUE)
+}
+
 # Checked method settings of connectedness() and beri(), passed on to
-# connectivity_matrix() by .run_connectivity().
+# connectivity_matrix() by .run_connectivity() once .outer_reach() has
+# resolved levels = "auto" and lat_correction for the raster.
 .normalise_settings <- function(levels, lambdas, max_cost, window_size,
-                                outer_window, window_mode, n_threads,
+                                outer_window, radius_km, lat_correction,
+                                window_mode, n_threads,
                                 nodata_crossing, crossing_width, crossing_cost) {
     if (is.null(levels)) stop("levels must be provided", call. = FALSE)
-    if (length(levels)) .check_integers(levels, "levels", minimum = 1L)
-    lower <- 2^floor(log2(levels))
-    rounded <- ifelse(levels - lower <= 2 * lower - levels, lower, 2 * lower)
-    levels <- sort(unique(c(1, rounded)))
-    .check_integers(levels, "levels", minimum = 1L)
-    if (any(diff(log2(levels)) != 1)) {
-        stop("levels must form a continuous power-of-two sequence", call. = FALSE)
+    .check_radius(radius_km)
+    if (.auto_wanted(levels, radius_km)) {
+        levels <- "auto"
+    } else {
+        if (length(levels)) .check_integers(levels, "levels", minimum = 1L)
+        lower <- 2^floor(log2(levels))
+        rounded <- ifelse(levels - lower <= 2 * lower - levels, lower, 2 * lower)
+        levels <- sort(unique(c(1, rounded)))
+        .check_integers(levels, "levels", minimum = 1L)
+        if (any(diff(log2(levels)) != 1)) {
+            stop("levels must form a continuous power-of-two sequence", call. = FALSE)
+        }
+        levels <- as.integer(levels)
     }
     .check_numbers(lambdas, "lambdas", minimum = 0, strict = TRUE)
     .check_numbers(max_cost, "max_cost", length = 1L, minimum = 1)
     .check_integers(window_size, "window_size", length = 1L, minimum = 1L)
+    .check_flag(lat_correction, "lat_correction")
+    if (!is.null(radius_km)) {
+        if (!isTRUE(outer_window == 9)) {
+            message("outer_window is ignored because radius_km is set")
+        }
+        outer_window <- window_size
+    }
     .check_integers(outer_window, "outer_window", length = 1L, minimum = 1L)
     if (outer_window < window_size) {
         message("outer_window increased to window_size (", window_size, ")")
@@ -224,19 +264,108 @@
     }
     if (!is.null(n_threads)) .check_integers(n_threads, "n_threads", length = 1L, minimum = 1L)
     return(c(list(
-        levels = as.integer(levels), lambdas = lambdas, max_cost = max_cost,
+        levels = levels, lambdas = lambdas, max_cost = max_cost,
         window_size = window_size, outer_window = outer_window,
+        radius_km = radius_km, lat_correction = lat_correction,
         window_mode = window_mode, n_threads = n_threads
     ), .normalise_crossing(nodata_crossing, crossing_width, crossing_cost)))
 }
 
+# Height and width of a raster's cells in kilometres, and their least width
+# over the focal cells: those touched by polygons with `bounds`, or all. On
+# geographic grids the width is that at the equator. As Python's _cell_km().
+.cell_km <- function(raster, coordinates, bounds = NULL) {
+    # Arc lengths on the engine's 6371 km sphere, or metres
+    unit <- if (coordinates$is_geo) 6371 * pi / 180 else 1 / 1000
+    height <- abs(coordinates$transform[5]) * unit
+    width <- abs(coordinates$transform[1]) * unit
+    if (!coordinates$is_geo) return(list(height = height, width = width, least = width))
+    latitude <- max(abs(c(terra::ymin(raster), terra::ymax(raster))))
+    if (!is.null(bounds)) {
+        latitude <- min(latitude, max(abs(bounds[3:4])) + abs(coordinates$transform[5]))
+    }
+    # The engine corrects for latitude up to 85 degrees
+    return(list(height = height, width = width,
+                least = width * cos(min(latitude, 85) * pi / 180)))
+}
+
+# The levels of levels = "auto" for cells of `cell` km: up to the first whose
+# window reaches the radius. The margin is that by which the engine requires a
+# radius to pass the window of the level before the coarsest.
+.auto_levels <- function(radius_km, window_size, cell) {
+    levels <- 1L
+    while (max(levels) < radius_km / (window_size * cell * (1 + 1e-6))) {
+        levels <- c(levels, 2L * max(levels))
+    }
+    return(levels)
+}
+
+# Area, in cells of the coarsest `level`, of its part of a window that reaches
+# `rows` and `cols` of them: beyond the window of the level before it.
+.band_cells <- function(level, rows, cols, window_size, window_mode = "circular") {
+    inner <- ifelse(level == 1, 0, window_size / 2)
+    return((if (window_mode == "circular") pi else 4) * (rows * cols - inner^2))
+}
+
+# As the engine's message; it checks these settings too, but only once the
+# rasters are read
+.NEEDS_CORRECTION <- paste("radius_km needs lat_correction = TRUE on geographic rasters,",
+                           "whose cells narrow towards the poles")
+
+# The settings of a run with levels = "auto" resolved and latitude correction
+# only where it applies, and how many cells of the coarsest level the window
+# reaches along rows and columns, at most, as Python's _outer_reach().
+.outer_reach <- function(settings, reference, coordinates, bounds = NULL) {
+    if (settings$lat_correction && !coordinates$is_geo) {
+        message("lat_correction is ignored because the raster has projected coordinates")
+        settings$lat_correction <- FALSE
+    }
+    radius <- settings$radius_km
+    if (is.null(radius) && !settings$lat_correction) {
+        return(list(settings = settings, reach = rep(settings$outer_window, 2L)))
+    }
+    if (coordinates$is_geo && !settings$lat_correction) stop(.NEEDS_CORRECTION, call. = FALSE)
+    km <- .cell_km(reference, coordinates, bounds)
+    if (is.null(radius)) {
+        widest <- ceiling(settings$outer_window * max(1, km$height / km$least))
+        return(list(settings = settings, reach = c(settings$outer_window, widest)))
+    }
+
+    cell <- max(km$height, km$width)
+    auto <- .auto_levels(radius, settings$window_size, cell)
+    if (identical(settings$levels, "auto")) {
+        settings$levels <- auto
+        message("levels = \"auto\" uses levels up to ", max(auto), " for a radius of ",
+                format(radius), " km")
+    }
+    top <- max(settings$levels)
+    if (top > max(auto)) {
+        stop("radius_km = ", format(radius), " leaves level ", top,
+             " without cells, since the window of level ", top / 2, " already reaches ",
+             sprintf("%.4g", top / 2 * settings$window_size * cell),
+             " km: use a larger radius, levels up to ", max(auto), ", or levels = \"auto\"",
+             call. = FALSE)
+    }
+    reach <- radius / (top * c(km$height, km$least))
+    cells <- .band_cells(top, reach[1], reach[2], settings$window_size, settings$window_mode)
+    if (top < max(auto) && cells > 1000) {
+        message("radius_km = ", format(radius), " adds about ",
+                formatC(cells, format = "f", digits = 0, big.mark = ","), " cells of level ", top,
+                " per focal cell, which is slow; levels = \"auto\" would use coarser cells far",
+                " away, with levels up to ", max(auto))
+    }
+    return(list(settings = settings, reach = ceiling(reach)))
+}
+
 # Bounds are converted to half-open, zero-based pixel windows on the full grid.
+# `padding` is one distance, or one along rows and one along columns.
 .pixel_window <- function(bounds, raster, padding = 0, snap = 1) {
     resolution <- terra::res(raster)
-    cols <- c(floor((bounds[1] - padding - terra::xmin(raster)) / resolution[1] + 1e-9),
-              ceiling((bounds[2] + padding - terra::xmin(raster)) / resolution[1] - 1e-9))
-    rows <- c(floor((terra::ymax(raster) - bounds[4] - padding) / resolution[2] + 1e-9),
-              ceiling((terra::ymax(raster) - bounds[3] + padding) / resolution[2] - 1e-9))
+    padding <- rep_len(padding, 2L)
+    cols <- c(floor((bounds[1] - padding[2] - terra::xmin(raster)) / resolution[1] + 1e-9),
+              ceiling((bounds[2] + padding[2] - terra::xmin(raster)) / resolution[1] - 1e-9))
+    rows <- c(floor((terra::ymax(raster) - bounds[4] - padding[1]) / resolution[2] + 1e-9),
+              ceiling((terra::ymax(raster) - bounds[3] + padding[1]) / resolution[2] - 1e-9))
     cols <- c(max(0, floor(cols[1] / snap) * snap),
               min(ncol(raster), ceiling(cols[2] / snap) * snap))
     rows <- c(max(0, floor(rows[1] / snap) * snap),
@@ -261,7 +390,8 @@
 
 # Open borders read context around the polygon, with NoData crossing also its
 # gap width; only cells touched by the polygon are evaluated and returned.
-# Closed borders also remove the outside landscape from paths and habitat.
+# Closed borders also remove the outside landscape from paths and habitat. The
+# result's `settings` are those the run uses, resolved by .outer_reach().
 .prepare_landscape <- function(condition_file, polygon_mask, closed_border,
                                settings, scale, band = NULL) {
     if (!is.null(band)) .check_integers(band, "band", length = 1L, minimum = 1L)
@@ -270,6 +400,7 @@
     .check_scale(scale)
     coordinates <- .coordinate_info(reference)
     polygons <- NULL
+    bounds <- NULL
     outside <- NULL
     offsets <- c(0L, 0L)
     output_extent <- terra::ext(reference)
@@ -280,10 +411,15 @@
             stop("polygon_mask has no polygon area", call. = FALSE)
         }
         bounds <- as.vector(terra::ext(polygons))
+    }
+    outer <- .outer_reach(settings, reference, coordinates, bounds)
+    settings <- outer$settings
+    if (!is.null(polygons)) {
         output_extent <- .pixel_window(bounds, reference)$extent
         padding <- 0
         if (!closed_border) {
-            context <- (settings$outer_window + 3) * max(settings$levels)
+            # Along rows and columns
+            context <- (outer$reach + 3) * max(settings$levels)
             # NoData crossing judges gaps up to its width beyond the analysed cells
             if (!is.null(settings$nodata_crossing)) {
                 context <- context + max(settings$levels) * .crossing_pad(
@@ -301,7 +437,7 @@
     prepared <- list(reference = reference, template = template, polygons = polygons,
                      outside = outside, offsets = offsets, output_extent = output_extent,
                      transform = coordinates$transform, is_geo = coordinates$is_geo,
-                     closed_border = closed_border, band = band)
+                     closed_border = closed_border, band = band, settings = settings)
     condition <- .read_window(reference, prepared, "condition_file", scale = scale)
     mask <- is.na(condition)
     if (!is.null(outside)) mask <- mask | outside

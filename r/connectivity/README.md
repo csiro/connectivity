@@ -6,6 +6,36 @@
 [![CRAN downloads](https://cranlogs.r-pkg.org/badges/grand-total/connectivity)](https://CRAN.R-project.org/package=connectivity)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
+> [!WARNING]
+> **Numerical correction: NoData crossing cost**
+>
+> Version 0.2.0 applied the NoData crossing cost (`crossing_cost`)
+> inconsistently: to paths through the condition-adjusted landscape, but not to
+> those through the intact reference landscape. As a result, Connected Habitat,
+> PARC-connectedness and BERI may be underestimated wherever the search window
+> reaches NoData gaps narrow enough to cross, such as small lakes, rivers and
+> inlets. The default settings are affected.
+>
+> | Package | Affected | Corrected in |
+> |---|---|---|
+> | Python, `eco-connectivity` | 3.0.0 | 3.1.0 |
+> | R, `connectivity` | 0.2.0 | 0.3.0 |
+> | Rust engine, `connectivity-core` | 0.3.0 | 0.4.0 |
+> | Eco-Connectivity Studio | 0.2.0 | 0.3.0 |
+>
+> **Not affected:** earlier versions, runs with `nodata_crossing = NULL`,
+> `crossing_width = 0` or `crossing_cost = 1`, and rasters without NoData gaps
+> up to `crossing_width` wide.
+>
+> **Recommended:** reassess potentially affected results with a corrected
+> version. Existing [run logs](#run-logs) show the crossing settings and the
+> engine version (`engine = "connectivity-core 0.3.0"` is affected).
+>
+> See the
+> [changelog](https://github.com/csiro/connectivity/blob/main/r/connectivity/NEWS.md)
+> for details. This correction is separate from the new `radius_km` and
+> `lat_correction` options, which are off by default.
+
 - [connectivity: multi-resolution landscape connectivity in R](#connectivity-multi-resolution-landscape-connectivity-in-r)
   - [Installation](#installation)
     - [Install from CRAN](#install-from-cran)
@@ -177,6 +207,61 @@ review rather than selecting levels automatically. Indicator calls include
 level 1 and require a continuous sequence of powers of two. Both window sizes
 must be positive odd integers; `outer_window` is increased to `window_size` if
 smaller.
+
+#### Search radius in kilometres
+
+`radius_km` sets the reach as a distance, whatever the resolution, and replaces
+`outer_window`:
+
+```r
+connectedness(
+    condition_file,
+    radius_km = 140,
+    lat_correction = TRUE,  # needed with radius_km on geographic rasters
+    levels = "auto"         # or a vector of levels
+)
+```
+
+* `radius_km` is the radius of a circular window, or half the side of a square
+  one. The coarsest level covers the distances beyond the window of the level
+  before it, up to the radius, and cells cut by the radius count with the
+  fraction inside it. A radius that leaves the coarsest level without any
+  distance to cover raises an error.
+* `lat_correction = TRUE` is for geographic rasters, whose cells narrow towards
+  the poles: without it the east-west reach shrinks with the cosine of the
+  latitude, to half at 60 degrees. It widens the outermost window east-west to
+  reach as far in kilometres as north-south, with `outer_window` or
+  `radius_km`, for focal cells up to 85 degrees latitude. Finer levels keep
+  their windows, so at higher latitudes coarser cells start at shorter
+  distances east-west.
+* `levels = "auto"` uses levels 1, 2, 4, ... up to the first whose window of
+  `window_size` reaches the radius. Levels are never added otherwise: with few
+  levels, a large radius needs many cells and is slow.
+
+With these settings, `resolution_info()` shows each level as the coarsest of a
+run: the distances it covers, and about how many of its cells that takes for
+each focal cell.
+
+```r
+resolution_info(condition_file, levels = "auto", radius_km = 140, lat_correction = TRUE)
+```
+
+```text
+Outer window: radius of 140 km, corrected for latitude
+Window size: 5
+Distance note: east-west distances and band cells are at 43.7 degrees latitude, where windows are widest
+
+Candidate internally generated levels, each as the coarsest:
+Level Width Height   Cells   % base       Resolution Band N-S km Band E-W km Band cells                        Note
+    1   588    516 303.41K 100.000% 0.008333 degrees       0-140       0-140     99.19K
+    2   294    258  75.85K  25.000%  0.01667 degrees   4.633-140    3.35-140     24.78K
+    4   147    129  18.96K   6.250%  0.03333 degrees   9.266-140   6.699-140      6.18K
+    8    74     65   4.81K   1.585%  0.06667 degrees   18.53-140    13.4-140      1.53K
+   16    37     33   1.22K   0.402%   0.1333 degrees   37.06-140    26.8-140        368
+   32    19     17     323   0.106%   0.2667 degrees   74.13-140   53.59-140         77 coarsest of levels = "auto"
+```
+
+#### Window mode
 
 The default `window_mode = "circular"` uses circular annuli with fractional
 boundary support; `"square"` uses square annuli. Window mode changes indicator
@@ -400,7 +485,9 @@ When `filename` is given, `connectedness()` and `beri()` also write a run log
 beside the output: `result.tif` gets `result.toml`, a small text file of the
 indicator, settings, input paths and output of the run. The Python package and
 Eco-Connectivity Studio write the same format, and dropping a log on Studio's
-window restores its settings. Pass `save_log = FALSE` to skip the log for one
+window restores its settings, except those of runs with `radius_km` or
+`lat_correction`, whose format 3 Studio 0.2 does not read. Pass
+`save_log = FALSE` to skip the log for one
 call, set `options(connectivity.save_log = FALSE)` for a session, or set the
 environment variable `CONNECTIVITY_SAVE_LOG=0` (or `false`, `no`, `off`) for a
 batch job, which turns off the Python package's logs too. An existing run log

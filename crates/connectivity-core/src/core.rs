@@ -1,4 +1,4 @@
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use ndarray::parallel::prelude::*;
 use ndarray::{Array2, ArrayView2, Axis, CowArray, Ix2};
 use std::sync::{Mutex, PoisonError};
@@ -17,7 +17,7 @@ use crate::strict::StrictStats;
 use crate::{Crossing, CrossingMode};
 use crate::overview;
 use crate::tables::{Tables, STATUSES};
-use crate::template::{Templates, CACHE_BUDGET};
+use crate::template::{inner_edge, Outer, Templates, CACHE_BUDGET};
 use crate::{Config, Inputs};
 use affine::Affine;
 use overview::Resampling;
@@ -234,16 +234,103 @@ pub fn validate(inputs: &Inputs, config: &Config) -> Result<()> {
     let (window, outer) = (config.window_size, config.outer_window);
     ensure!(window > 0, "Window size must be positive");
     ensure!(window % 2 == 1, "Window size must be odd-numbered");
-    ensure!(outer < window || outer % 2 == 1, "Outer window size must be odd-numbered");
+    ensure!(
+        config.radius_km.is_some() || outer < window || outer % 2 == 1,
+        "Outer window size must be odd-numbered"
+    );
+    outer_edge(inputs, config)?;
     if let Some(cross) = &config.crossing {
         check_crossing(cross, &transforms[&1], config.is_geo)?;
     }
     Ok(())
 }
 
-/// Crossing settings, and a base grid on which gap widths can be measured along rows and
-/// columns (`crossing::cell_km`): finite cell sizes, perpendicular rows and columns, and north-up
-/// on geographic grids.
+/// Highest latitude of focal cells under latitude correction. Towards the poles the window widens
+/// without limit, and the focal cell's latitude stops being a fair measure of the whole window.
+const MAX_LATITUDE: f64 = 85.0;
+
+/// Relative margin by which `radius_km` must exceed the preceding level's window, so that rounding
+/// in cell sizes never leaves the coarsest level a window of negligible width.
+const RADIUS_MARGIN: f64 = 1.0e-6;
+
+/// Outer boundary of the coarsest level's window under `Config::radius_km` or
+/// `Config::lat_correction`, or `None` for the usual window. Reaches are measured along rows and
+/// columns; on geographic grids the reach along columns is that of the focal cell's latitude.
+fn outer_edge(inputs: &Inputs, config: &Config) -> Result<Option<Outer>> {
+    let correct = config.lat_correction && config.is_geo;
+    if config.radius_km.is_none() && !correct {
+        return Ok(None);
+    }
+    if let Some(radius) = config.radius_km {
+        ensure!(radius.is_finite() && radius > 0.0, "radius_km must be a finite number of kilometres > 0, got {radius}");
+        ensure!(
+            correct || !config.is_geo,
+            "radius_km needs lat_correction on geographic grids, whose cells narrow towards the poles"
+        );
+    }
+    let base = &inputs.transforms[&1];
+    check_grid(if config.radius_km.is_some() { "radius_km" } else { "lat_correction" }, base, config.is_geo)?;
+
+    // Cell height and width in kilometres, at the equator on geographic grids (the 6371 km sphere of
+    // `distances::haversine`)
+    let unit = if config.is_geo { 6371.0 * std::f64::consts::PI / 180.0 } else { 1.0e-3 };
+    let (dy, dx) = (base.x_skew.hypot(base.y_scale) * unit, base.x_scale.hypot(base.y_skew) * unit);
+    let window = config.window_size;
+    let top = config.levels.iter().max().map_or(1, |&l| l as i32); // the coarsest level
+    let rows = match config.radius_km {
+        Some(radius) => {
+            // Where the preceding level's window ends, along the longer side of the cells
+            let cell = dy.max(dx);
+            let reached = |edge: f64| radius <= edge * cell * (1.0 + RADIUS_MARGIN);
+            let digits = |x: f64| {
+                let scale = 10f64.powi(4 - x.log10().floor() as i32);
+                (x * scale).round() / scale
+            };
+            ensure!(
+                top > 1 || !reached(0.5),
+                "radius_km = {radius} does not reach beyond the focal cell: use a radius above {} km",
+                digits(0.5 * cell)
+            );
+            let edge = inner_edge(top, window);
+            if top > 1 && reached(edge) {
+                let mut fits = 1;
+                while !reached(fits as f64 * window as f64) {
+                    fits *= 2;
+                }
+                bail!(
+                    "radius_km = {radius} leaves level {top} without cells, since the window of level {} already \
+                     reaches {} km: use a larger radius or levels up to {fits}",
+                    top / 2,
+                    digits(edge * cell)
+                );
+            }
+            radius / dy
+        }
+        None => top as f64 * config.outer_window.max(window) as f64,
+    };
+    if !config.is_geo {
+        return Ok(Some(Outer { rows, stretch: vec![dy / dx] }));
+    }
+
+    // Per focal row, from the f32 cosines of the area weights: latitudes derived from a tile's
+    // transform differ from the full raster's in their last bits
+    let mut stretch = vec![1.0; inputs.mask.nrows()];
+    for ((i, k), cos) in stretch.iter_mut().enumerate().zip(overview::row_areas(base, inputs.mask.nrows())) {
+        if inputs.mask.row(i).iter().any(|&masked| !masked) {
+            let latitude = base.xy(i as i32, 0).1;
+            ensure!(
+                latitude.abs() <= MAX_LATITUDE,
+                "lat_correction supports focal cells up to {MAX_LATITUDE} degrees latitude, but row {i} is at \
+                 {latitude:.4}: mask those cells or use a raster in a polar projection"
+            );
+            let ratio = dy / (dx * cos as f64);
+            *k = if config.radius_km.is_some() { ratio } else { ratio.max(1.0) }; // only ever widened
+        }
+    }
+    Ok(Some(Outer { rows, stretch }))
+}
+
+/// Crossing settings, and a base grid on which gap widths can be measured (`crossing::cell_km`).
 fn check_crossing(cross: &Crossing, base: &Affine, is_geo: bool) -> Result<()> {
     ensure!(
         cross.width.is_finite() && cross.width >= 0.0,
@@ -255,17 +342,23 @@ fn check_crossing(cross: &Crossing, base: &Affine, is_geo: bool) -> Result<()> {
         "Crossing cost must be a finite number >= 1, got {}",
         cross.cost
     );
+    check_grid("NoData crossing", base, is_geo)
+}
+
+/// A base grid on which `feature` can measure kilometres along rows and columns: finite cell sizes,
+/// perpendicular rows and columns, and north-up on geographic grids.
+fn check_grid(feature: &str, base: &Affine, is_geo: bool) -> Result<()> {
     let Affine { x_scale: a, x_skew: b, y_skew: d, y_scale: e, .. } = *base;
     let (width, height) = (a.hypot(d), b.hypot(e));
     ensure!(
         width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0,
-        "NoData crossing needs finite, non-zero cell sizes in the base transform"
+        "{feature} needs finite, non-zero cell sizes in the base transform"
     );
     if b != 0.0 || d != 0.0 {
-        ensure!(!is_geo, "NoData crossing needs a north-up geographic grid (transform terms b and d of 0), got b = {b}, d = {d}");
+        ensure!(!is_geo, "{feature} needs a north-up geographic grid (transform terms b and d of 0), got b = {b}, d = {d}");
         ensure!(
             (a * b + d * e).abs() <= 1.0e-6 * width * height,
-            "NoData crossing needs perpendicular rows and columns, but the base transform is sheared: (a, b, d, e) = ({a}, {b}, {d}, {e})"
+            "{feature} needs perpendicular rows and columns, but the base transform is sheared: (a, b, d, e) = ({a}, {b}, {d}, {e})"
         );
     }
     Ok(())
@@ -309,6 +402,8 @@ fn prepare_with<'a>(
         max_cost,
         window_size,
         outer_window,
+        radius_km: _,
+        lat_correction: _,
         offsets,
         window_mode,
         pa_to_pa,
@@ -340,7 +435,7 @@ fn prepare_with<'a>(
     // fraction of its condition-valid sub-cells that fall on a protected area. The base
     // indicator is NaN where condition is NaN so the average shares the cell-weights valid
     // set, making `num_cells * pa` equal the protected area at every level. When disabled,
-    // no gating is applied and the output is bit-identical to the original PARC path.
+    // no gating is applied and the output is identical to the original PARC path.
     let pa: Option<Vec<Array2<f32>>> = pa_to_pa.then(|| {
         let pa_indicator = Array2::<f32>::from_shape_fn((nrows, ncols), |(i, j)| {
             if cond_base[[i, j]].is_nan() {
@@ -357,7 +452,7 @@ fn prepare_with<'a>(
 
     // Optional traversal overview (resistance-derived, averaged like condition). Built
     // only when a resistance raster is supplied; when None the graph weight falls back to
-    // condition, so the output is bit-identical to a resistance-free run.
+    // condition, so the output is identical to a resistance-free run.
     let trav: Option<Vec<CowArray<f32, Ix2>>> = trav.map(|base| {
         let rest = overviews(base.view(), Resampling::Average, None);
         std::iter::once(base).chain(rest.into_iter().map(CowArray::from)).collect()
@@ -382,8 +477,10 @@ fn prepare_with<'a>(
     let transforms: Vec<Option<Affine>> =
         sorted_levels.iter().map(|l| transform_map.get(l).copied()).collect();
 
-    // If outer_win is lower than win_size, use the regular win_size
+    // If outer_win is lower than win_size, use the regular win_size. A radius or latitude
+    // correction gives the coarsest level its own boundary instead
     let outer = outer_window.max(window_size);
+    let edge = outer_edge(inputs, config)?;
 
     // Tile edges that cut the first or last cells of each level grid
     let clip = sorted_levels
@@ -406,6 +503,7 @@ fn prepare_with<'a>(
         &sorted_levels,
         &effective,
         window_size,
+        edge.as_ref(),
         window_mode,
         mask_array,
         offsets,
@@ -424,6 +522,7 @@ fn prepare_with<'a>(
         transforms,
         fringe,
         clip,
+        outer: edge,
         templates,
         tables,
         base_shape: (nrows as i32, ncols as i32),
@@ -446,7 +545,7 @@ mod tests {
     use ndarray::Array3;
     use std::collections::HashMap;
 
-    // Repeated runs must give bit-identical output.
+    // Repeated runs must give identical output.
     #[test]
     fn repeats_exactly() {
         let cond = Array2::from_shape_fn((32, 32), |(i, j)| {
@@ -465,6 +564,7 @@ mod tests {
         let config = Config {
             levels: &levels, lambdas: &[2.0, 20.0], is_geo: false, max_cost: 2.0, window_size: 3,
             outer_window: 5, offsets: (0, 0), window_mode: WindowMode::Circular, pa_to_pa: false, crossing: None,
+            ..Config::default()
         };
         let run = || conn(&inputs, &config).unwrap();
 

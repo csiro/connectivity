@@ -50,7 +50,7 @@ impl Part {
 /// Path weight of a node whose cells with a path weight are a share `cross` of crossable NoData,
 /// each costing `cost` per unit distance, and otherwise land at mean traversal value `t`, weighted
 /// `(1 - factor) * t + factor`: the mean of their weights. A share of 0, or NaN for a node without
-/// such cells, gives land's weight bit for bit as without crossable cells; a share of 1 gives
+/// such cells, gives a weight identical to land's without crossable cells; a share of 1 gives
 /// `cost` whatever `t`, condition, resistance and `max_cost` (`factor`) are.
 #[inline(always)]
 pub fn mixed_weight(t: f32, cross: f32, factor: f32, cost: f32) -> f32 {

@@ -161,6 +161,11 @@ def test_input_errors(changes, error, message):
     (dict(transforms={1: (1000.0, 0.0, 0.0, 0.0, -1000.0, 0.0)}), "Missing level in Affine set."),
     (dict(transforms={2: (2000.0, 0.0, 0.0, 0.0, -2000.0, 0.0)}), "Missing base-level transform (key=1)."),
     (dict(max_cost=3.0e7), "Path cost overflow; check max_cost and resistance scaling!"),
+    (dict(radius_km=-1.0), "radius_km must be a finite number of kilometres > 0, got -1"),
+    (dict(radius_km=20.0, is_geo=True),
+     "radius_km needs lat_correction on geographic grids, whose cells narrow towards the poles"),
+    (dict(radius_km=5.0), "radius_km = 5 leaves level 4 without cells, since the window of level 2 already reaches "
+                          "6 km: use a larger radius or levels up to 2"),
 ])
 def test_setting_errors(changes, message):
     with pytest.raises(RuntimeError) as info:
@@ -192,6 +197,13 @@ def test_releases_gil():
     # A thread holding the GIL lets others run only near the start and end of the call
     third = (span["end"] - span["start"]) / 3
     assert any(span["start"] + third < t < span["end"] - third for t in ticks)
+
+
+def test_radius():
+    # The radius replaces outer_window: 20 km is 5 cells of level 4
+    np.testing.assert_array_equal(bits(run(radius_km=20.0, outer_window=1)), bits(run()))
+    assert not np.array_equal(bits(run(radius_km=13.0)), bits(run()))
+    np.testing.assert_array_equal(bits(run(lat_correction=True)), bits(run()))  # projected
 
 
 def test_small_outer_window():
@@ -236,7 +248,7 @@ def test_coverage_errors(polygons, message):
 
 
 def test_crossing_modes():
-    # Without NoData every crossing mode gives the plain output bit for bit
+    # Without NoData every crossing mode gives output identical to the plain one
     args = multilevel(beri=True)
     del args["nodata_crossing"]
     args["condition"] = np.nan_to_num(args["condition"], nan=0.4)

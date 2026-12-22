@@ -73,6 +73,7 @@ fn config(window_mode: WindowMode, pa_to_pa: bool) -> Config<'static> {
         window_mode,
         pa_to_pa,
         crossing: None,
+        ..Config::default()
     }
 }
 
@@ -138,6 +139,7 @@ fn default_config() {
     assert_eq!(c.lambdas, &[2.0, 20.0, 200.0]);
     assert_eq!((c.max_cost, c.window_size, c.outer_window), (2.0, 3, 9));
     assert_eq!((c.is_geo, c.offsets, c.window_mode, c.pa_to_pa), (false, (0, 0), WindowMode::Circular, false));
+    assert_eq!((c.radius_km, c.lat_correction), (None, false));
     assert_eq!(c.crossing, Some(Crossing { mode: CrossingMode::Strict, width: 0.5, cost: 4.0 }));
 }
 
@@ -155,8 +157,8 @@ fn crossing_modes() {
     );
 }
 
-// Through the public API: without NoData every crossing mode gives the plain output bit for
-// bit; an island 6 cells (6 km) from the mainland is unaffected by it at a width of 5 km and
+// Through the public API: without NoData every crossing mode gives output identical to the plain
+// one; an island 6 cells (6 km) from the mainland is unaffected by it at a width of 5 km and
 // affected at 7 km, in both modes
 #[test]
 fn crossing_island() {
@@ -434,6 +436,30 @@ fn tile_transforms() {
     assert_eq!(base.col_row(500_625.0, 5_999_000.0), (2.5, 4.0));
 }
 
+fn radius(c: Config<'static>, radius_km: f64) -> Config<'static> {
+    Config { radius_km: Some(radius_km), ..c }
+}
+
+// Latitude-corrected windows take focal cells up to 85 degrees; masked rows may lie beyond
+#[test]
+fn polar_limit() {
+    let t = tile();
+    // 13 rows of 0.1 degrees from 85.4 N: the first four row centres lie beyond 85 N
+    let transforms = level_transforms((0.1, 0.0, 20.0, 0.0, -0.1, 85.4), &LEVELS, (0, 0));
+    for radius_km in [None, Some(100.0)] {
+        let config = Config { is_geo: true, lat_correction: true, radius_km, offsets: (0, 0), ..config(WindowMode::Circular, false) };
+        let error = connectivity(&Inputs { transforms: &transforms, ..inputs(&t, false) }, &config).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "lat_correction supports focal cells up to 85 degrees latitude, but row 0 is at 85.3500: \
+             mask those cells or use a raster in a polar projection"
+        );
+        let mask = Array2::from_shape_fn((13, 14), |(i, j)| i < 4 || t.mask[[i, j]]);
+        let out = connectivity(&Inputs { transforms: &transforms, mask: &mask, ..inputs(&t, false) }, &config).unwrap();
+        assert!(out.indexed_iter().all(|(ij, v)| if mask[ij] { v.is_nan() } else { *v > 0.0 }));
+    }
+}
+
 // Invalid settings fail before any work, also when every cell is masked
 #[test]
 fn setting_errors() {
@@ -469,6 +495,43 @@ fn setting_errors() {
             "NoData crossing needs perpendicular rows and columns, but the base transform is sheared: (a, b, d, e) = (1000, 300, 0, -1000)",
         ),
         (geo, &sheared, "NoData crossing needs a north-up geographic grid (transform terms b and d of 0), got b = 300, d = 0"),
+        (radius(c, f64::NAN), &t.transforms, "radius_km must be a finite number of kilometres > 0, got NaN"),
+        (radius(c, f64::INFINITY), &t.transforms, "radius_km must be a finite number of kilometres > 0, got inf"),
+        (radius(c, 0.0), &t.transforms, "radius_km must be a finite number of kilometres > 0, got 0"),
+        (radius(c, -20.0), &t.transforms, "radius_km must be a finite number of kilometres > 0, got -20"),
+        // Level 2 reaches 6 cells of 1 km, level 1 reaches 3; a radius within rounding of it is no wider
+        (
+            radius(c, 6.000001),
+            &t.transforms,
+            "radius_km = 6.000001 leaves level 4 without cells, since the window of level 2 already reaches 6 km: \
+             use a larger radius or levels up to 2",
+        ),
+        (
+            radius(c, 3.0),
+            &t.transforms,
+            "radius_km = 3 leaves level 4 without cells, since the window of level 2 already reaches 6 km: \
+             use a larger radius or levels up to 1",
+        ),
+        (
+            Config { levels: &[1], ..radius(c, 0.5) },
+            &t.transforms,
+            "radius_km = 0.5 does not reach beyond the focal cell: use a radius above 0.5 km",
+        ),
+        (
+            Config { is_geo: true, ..radius(c, 20.0) },
+            &t.transforms,
+            "radius_km needs lat_correction on geographic grids, whose cells narrow towards the poles",
+        ),
+        (
+            radius(c, 20.0),
+            &sheared,
+            "radius_km needs perpendicular rows and columns, but the base transform is sheared: (a, b, d, e) = (1000, 300, 0, -1000)",
+        ),
+        (
+            Config { is_geo: true, lat_correction: true, ..c },
+            &sheared,
+            "lat_correction needs a north-up geographic grid (transform terms b and d of 0), got b = 300, d = 0",
+        ),
     ] {
         for mask in [&t.mask, &all_masked] {
             let inputs = Inputs { mask, transforms, ..inputs(&t, false) };

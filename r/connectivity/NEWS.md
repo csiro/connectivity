@@ -1,5 +1,28 @@
 # connectivity (development version)
 
+## New features
+
+* `radius_km` in `connectedness()` and `beri()` sets the search radius in
+  kilometres, instead of `outer_window`. Any radius can be used that reaches
+  beyond the window of the level before the coarsest; cells cut by it count with
+  the fraction inside it.
+* `lat_correction = TRUE` widens the outermost window east-west on geographic
+  rasters, whose cells narrow towards the poles, to reach as far in kilometres
+  as north-south. It works with `outer_window` and `radius_km`, which requires
+  it on geographic rasters. Finer levels keep their windows. Focal cells beyond
+  85 degrees latitude raise an error.
+* `levels = "auto"` chooses the levels for `radius_km`: 1, 2, 4, ... up to the
+  first whose window of `window_size` reaches it.
+* `resolution_info()` takes `radius_km`, `lat_correction` and `window_size`, and
+  then shows the distances each level would cover as the coarsest and about how
+  many cells that takes.
+* Runs with a radius or a corrected window are logged in format 3, with the
+  levels used. Studio 0.2 refuses such logs instead of restoring another window.
+  Other runs keep format 2.
+
+The defaults are unchanged, and results without these settings are identical to
+before.
+
 ## Bug fixes
 
 * Under a NoData crossing mode, the intact landscape that `connectedness()` and

@@ -1,6 +1,6 @@
 """Regression tests for the Python workflows on the bundled Tasmania example data.
 
-Exact checks (NaN placement, bit-identical repeats, seamless tiles, Connected Habitat
+Exact checks (NaN placement, identical repeats, seamless tiles, Connected Habitat
 post-processing) are platform independent; the frozen means come from the 2.5.0 build, run with
 the legacy NoData handling (`nodata_crossing=None`) that 2.5.0 had, and allow for floating-point
 differences between platforms.
@@ -16,7 +16,7 @@ from affine import Affine
 import connectivity as cn
 import rust_conn
 from connectivity import example_data_path
-from connectivity.rastio import read_raster
+from connectivity.rastio import _auto_levels, read_raster
 from connectivity.utils import _crop_array
 
 COND = example_data_path("site_condition")
@@ -242,7 +242,7 @@ def test_band(tmp_path):
     x0, y0, r = transform.c, transform.f, transform.a
     polygon = gpd.GeoDataFrame(geometry=[box(x0 + 100.3 * r, y0 - 300.7 * r, x0 + 220.6 * r, y0 - 180.2 * r)], crs=crs)
     climate = dict(current_file=CURRENT, future_files=FUTURES[:1])
-    # Band k of a condition series gives the result of a single-band copy of band k, bit for bit.
+    # Band k of a condition series gives a result identical to that of a single-band copy of band k.
     # The band selects condition only: single-band PA and resistance rasters are used as they
     # are with every band, and the climate rasters keep all their bands
     with warnings.catch_warnings():
@@ -473,8 +473,8 @@ def pieces(land):
     return labels, np.array(sizes)
 
 
-# Without a permitted crossing, small pieces of land score the same, bit for bit, alone and with
-# all the other land, in both modes; with the legacy handling some do not
+# Without a permitted crossing, small pieces of land have identical scores alone and with all the
+# other land, in both modes; with the legacy handling some do not
 def test_crossing_islands(tmp_path, condition):
     labels, sizes = pieces(np.isfinite(condition))
     picks = [p for p in np.argsort(sizes)[::-1][1:] if 100 <= sizes[p] <= 700][:3]
@@ -571,19 +571,21 @@ def test_crossing_settings(capsys):
 
 CONNECTEDNESS_ORDER = [
     "condition_file", "band", "scale", "pa_file", "pa_to_pa", "option", "resistance_file", "resistance_scale",
-    "lambdas", "max_cost", "levels", "window_size", "outer_window", "window_mode", "polygon_mask", "closed_border",
-    "nodata_crossing", "crossing_width", "crossing_cost", "n_threads", "filename", "save_log",
+    "lambdas", "max_cost", "levels", "window_size", "outer_window", "radius_km", "lat_correction", "window_mode",
+    "polygon_mask", "closed_border", "nodata_crossing", "crossing_width", "crossing_cost", "n_threads", "filename",
+    "save_log",
 ]
 BERI_ORDER = [
     "condition_file", "band", "scale", "current_file", "future_files", "resistance_file", "resistance_scale",
-    "lambdas", "max_cost", "levels", "window_size", "outer_window", "window_mode", "polygon_mask", "closed_border",
-    "nodata_crossing", "crossing_width", "crossing_cost", "n_threads", "filename", "save_log",
+    "lambdas", "max_cost", "levels", "window_size", "outer_window", "radius_km", "lat_correction", "window_mode",
+    "polygon_mask", "closed_border", "nodata_crossing", "crossing_width", "crossing_cost", "n_threads", "filename",
+    "save_log",
 ]
 # Defaults kept from 2.x; the crossing defaults are checked on their own
 DEFAULTS = dict(band=None, scale=None, pa_file=None, pa_to_pa=False, option=3, resistance_file=None,
                 resistance_scale=None, lambdas=[2, 20, 200], max_cost=2.0, levels=[2, 4, 8, 16, 32], window_size=5,
-                outer_window=9, window_mode="circular", polygon_mask=None, closed_border=False, future_files=None,
-                n_threads=None, filename="", save_log=None)
+                outer_window=9, radius_km=None, lat_correction=False, window_mode="circular", polygon_mask=None,
+                closed_border=False, future_files=None, n_threads=None, filename="", save_log=None)
 
 
 # Every argument but condition_file is keyword-only, in the documented order, so a positional
@@ -706,9 +708,9 @@ def test_crossing_cost(tmp_path):
     assert not np.array_equal(bits(cn.connectedness(condition_file=river, **LEGACY, **RIVER)), bits(zero))
 
 
-# Crossed NoData adds no climate: under the crossing modes, climate values on the river (NaN or
-# not) leave BERI unchanged bit for bit, with multi-band climate rasters; the legacy handling
-# averages them into coarse cells
+# Crossed NoData adds no climate: under the crossing modes, BERI is identical whatever the climate
+# values on the river (NaN or not), with multi-band climate rasters; the legacy handling averages
+# them into coarse cells
 def test_crossing_climate(tmp_path):
     i, j = np.indices((30, 40))
     cond_values = np.where((j >= 20) & (j < 21), np.nan, 0.3 + 0.6 * ((i * 7 + j * 3) % 10) / 10)
@@ -726,3 +728,158 @@ def test_crossing_climate(tmp_path):
         np.testing.assert_array_equal(bits(run("nan", nodata_crossing=mode, crossing_width=1.5)),
                                       bits(run("hot", nodata_crossing=mode, crossing_width=1.5)), err_msg=mode)
     assert not np.array_equal(bits(run("nan", **LEGACY)), bits(run("hot", **LEGACY)))
+
+
+def write_patches(path, lat, shape=(112, 304)):
+    """Patchy land on cells of 1/120 degree around latitude `lat`, crossed by a channel."""
+    rng = np.random.default_rng(17)
+    values = np.where(rng.random(shape) < 0.2, np.nan, 0.1 + 0.09 * rng.integers(0, 10, shape))
+    values[:, 150:152] = np.nan
+    transform = Affine(1 / 120, 0, 20.0, 0, -1 / 120, lat + shape[0] / 240)
+    profile = dict(driver="GTiff", width=shape[1], height=shape[0], count=1, dtype="float32", crs="EPSG:4326",
+                   transform=transform, nodata=np.nan)
+    with rasterio.open(path, "w", **profile) as dst:
+        dst.write(values.astype(np.float32), 1)
+    return str(path)
+
+
+# Open-border tiles give the whole raster's output with a corrected window or a radius. At 60
+# degrees the window reaches twice as many columns as rows, further than the padding of rows
+@pytest.mark.parametrize("lat", [60.0, -58.0])
+def test_outer_tiles(tmp_path, lat):
+    cond = write_patches(tmp_path / "patches.tif", lat)
+    tiles = cn.make_tiles(cond, nrows=2, ncols=2, align_to=4)
+    with rasterio.open(cond) as src:
+        transform = src.transform
+    plain = cn.connectedness(cond, option=1, levels=[2, 4], window_size=3, n_threads=THREADS)
+    for settings in (dict(), dict(radius_km=31.4), dict(radius_km=31.4, window_mode="square")):
+        settings |= dict(option=1, levels=[2, 4], window_size=3, lat_correction=True, n_threads=THREADS)
+        whole = cn.connectedness(cond, **settings)
+        assert not np.array_equal(bits(whole), bits(plain))
+        for k in range(len(tiles)):
+            tile = tiles.iloc[[k]]
+            out = cn.connectedness(cond, polygon_mask=tile, **settings)
+            expected, _ = _crop_array(whole, transform, tile)
+            inside = np.isfinite(expected)
+            np.testing.assert_array_equal(np.isfinite(out), inside)
+            np.testing.assert_array_equal(bits(out)[inside], bits(expected)[inside], err_msg=f"{settings} tile {k}")
+
+
+# A radius of outer_window coarsest-level cells gives that window's results, in any CRS units, and
+# replaces outer_window; BERI and PARC take the same settings
+def test_radius_window(tmp_path, capsys):
+    aea = "+proj=aea +lat_1=-18 +lat_2=-36 +lat_0=0 +lon_0=132 +ellps=GRS80 +units={} +no_defs"
+    for units, metres in (("m", 1.0), ("km", 1000.0)):
+        transform = Affine(1000 / metres, 0, 1e6 / metres, 0, -1000 / metres, -4e6 / metres)
+        grid = write_grid(tmp_path / f"{units}.tif", aea.format(units), transform)
+        window = cn.connectedness(grid, **CROSS)
+        radius = cn.connectedness(grid, radius_km=40, **CROSS)
+        np.testing.assert_array_equal(bits(radius), bits(window))
+        assert "Notice: 'outer_window' is ignored because 'radius_km' is set." in capsys.readouterr().out
+        auto = cn.connectedness(grid, levels="auto", radius_km=20, window_size=3, n_threads=THREADS)
+        assert not np.array_equal(bits(auto), bits(window))
+        assert "levels up to 8 for" in capsys.readouterr().out
+    settings = dict(levels=[2, 4], window_size=3, lat_correction=True, n_threads=THREADS)
+    for function, extra in ((cn.connectedness, dict(pa_file=PA)), (cn.beri, dict(current_file=CURRENT))):
+        near, far = (function(COND, radius_km=r, **extra, **settings) for r in (10, 15))
+        np.testing.assert_array_equal(np.isfinite(near), np.isfinite(far))
+        assert np.isfinite(near).any() and not np.array_equal(bits(near), bits(far))
+
+
+# levels="auto" is the shortest hierarchy whose standard window reaches the radius: the engine
+# accepts it and refuses one level more, also at radii that end exactly at a level's window
+def test_auto_levels():
+    ones = np.ones((4, 4), dtype=np.float32)
+
+    def run(levels, cell, window, radius):
+        transforms = {l: (1000 * cell * l, 0.0, 0.0, 0.0, -1000 * cell * l, 0.0) for l in levels}
+        return rust_conn.connectivity(
+            condition=ones, mask=ones == 0, transgrid_list=None, transforms=transforms, levels=levels, lambdas=[2.0],
+            is_geo=False, max_cost=2.0, window_size=window, outer_window=1, offsets=(0, 0), n_threads=1,
+            radius_km=radius)
+
+    for cell in (0.03, 0.09, 0.45, 1.0, 0.9266):
+        for window in (3, 5, 7):
+            # Radii typed as decimals, whose windows carry rounding errors, and just beside them
+            exact = [round(window * cell * level, 6) for level in (1, 2, 8, 64)]
+            for radius in [cell * 0.51, 2.0, 33.3, 150.0, *(r * k for r in exact for k in (0.99999, 1, 1.00001))]:
+                levels = _auto_levels(radius, window, cell)
+                assert levels == [2**k for k in range(len(levels))]
+                reach = window * cell * levels[-1]
+                assert reach > radius * (1 - 2e-6) and (len(levels) == 1 or reach / 2 < radius), (cell, window, radius)
+                run(levels, cell, window, radius)
+                with pytest.raises(RuntimeError, match=f"leaves level {2 * levels[-1]} without cells"):
+                    run([*levels, 2 * levels[-1]], cell, window, radius)
+    settings = dict(window_size=3, radius_km=40, lat_correction=True, n_threads=THREADS)
+    np.testing.assert_array_equal(bits(cn.connectedness(COND, levels="auto", **settings)),
+                                  bits(cn.connectedness(COND, levels=[2, 4, 8, 16], **settings)))
+
+
+def test_radius_settings(tmp_path, capsys):
+    correct = dict(lat_correction=True)
+    for bad, message in [
+        *((dict(radius_km=v), "radius_km must be a finite number of kilometres > 0, got")
+          for v in (0, -1.5, float("inf"), float("nan"), "150", True)),
+        (dict(radius_km=150), "radius_km needs lat_correction=True on geographic rasters"),
+        (dict(radius_km=150, levels="auto"), "radius_km needs lat_correction=True on geographic rasters"),
+        (dict(levels="auto"), "levels='auto' needs radius_km"),
+        (dict(levels="Automatic", radius_km=150), "levels must be a list of integers or 'auto'"),
+        (dict(levels=None, radius_km=150), "levels must be provided"),
+        (dict(radius_km=150, window_size=4, **correct), "window_size must be a positive odd number, got 4"),
+        (dict(radius_km=60, **correct),
+         "radius_km = 60 leaves level 32 without cells, since the window of level 16 already reaches 74.13 km: "
+         "use a larger radius, levels up to 16, or levels='auto'$"),
+        (dict(radius_km=3, levels=[2, 4], **correct),
+         "radius_km = 3 leaves level 4 without cells, since the window of level 2 already reaches 9.266 km: "
+         "use a larger radius, levels up to 1, or levels='auto'$"),
+    ]:
+        for function, extra in ((cn.connectedness, {}), (cn.beri, dict(current_file=CURRENT))):
+            with pytest.raises(ValueError, match=f"^{message}"):
+                function(COND, **bad, **extra)
+    # Correction has no effect on projected rasters: a notice, and the same results
+    capsys.readouterr()
+    river = write_river(tmp_path / "river.tif")
+    plain = cn.connectedness(river, **RIVER)
+    assert capsys.readouterr().out == ""
+    np.testing.assert_array_equal(bits(cn.connectedness(river, lat_correction=True, **RIVER)), bits(plain))
+    assert "Notice: 'lat_correction' is ignored because the raster has projected" in capsys.readouterr().out
+    # The levels chosen for a radius are reported, and so is a slow choice of levels
+    settings = dict(window_size=3, n_threads=THREADS)
+    cn.connectedness(river, levels="auto", radius_km=20, **settings)
+    assert capsys.readouterr().out == "Notice: levels='auto' uses levels up to 8 for a radius of 20 km.\n"
+    cn.connectedness(river, levels=[1], radius_km=20, **settings)
+    assert "adds about 1,257 cells of level 1 per focal cell, which is slow; levels='auto'" in capsys.readouterr().out
+    cn.connectedness(river, levels=[2], radius_km=20, **settings)
+    assert capsys.readouterr().out == ""
+
+
+def test_resolution_info(tmp_path, capsys):
+    def rows(path=COND, **settings):
+        cn.resolution_info(path, **settings)
+        text = capsys.readouterr().out
+        table = text[text.index("  Level"):].splitlines()[1:]
+        return text, {int(line.split()[0]): line.split() for line in table}
+
+    text, table = rows(outer_window=9)
+    assert "Outer window: 9\n" in text and table[32][-2:] == ["267.2", "km"] and "Band cells" not in text
+    # Level 32 from the window of level 16, 80 cells, to the radius; its cells at the highest latitude
+    text, table = rows(radius_km=140, lat_correction=True)
+    cell = 6371 * np.pi / 180 / 120
+    with rasterio.open(COND) as src:
+        narrow = cell * np.cos(np.radians(max(abs(src.bounds.top), abs(src.bounds.bottom))))
+    cells = np.pi * (140**2 / (cell * narrow) - 80**2) / 32**2
+    assert table[32][7:] == [f"{80 * cell:.4g}-140", f"{80 * narrow:.4g}-140", f"{cells:.0f}", "coarsest", "of", "levels='auto'"]
+    assert "Outer window: radius of 140 km, corrected for latitude\n" in text
+    assert table[64][7:] == ["-", "-", "-", "too", "coarse", "for", "the", "radius"]
+    assert list(rows(levels="auto", radius_km=140, lat_correction=True)[1]) == [1, 2, 4, 8, 16, 32]
+    # A corrected window reaches as far east-west as north-south
+    text, table = rows(outer_window=9, lat_correction=True)
+    assert table[32][7:9] == [f"{80 * cell:.4g}-{288 * cell:.4g}", f"{80 * narrow:.4g}-{288 * cell:.4g}"]
+    # but on projected rasters each axis keeps its own reach
+    tall = write_grid(tmp_path / "tall.tif", "EPSG:3577", Affine(1000, 0, 1e6, 0, -2000, -4e6))
+    row = rows(tall, outer_window=9, lat_correction=True)[1][4]
+    assert row[row.index("metre") + 1:][:2] == ["20-72", "10-36"]
+    for bad, message in ((dict(radius_km=140), "radius_km needs lat_correction=True"), (dict(radius_km=0), "radius_km must"),
+                         (dict(levels="auto"), "levels='auto' needs radius_km")):
+        with pytest.raises(ValueError, match=message):
+            cn.resolution_info(COND, **bad)

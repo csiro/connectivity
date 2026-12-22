@@ -171,7 +171,7 @@ fn create_node_mapping(win: &FocalWindow, level: i32, offsets: (usize, usize)) -
 
         // Traversal value drives the path weight `w`: the resistance-derived value when a
         // resistance raster was supplied, otherwise the condition value (so the weight is
-        // bit-identical to a resistance-free run).
+        // identical to a resistance-free run).
         let trav = match &win.trav_values {
             Some(tv) => tv[idx],
             None => win.values[idx],

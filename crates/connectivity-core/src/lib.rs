@@ -35,6 +35,12 @@
 //! numerators are aggregated as `0.5 * (mean + min)` over all scenarios, current climate
 //! included. The output is the mean over [`Config::lambdas`].
 //!
+//! The coarsest level's annulus ends at [`Config::outer_window`] of its cells, or at
+//! [`Config::radius_km`]. The cells of geographic grids narrow towards the poles, and
+//! [`Config::lat_correction`] widens that outermost boundary along columns to the distance it
+//! reaches along rows. Finer levels keep their windows, so at higher latitudes coarser cells start
+//! at shorter distances along columns, and only the number of coarsest cells grows.
+//!
 //! # NoData
 //! NaN condition cells (NoData, e.g. sea, lakes or rivers in global condition data) never carry
 //! habitat area. [`Config::crossing`] sets how the graph treats them:
@@ -43,8 +49,8 @@
 //!   inside one landmass; routes around a barrier within the window are kept.
 //! - [`CrossingMode::Landmass`]: separate landmasses are linked only across gaps at most
 //!   [`Crossing::width`] kilometres wide; within one landmass the graph is as with `None`.
-//! - `None`, the legacy handling (the only one before 0.3.0, and still the results of 0.2.1 bit
-//!   for bit): NoData is left out at level 1, but an overview cell is valid when any of its base
+//! - `None`, the legacy handling (the only one before 0.3.0, with results identical to those of
+//!   0.2.1): NoData is left out at level 1, but an overview cell is valid when any of its base
 //!   cells is finite and coarse cells are linked by position alone, so coarse levels link land on
 //!   both sides of a gap narrower than about twice their size, at no cost. Whether a focal cell
 //!   uses such a link depends on its window, so a compact island near other land can have a
@@ -57,7 +63,7 @@
 //! adjusted path `a_v`, with only land counted as intact: on fully intact land under unchanged
 //! climate both paths are equal and the score is 1 whatever the cost, while the cost still makes
 //! habitat across water count for less, in the numerator and denominator alike. Outputs without
-//! NoData are bit-identical to `None`. A strict mode with a width of 0 crosses no gap, so its cost
+//! NoData are identical to `None`. A strict mode with a width of 0 crosses no gap, so its cost
 //! has no effect, but it is not `None`: coarse cells are still split into pieces linked only where
 //! their base cells touch, so coarse levels never link land across NoData. See [`Crossing`] for
 //! how gaps are measured and how tiles behave.
@@ -120,10 +126,11 @@
 //! # Threads and memory
 //! Work runs on the current [Rayon](https://docs.rs/rayon) thread pool: the global pool, or
 //! the pool of an enclosing `ThreadPool::install`, which is how the Python binding applies
-//! `n_threads`. Outputs are bit-identical for any thread count on the same build and
+//! `n_threads`. Outputs are identical for any thread count on the same build and
 //! platform. Besides the overviews and the output, a call keeps a shared cache of window
 //! templates and distance tables of at most 128 MiB and one scratch buffer per pool thread;
-//! focal cells reuse those buffers.
+//! focal cells reuse those buffers. With [`Config::lat_correction`] on a geographic grid, each
+//! buffer also keeps up to 8 MiB of the coarsest level's area fractions for its current row.
 //!
 //! # Example
 //! ```
@@ -173,6 +180,8 @@ mod utils;
 mod verify;
 #[cfg(test)]
 mod island;
+#[cfg(test)]
+mod radius;
 mod window;
 
 pub use affine::{level_transforms, Affine};
@@ -316,8 +325,20 @@ pub struct Config<'a> {
     /// level 1 is the disc of radius `window_size`; in square mode these are half-widths.
     pub window_size: i32,
     /// Odd window size of the coarsest level `L`, whose annulus reaches `L * outer_window`
-    /// base pixels. Values below `window_size` use `window_size`.
+    /// base pixels. Values below `window_size` use `window_size`. Ignored with `radius_km`.
     pub outer_window: i32,
+    /// Radius of the whole window in kilometres (a half-width in square mode), instead of
+    /// `outer_window`: the coarsest level's annulus ends at this distance, wherever it falls, and
+    /// cells cut by it count with their covered area fraction. The other levels keep their windows,
+    /// so the radius must exceed the reach of the level before the coarsest. Geographic grids
+    /// also need `lat_correction`.
+    pub radius_km: Option<f64>,
+    /// On geographic grids, widen the coarsest level's window along columns to reach as many
+    /// kilometres as along rows, with `outer_window` or `radius_km`. The width follows the focal
+    /// cell's latitude, up to 85 degrees. The other levels keep their windows of whole cells, which
+    /// narrow towards the poles, so coarser cells start at shorter distances along columns. It has
+    /// no effect on projected grids.
+    pub lat_correction: bool,
     /// Global `(row0, col0)` of the tile's top-left pixel in the full raster, in base pixels;
     /// `(0, 0)` for a whole raster.
     pub offsets: (usize, usize),
@@ -343,6 +364,8 @@ impl Default for Config<'_> {
             max_cost: 2.0,
             window_size: 3,
             outer_window: 9,
+            radius_km: None,
+            lat_correction: false,
             offsets: (0, 0),
             window_mode: WindowMode::Circular,
             pa_to_pa: false,
@@ -373,13 +396,21 @@ impl Default for Config<'_> {
 /// - No level-1 transform (`"Missing base-level transform (key=1)."`) or no transform for
 ///   another level (`"Missing level in Affine set."`).
 /// - A `window_size` below 1 (`"Window size must be positive"`) or even
-///   (`"Window size must be odd-numbered"`), or an even `outer_window >= window_size`
-///   (`"Outer window size must be odd-numbered"`).
+///   (`"Window size must be odd-numbered"`), or an even `outer_window >= window_size` without
+///   `radius_km` (`"Outer window size must be odd-numbered"`).
+/// - A `radius_km` that is not positive and finite
+///   (`"radius_km must be a finite number of kilometres > 0, got 0"`), is set without
+///   `lat_correction` on a geographic grid (`"radius_km needs lat_correction on geographic grids,
+///   whose cells narrow towards the poles"`), or does not extend beyond the window of the level
+///   before the coarsest (`"radius_km = 60 leaves level 32 without cells, since the window of level
+///   16 already reaches 80 km: use a larger radius or levels up to 16"`) or, with level 1 alone,
+///   beyond the focal cell.
+/// - Under `lat_correction` on a geographic grid, an unmasked cell beyond 85 degrees latitude.
 /// - A crossing width that is negative or not finite
 ///   (`"Crossing width must be a finite number of kilometres >= 0, got -1"`) or a crossing
 ///   cost below 1 or not finite (`"Crossing cost must be a finite number >= 1, got 0.5"`).
-/// - Under a crossing mode, a base transform whose gap widths cannot be measured along rows and
-///   columns: zero or non-finite cell sizes
+/// - Under a crossing mode, `radius_km` or `lat_correction` on a geographic grid, a base transform
+///   on which kilometres cannot be measured along rows and columns: zero or non-finite cell sizes
 ///   (`"NoData crossing needs finite, non-zero cell sizes in the base transform"`), a sheared
 ///   grid (`"NoData crossing needs perpendicular rows and columns, but the base transform is
 ///   sheared: (a, b, d, e) = (1000, 300, 0, -1000)"`) or a geographic grid that is not north-up

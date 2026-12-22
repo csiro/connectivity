@@ -2,7 +2,7 @@
 //!
 //! `CONN_INPUTS=<dir> CONN_OUT=<dir> cargo test --release -p connectivity-core verify -- --ignored --nocapture`
 //! reads every `<dir>/<workload>/rust.txt` (or the names in `CONN_WORKLOADS`) and, per workload:
-//! compares Optimized with the Canonical reference bit for bit, runs the structural comparison
+//! checks that Optimized is identical to the Canonical reference, runs the structural comparison
 //! on every unmasked cell, and writes the Optimized, Canonical and Legacy outputs as raw f32.
 //! The references have no NoData crossing modes: a crossing workload is checked for identical
 //! output on 1, 2 and 12 threads and its output written, for comparison with a recorded baseline

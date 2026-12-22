@@ -8,8 +8,6 @@ run_crossing <- function(fun = connectedness, ...) {
     return(suppressWarnings(do.call(fun, c(list(...), crossing_settings))))
 }
 
-values_of <- function(raster) return(terra::values(raster, mat = FALSE))
-
 test_that("arguments after condition_file must be named in full", {
     fixture <- raster_fixture()
     expect_error(connectedness(fixture$condition, fixture$pa),

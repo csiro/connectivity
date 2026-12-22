@@ -56,9 +56,27 @@
 #' @param levels Aggregation levels. Positive integers are rounded to the
 #'   nearest power of two, with ties rounded down; level 1 is included. The
 #'   result must be a continuous power-of-two sequence. Aggregated grids are
-#'   computed from the base-resolution values.
+#'   computed from the base-resolution values. `"auto"` needs `radius_km`: it
+#'   uses levels 1, 2, 4, ... up to the first whose window of `window_size`
+#'   reaches the radius. No other setting adds levels.
 #' @param window_size Positive odd window size for non-coarsest levels.
 #' @param outer_window Positive odd coarsest window size, at least `window_size`.
+#'   Ignored when `radius_km` is given.
+#' @param radius_km Optional search radius in kilometres, used instead of
+#'   `outer_window`: the straight-line radius of a circular window, or half the
+#'   side of a square one. The coarsest level covers the distances from the
+#'   window of the level before it, `max(levels) / 2 * window_size` cells, to
+#'   the radius, and must have some to cover; cells cut by the radius count with
+#'   the fraction inside it. With few levels a large radius needs many cells and
+#'   is slow. Geographic rasters also need `lat_correction = TRUE`.
+#' @param lat_correction If `TRUE`, on geographic rasters, whose cells narrow
+#'   towards the poles, widen the coarsest level's window east-west to reach as
+#'   many kilometres as north-south, with `outer_window` or `radius_km`. Without
+#'   it the east-west reach shrinks with the cosine of the latitude, to half at
+#'   60 degrees. The width follows the focal cell's latitude; focal cells beyond
+#'   85 degrees raise an error. Finer levels keep their windows, so at higher
+#'   latitudes coarser cells start at shorter distances east-west. Ignored on
+#'   projected rasters, with a message.
 #' @param window_mode Either `"circular"` (default) or `"square"`.
 #' @param polygon_mask Optional polygon `terra::SpatVector`, vector filename or
 #'   object accepted by [terra::vect()]. Polygons are reprojected to the raster
@@ -165,7 +183,8 @@
 #'   Each call reads the complete analysis window into memory. For large areas,
 #'   call the function for each tile from [make_tiles()] with open borders and
 #'   merge the results with [terra::merge()]. The read window is padded by
-#'   `(outer_window + 3) * max(levels)` pixels, plus `crossing_width` with a
+#'   `(outer_window + 3) * max(levels)` pixels, or the reach of `radius_km` or
+#'   `lat_correction` in place of `outer_window`, plus `crossing_width` with a
 #'   NoData crossing mode, and aligned to the full raster's coarsest
 #'   aggregation grid, so merged tiles equal a whole-raster result.
 #'
@@ -248,6 +267,8 @@ connectedness <- function(condition_file, ...,
                           levels = c(2, 4, 8, 16, 32),
                           window_size = 5L,
                           outer_window = 9L,
+                          radius_km = NULL,
+                          lat_correction = FALSE,
                           window_mode = "circular",
                           polygon_mask = NULL,
                           closed_border = FALSE,
@@ -264,7 +285,8 @@ connectedness <- function(condition_file, ...,
     .check_named(...)
     .check_flag(save_log, "save_log")
     settings <- .normalise_settings(levels, lambdas, max_cost, window_size,
-                                    outer_window, window_mode, n_threads,
+                                    outer_window, radius_km, lat_correction,
+                                    window_mode, n_threads,
                                     nodata_crossing, crossing_width, crossing_cost)
     .check_integers(option, "option", length = 1L, minimum = 1L)
     
@@ -278,6 +300,7 @@ connectedness <- function(condition_file, ...,
     scales <- .condition_scales(scale)
     prepared <- .prepare_landscape(condition_file, polygon_mask, closed_border,
                                    settings, scales[[1L]], band)
+    settings <- prepared$settings
     
     name <- if (option == 1L) "connectedness" else "connected_habitat"
     

@@ -13,7 +13,7 @@ PARC takes protected areas as a GeoTIFF of the proportion of each cell protected
 
 ## Proportions
 
-- Each cell's proportion is the exact share of its area the union covers, measured in the raster's coordinates, so in degrees for a geographic raster. It is computed operation for operation as `connectivity_core::pixel_coverage`, which the R and Python packages' `pixel_coverage` calls, for each window a run reads: tiles still bound memory, and tiled runs match whole-raster runs bit for bit.
+- Each cell's proportion is the exact share of its area the union covers, measured in the raster's coordinates, so in degrees for a geographic raster. It is computed operation for operation as `connectivity_core::pixel_coverage`, which the R and Python packages' `pixel_coverage` calls, for each window a run reads: tiles still bound memory, and tiled runs give results identical to whole-raster runs.
 - Input scaling does not apply to polygons. The run log names the polygon file under `protected_areas`, from which it restores, with `protected_areas_scale = 1`.
 - Memory estimates count each window's float32 proportions but not the polygons, which are held from the start of a run in proportion to their vertices near the raster.
 

@@ -47,6 +47,7 @@ fn config<'a>(run: &'a Run) -> Config<'a> {
         window_mode: WindowMode::Circular,
         pa_to_pa: false,
         crossing: None,
+        ..Config::default()
     }
 }
 
@@ -976,7 +977,7 @@ fn proto_identity() {
             let masked = score(cond, &focal, mode);
             let same = current.iter().zip(&masked).all(|(a, b)| a.to_bits() == b.to_bits());
             let worst = current.iter().zip(&masked).filter(|(a, _)| a.is_finite()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-            println!("{name}, {}: bit-identical to current {same}, largest difference {worst:.2e}", mode.name());
+            println!("{name}, {}: identical to current {same}, largest difference {worst:.2e}", mode.name());
         }
     }
 }
@@ -1019,6 +1020,7 @@ fn proto_bench() {
         window_mode: WindowMode::Circular,
         pa_to_pa: false,
         crossing: None,
+        ..Config::default()
     };
     let (out, stats) = match mode {
         Mode::Current => conn_stats(&inputs, &cfg),
@@ -1423,6 +1425,7 @@ fn proto_real_shortcut() {
         window_mode: WindowMode::Circular,
         pa_to_pa: false,
         crossing: None,
+        ..Config::default()
     };
     // Coastal land cells: within 3 cells of NoData, away from the raster edge
     let land = cond.mapv(|v| v.is_finite());
@@ -1563,7 +1566,7 @@ const CROSSING: [Mode; 7] = [
     Mode::Relaxed(0.0),
 ];
 
-// Without NoData every mode gives the current engine's output bit for bit
+// Without NoData every mode gives output identical to the current engine's
 #[test]
 fn check_identity() {
     let mut rng = crate::testkit::Rng::new(5);
@@ -1696,7 +1699,7 @@ fn under(f: &crate::testkit::Fixture, mode: Option<(CrossingMode, bool)>, width:
     }
 }
 
-// Without NoData every mode gives the current output bit for bit, on random tiles with
+// Without NoData every mode gives output identical to the current one, on random tiles with
 // offsets, geographic grids, traversal, PARC gating, BERI and square windows
 #[test]
 fn check_random() {
@@ -1767,7 +1770,7 @@ fn climate(cond: &Array2<f32>, scenarios: usize, bands: usize) -> Vec<ndarray::A
 }
 
 /// `f` cut to rows and columns starting at `at` with shape `dim`.
-fn tile_of(f: &crate::testkit::Fixture, at: (usize, usize), dim: (usize, usize)) -> crate::testkit::Fixture {
+pub fn tile_of(f: &crate::testkit::Fixture, at: (usize, usize), dim: (usize, usize)) -> crate::testkit::Fixture {
     use ndarray::s;
     let rows = at.0..at.0 + dim.0;
     let cols = at.1..at.1 + dim.1;
@@ -1847,8 +1850,8 @@ fn islet_fixture(gap: usize, mainland: bool, geo: bool, pa: bool, beri: bool) ->
     }
 }
 
-// An island is unaffected, bit for bit, by land beyond the gap width in km and wholly affected
-// by land within it, on geographic grids and with PARC gating or BERI
+// An island's scores are identical with and without land beyond the gap width in km, and wholly
+// affected by land within it, on geographic grids and with PARC gating or BERI
 #[test]
 fn check_variants() {
     // Gaps of 2 and 6 rows: 0.56 and 1.67 km
@@ -2069,8 +2072,8 @@ fn shared_fixture(m: usize, mainland: bool, pa: bool, beri: bool) -> crate::test
     }
 }
 
-// An island is unaffected, bit for bit, by land it may not cross to when coarse cells hold land
-// of both (several parts per cell), plain, PARC and BERI with climate on NoData
+// An island's scores are identical with and without land it may not cross to when coarse cells
+// hold land of both (several parts per cell), plain, PARC and BERI with climate on NoData
 #[test]
 fn check_shared() {
     for m in [33, 34, 36, 37] {
@@ -2221,10 +2224,10 @@ fn geo_fixture(cond: Array2<f32>, mask: Array2<bool>, base: crate::affine::Affin
     }
 }
 
-// Bundled EPSG:4326 data: every land piece other than the largest scores the same, bit for bit,
-// alone and with all other land when no crossing reaches it (W = 0, and W = 2 km for pieces whose
-// gap-width group holds no other piece), with and without PARC gating; a tile with offsets
-// matches the whole raster; and the memory held for BERI parts is printed.
+// Bundled EPSG:4326 data: every land piece other than the largest has identical scores alone and
+// with all other land when no crossing reaches it (W = 0, and W = 2 km for pieces whose gap-width
+// group holds no other piece), with and without PARC gating; a tile with offsets matches the whole
+// raster; and the memory held for BERI parts is printed.
 #[test]
 #[ignore = "bundled data dumped to CROSS_DATA; run in release"]
 fn bundled_geo() {

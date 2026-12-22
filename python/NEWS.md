@@ -1,5 +1,23 @@
 # Unreleased
 
+## New features
+
+- `radius_km` in `connectedness()` and `beri()` sets the search radius in kilometres, instead of
+  `outer_window`. Any radius can be used that reaches beyond the window of the level before the
+  coarsest; cells cut by it count with the fraction inside it.
+- `lat_correction=True` widens the outermost window east-west on geographic rasters, whose cells
+  narrow towards the poles, to reach as far in kilometres as north-south. It works with
+  `outer_window` and `radius_km`, which requires it on geographic rasters. Finer levels keep their
+  windows. Focal cells beyond 85 degrees latitude raise an error.
+- `levels="auto"` chooses the levels for `radius_km`: 1, 2, 4, ... up to the first whose window of
+  `window_size` reaches it.
+- `resolution_info()` takes `radius_km`, `lat_correction` and `window_size`, and then shows the
+  distances each level would cover as the coarsest and about how many cells that takes.
+- Runs with a radius or a corrected window are logged in format 3, with the levels used. Studio 0.2
+  refuses such logs instead of restoring another window. Other runs keep format 2.
+
+The defaults are unchanged, and results without these settings are identical to before.
+
 ## Bug fixes
 
 - Under a NoData crossing mode, the intact landscape that `connectedness()` and
@@ -136,9 +154,9 @@ For upgrade instructions, see [Migrating from 2.x to 3.0](README.md#migrating-fr
 # Version 2.4.0
 ## Changed
 - Rebuilt per-cell graphs with flat node arrays and directly constructed compressed sparse row (CSR) edges, retaining integer Dijkstra. Per-thread buffers eliminate per-cell allocations. Together with the caching and BERI improvements below, these changes are about 4x faster for connectedness and PARC and 3x faster for BERI than v2.3 on the bundled example (8 threads); speedups against v2.2 are about twice as large. CPU/Rayon remains the only execution path.
-- Cached window area fractions and outer-edge flags in per-call templates; cells clipped by tile boundaries are still computed directly. Edge distances use per-call tables wherever values provably match the per-edge calculation bit for bit, with direct calculation retained for other edges, including skewed or inconsistent level transforms and distances near an f32 rounding boundary. Distances and integer costs are unchanged.
+- Cached window area fractions and outer-edge flags in per-call templates; cells clipped by tile boundaries are still computed directly. Edge distances use per-call tables wherever values are provably identical to those of the per-edge calculation, with direct calculation retained for other edges, including skewed or inconsistent level transforms and distances near an f32 rounding boundary. Distances and integer costs are unchanged.
 - Batched BERI similarity calculations across all scenarios of each cell, preserving similarity values.
-- Fixed each node's outgoing edge order: same-level queen neighbours in the existing order, then fringe links in `get_edge_neighbours` order. Shortest-path costs are unchanged, but integer-cost ties can select different parents and adjusted path sums, and indicator accumulation follows a different destination order. On the bundled example 2-16% of cells change, by up to about 1e-4 (2.4e-4 relative); grids where most edges round to zero integer cost can change more. Repeated runs and different thread counts remain bit-identical on the same build and platform.
+- Fixed each node's outgoing edge order: same-level queen neighbours in the existing order, then fringe links in `get_edge_neighbours` order. Shortest-path costs are unchanged, but integer-cost ties can select different parents and adjusted path sums, and indicator accumulation follows a different destination order. On the bundled example 2-16% of cells change, by up to about 1e-4 (2.4e-4 relative); grids where most edges round to zero integer cost can change more. Repeated runs and different thread counts remain identical on the same build and platform.
 - Improved Rust `connectivity()` validation: missing transforms are checked before processing, and skipped powers of two produce a clear panic message instead of an index error. Both previously surfaced when a focal cell first reached the affected level. Python `connectedness()` and `beri()` already validate both.
 - Moved the Rust numerical engine (overviews, window templates, graph building, routing, indicator metrics and pixel coverage) into a separate crate, `connectivity-core` 0.1.0 in `crates/connectivity-core`, with a documented array-based Rust API and no Python, GDAL or file I/O dependencies. The `rust_conn` extension is now a thin PyO3 wrapper around it: Python function signatures, outputs, exceptions and threading are unchanged. The core is versioned and tagged separately (`connectivity-core-vX.Y.Z`); only `vX.Y.Z` tags publish the Python package to PyPI.
 

@@ -380,6 +380,8 @@ fn compute(
         transgrids: (!transgrids.is_empty()).then_some(transgrids.as_slice()),
         transforms: &transforms,
     };
+    // Settings that later core versions add keep their defaults, which change no results
+    #[allow(clippy::needless_update)]
     let config = Config {
         levels: &spec.levels,
         lambdas: &spec.lambdas_km,
@@ -391,6 +393,7 @@ fn compute(
         window_mode: spec.window_mode,
         pa_to_pa,
         crossing: spec.crossing,
+        ..Config::default()
     };
     let result = pool.install(|| connectivity(&inputs, &config))?;
     let mut result = if read == core {

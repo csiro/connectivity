@@ -84,6 +84,7 @@ impl Fixture {
             window_mode: self.mode,
             pa_to_pa: self.pa_to_pa,
             crossing: self.crossing,
+            ..Config::default()
         }
     }
 

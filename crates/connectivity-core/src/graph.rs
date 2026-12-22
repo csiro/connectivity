@@ -113,7 +113,7 @@ impl Edge {
 
     /// `with_geo` into a node of intact reference weight `r` (`Nodes::reference`): crossable
     /// NoData costs as much in the reference path as in the adjusted one. A weight of exactly 1
-    /// keeps `geo_cost`, so edges into land are as without a crossing mode, bit for bit.
+    /// keeps `geo_cost`, so edges into land are identical to those without a crossing mode.
     #[inline]
     pub fn with_ref(to: u32, w: f32, r: f32, dist: f32, geo_cost: u32) -> Self {
         let mut edge = Self::with_geo(to, w, dist, geo_cost);

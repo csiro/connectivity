@@ -13,6 +13,7 @@ from .rastio import (
     _input_frame,
     _input_window,
     _match_crs,
+    _outer_reach,
     _read_window,
     read_raster,
     write_raster,
@@ -21,14 +22,15 @@ from .runlog import _save_log
 from .utils import (
     CROSSING_COST,
     CROSSING_WIDTH,
+    OUTER_WINDOW,
     _normalise_crossing,
+    _normalise_levels,
+    _normalise_outer,
     _normalise_window_mode,
     _make_traversal,
-    _check_continuous_levels,
     _connected_habitat,
     _crop_array,
     _metre_transforms,
-    _round_to_pow2,
 )
 
 _MAX_BERI_READ_WORKERS = 8
@@ -89,9 +91,11 @@ def connectedness(
         resistance_scale: float | None = None,
         lambdas: list[float] = [2, 20, 200],
         max_cost: float = 2.0,
-        levels: list[int] = [2, 4, 8, 16, 32],
+        levels: list[int] | str = [2, 4, 8, 16, 32],
         window_size: int = 5,
-        outer_window: int = 9,
+        outer_window: int = OUTER_WINDOW,
+        radius_km: float | None = None,
+        lat_correction: bool = False,
         window_mode: str = "circular",
         polygon_mask: gpd.GeoDataFrame | None = None,
         closed_border: bool = False,
@@ -109,6 +113,7 @@ def connectedness(
 
     The approximate one-sided search reach in the condition raster is computed as:
     max-reach = outer_window * max(levels) * resolution
+    or is `radius_km` when it is given.
 
     Every argument after `condition_file` is keyword-only, e.g.
     `connectedness("condition.tif", pa_file="pa.tif", lambdas=[2, 20])`.
@@ -173,10 +178,12 @@ def connectedness(
         `w = (1.0 - max_cost) * t + max_cost`, where `t` is the traversal value: the condition
         value by default, or `1 - resistance` when `resistance_file` is given (see above).
         Crossed NoData costs `crossing_cost` instead.
-    levels : list of int
+    levels : list of int or "auto"
         List of overview levels used for multi-scale analysis. Must form a continuous
         power-of-two sequence (1 is added internally).
         Default is [2, 4, 8, 16, 32].
+        "auto" needs `radius_km`: it uses levels 1, 2, 4, ... up to the first whose window of
+        `window_size` reaches the radius. No other setting adds levels.
     window_size : int
         Odd local window width used for non-coarsest levels. For instance,
         window_size=3 produces an effective 6×6 current-level window in the
@@ -184,8 +191,23 @@ def connectedness(
         Default is 5.
     outer_window : int, optional
         Odd coarsest-level window width used to set the long-range search reach.
-        Must be greater than or equal to window_size.
+        Must be greater than or equal to window_size. Ignored when `radius_km` is given.
         Default is 9.
+    radius_km : float, optional
+        Search radius in kilometres, used instead of `outer_window`: the straight-line radius of
+        a circular window, or half the side of a square one. The coarsest level covers the
+        distances from the window of the level before it, `max(levels) / 2 * window_size` cells,
+        to the radius, and must have some to cover; cells cut by the radius count with the
+        fraction inside it. With few levels a large radius needs many cells and is slow.
+        Geographic rasters also need `lat_correction=True`. Default is None.
+    lat_correction : bool, optional
+        On geographic rasters, whose cells narrow towards the poles, widen the coarsest level's
+        window east-west to reach as many kilometres as north-south, with `outer_window` or
+        `radius_km`. Without it the east-west reach shrinks with the cosine of the latitude, to
+        half at 60 degrees. The width follows the focal cell's latitude; focal cells beyond 85
+        degrees raise an error. Finer levels keep their windows, so at higher latitudes coarser
+        cells start at shorter distances east-west. Ignored on projected rasters, with a notice.
+        Default is False.
     window_mode : {"circular", "square"}, optional
         Multi-resolution window construction mode. "circular" uses
         source-centered circular annuli with fractional area/count support at
@@ -251,9 +273,7 @@ def connectedness(
     nodata_crossing = _normalise_crossing(nodata_crossing, crossing_width, crossing_cost)
 
     # Before reading raster, fix neighbours window
-    if outer_window < window_size:
-        print(f"Notice: 'outer_window' was smaller than 'window_size' and has been adjusted to {window_size}.")
-        outer_window = window_size
+    outer_window = _normalise_outer(outer_window, window_size, radius_km)
 
     # PA target-gating only applies to PARC-connectedness (needs a PA file to define targets).
     if pa_to_pa and pa_file is None:
@@ -266,12 +286,7 @@ def connectedness(
     else:
         s1, s2 = scale, None
 
-    if levels is None:
-        raise ValueError("levels must be provided")
-
-    # Round to nearest power of 2 (GDAL/rasterio overviews use 2, 4, 8, ...)
-    levels = sorted({1, *(_round_to_pow2(x) for x in levels)})
-    _check_continuous_levels(levels)
+    levels = _normalise_levels(levels, radius_km)
 
     # The condition band, then coordinates as in R: the polygon in the raster's CRS, engine
     # units in degrees or metres
@@ -280,10 +295,17 @@ def connectedness(
     if polygon_mask is not None:
         polygon_mask = _match_crs(polygon_mask, crs, "polygon_mask")
 
+    # The run's levels, and the cells of the coarsest one that its window reaches along rows and columns
+    levels, lat_correction, reach = _outer_reach(
+        condition_file, polygon_mask, levels, window_size, outer_window, radius_km, lat_correction,
+        window_mode, is_geo, metres,
+    )
+
     # For closed border there'll be no padding; NoData crossing reads its gap width further
-    pad_size = 0 if closed_border else outer_window
+    pad_size = 0 if closed_border else reach
     if pad_size and nodata_crossing is not None:
-        pad_size += _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
+        gap = _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
+        pad_size = (reach[0] + gap, reach[1] + gap)
 
     # Read condition raster overviews; this checks levels as well
     cond_array, mask_array, affine_dict, _, tile_row0, tile_col0 = read_raster(
@@ -339,6 +361,8 @@ def connectedness(
                 max_cost = max_cost,
                 window_size = window_size,
                 outer_window = outer_window,
+                radius_km = radius_km,
+                lat_correction = lat_correction,
                 offsets = (tile_row0, tile_col0),
                 traversal = traversal,
                 n_threads = n_threads,
@@ -367,6 +391,7 @@ def connectedness(
             indicator="connected_habitat" if pa_file is None else "parc",
             option=option, pa_to_pa=pa_to_pa, lambdas=lambdas, levels=levels,
             max_cost=max_cost, window_size=window_size, outer_window=outer_window,
+            radius_km=radius_km, lat_correction=lat_correction,
             window_mode=window_mode, condition_scale=s1, protected_areas_scale=s2,
             resistance_scale=resistance_scale, band=band, closed_border=closed_border,
             condition=condition_file, resistance=resistance_file, protected_areas=pa_file,
@@ -390,9 +415,11 @@ def beri(
         resistance_scale: float | None = None,
         lambdas: list[float] = [2, 20, 200],
         max_cost: float = 2.0,
-        levels: list[int] = [2, 4, 8, 16, 32],
+        levels: list[int] | str = [2, 4, 8, 16, 32],
         window_size: int = 5,
-        outer_window: int = 9,
+        outer_window: int = OUTER_WINDOW,
+        radius_km: float | None = None,
+        lat_correction: bool = False,
         window_mode: str = "circular",
         polygon_mask: gpd.GeoDataFrame | None = None,
         closed_border: bool = False,
@@ -414,6 +441,7 @@ def beri(
     
     The approximate one-sided search reach in the condition raster is computed as:
     max-reach = outer_window * max(levels) * resolution
+    or is `radius_km` when it is given.
 
     Every argument after `condition_file` is keyword-only, and `current_file` is required, e.g.
     `beri("condition.tif", current_file="1990.tif", future_files=["2050.tif"])`.
@@ -458,10 +486,12 @@ def beri(
         `w = (1.0 - max_cost) * t + max_cost`, where `t` is the traversal value: the condition
         value by default, or `1 - resistance` when `resistance_file` is given (see above).
         Crossed NoData costs `crossing_cost` instead.
-    levels : list of int
+    levels : list of int or "auto"
         List of overview levels used for multi-scale analysis. Must form a continuous
         power-of-two sequence (1 is added internally).
         Default is [2, 4, 8, 16, 32].
+        "auto" needs `radius_km`: it uses levels 1, 2, 4, ... up to the first whose window of
+        `window_size` reaches the radius. No other setting adds levels.
     window_size : int
         Odd local window width used for non-coarsest levels. For instance,
         window_size=3 produces an effective 6x6 current-level window in the
@@ -469,8 +499,23 @@ def beri(
         Default is 5.
     outer_window : int, optional
         Odd coarsest-level window width used to set the long-range search reach.
-        Must be greater than or equal to window_size.
+        Must be greater than or equal to window_size. Ignored when `radius_km` is given.
         Default is 9.
+    radius_km : float, optional
+        Search radius in kilometres, used instead of `outer_window`: the straight-line radius of
+        a circular window, or half the side of a square one. The coarsest level covers the
+        distances from the window of the level before it, `max(levels) / 2 * window_size` cells,
+        to the radius, and must have some to cover; cells cut by the radius count with the
+        fraction inside it. With few levels a large radius needs many cells and is slow.
+        Geographic rasters also need `lat_correction=True`. Default is None.
+    lat_correction : bool, optional
+        On geographic rasters, whose cells narrow towards the poles, widen the coarsest level's
+        window east-west to reach as many kilometres as north-south, with `outer_window` or
+        `radius_km`. Without it the east-west reach shrinks with the cosine of the latitude, to
+        half at 60 degrees. The width follows the focal cell's latitude; focal cells beyond 85
+        degrees raise an error. Finer levels keep their windows, so at higher latitudes coarser
+        cells start at shorter distances east-west. Ignored on projected rasters, with a notice.
+        Default is False.
     window_mode : {"circular", "square"}, optional
         Multi-resolution window construction mode. "circular" uses
         source-centered circular annuli with fractional area/count support at
@@ -534,9 +579,7 @@ def beri(
     nodata_crossing = _normalise_crossing(nodata_crossing, crossing_width, crossing_cost)
 
     # Before reading raster, fix neighbours window
-    if outer_window < window_size:
-        print(f"Notice: 'outer_window' was smaller than 'window_size' and has been adjusted to {window_size}.")
-        outer_window = window_size
+    outer_window = _normalise_outer(outer_window, window_size, radius_km)
 
     # Avoid mutable default/list aliasing across repeated calls (e.g., tiled loops).
     if future_files is None:
@@ -546,11 +589,7 @@ def beri(
     if isinstance(scale, tuple):
         scale = scale[0]
 
-    if levels is None:
-        raise ValueError("levels must be provided")
-    # Round to nearest power of 2 (GDAL/rasterio overviews use 2, 4, 8, ...)
-    levels = sorted({1, *(_round_to_pow2(x) for x in levels)})
-    _check_continuous_levels(levels)
+    levels = _normalise_levels(levels, radius_km)
 
     # The condition band, then coordinates as in R: the polygon in the raster's CRS, engine
     # units in degrees or metres
@@ -559,10 +598,17 @@ def beri(
     if polygon_mask is not None:
         polygon_mask = _match_crs(polygon_mask, crs, "polygon_mask")
 
+    # The run's levels, and the cells of the coarsest one that its window reaches along rows and columns
+    levels, lat_correction, reach = _outer_reach(
+        condition_file, polygon_mask, levels, window_size, outer_window, radius_km, lat_correction,
+        window_mode, is_geo, metres,
+    )
+
     # For closed border there'll be no padding; NoData crossing reads its gap width further
-    pad_size = 0 if closed_border else outer_window
+    pad_size = 0 if closed_border else reach
     if pad_size and nodata_crossing is not None:
-        pad_size += _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
+        gap = _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
+        pad_size = (reach[0] + gap, reach[1] + gap)
 
     # Read raster overview as a dictionary; this checks levels as well.
     cond_array, mask_array, affine_dict, _, tile_row0, tile_col0  = read_raster(
@@ -622,6 +668,8 @@ def beri(
             max_cost = max_cost,
             window_size = window_size,
             outer_window = outer_window,
+            radius_km = radius_km,
+            lat_correction = lat_correction,
             offsets = (tile_row0, tile_col0),
             traversal = traversal,
             n_threads = n_threads,
@@ -641,7 +689,8 @@ def beri(
         _save_log(
             filename, save_log, started,
             indicator="beri", lambdas=lambdas, levels=levels, max_cost=max_cost,
-            window_size=window_size, outer_window=outer_window, window_mode=window_mode,
+            window_size=window_size, outer_window=outer_window, radius_km=radius_km,
+            lat_correction=lat_correction, window_mode=window_mode,
             condition_scale=scale, resistance_scale=resistance_scale, band=band,
             closed_border=closed_border, condition=condition_file, resistance=resistance_file,
             current_climate=current_file, future_climates=future_files,

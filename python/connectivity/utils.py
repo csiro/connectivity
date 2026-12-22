@@ -20,26 +20,70 @@ CROSSING_WIDTH = 1.0
 CROSSING_COST = 4.0
 
 
+def _is_number(value) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float, np.integer, np.floating))
+
+
 def _normalise_crossing(nodata_crossing, crossing_width, crossing_cost):
     """The NoData crossing mode, "strict", "landmass" or None (legacy), after checking the
     width (km) and cost. Under None both are ignored, with a notice when they are changed."""
-
-    def number(value):
-        return not isinstance(value, bool) and isinstance(value, (int, float, np.integer, np.floating))
 
     if nodata_crossing is not None and not isinstance(nodata_crossing, str):
         raise TypeError("nodata_crossing must be 'strict', 'landmass' or None.")
     mode = None if nodata_crossing is None else nodata_crossing.strip().lower()
     if mode not in {None, "landmass", "strict"}:
         raise ValueError("nodata_crossing must be 'strict', 'landmass' or None.")
-    if not number(crossing_width) or not math.isfinite(crossing_width) or crossing_width < 0:
+    if not _is_number(crossing_width) or not math.isfinite(crossing_width) or crossing_width < 0:
         raise ValueError(f"crossing_width must be a finite number of kilometres >= 0, got {crossing_width!r}")
-    if not number(crossing_cost) or not math.isfinite(crossing_cost) or crossing_cost < 1:
+    if not _is_number(crossing_cost) or not math.isfinite(crossing_cost) or crossing_cost < 1:
         raise ValueError(f"crossing_cost must be a finite number >= 1, got {crossing_cost!r}")
     if mode is None and (crossing_width != CROSSING_WIDTH or crossing_cost != CROSSING_COST):
         print("Notice: 'crossing_width' and 'crossing_cost' are ignored because 'nodata_crossing' is None "
               "(legacy NoData handling).")
     return mode
+
+
+# Default outer_window of connectedness() and beri()
+OUTER_WINDOW = 9
+
+
+def _check_radius(radius_km, window_size) -> None:
+    """Checks `radius_km` and the window size that it is compared with, unless it is None."""
+    if radius_km is None:
+        return
+    if not _is_number(radius_km) or not math.isfinite(radius_km) or radius_km <= 0:
+        raise ValueError(f"radius_km must be a finite number of kilometres > 0, got {radius_km!r}")
+    if window_size < 1 or window_size % 2 != 1:
+        raise ValueError(f"window_size must be a positive odd number, got {window_size!r}")
+
+
+def _normalise_outer(outer_window, window_size, radius_km):
+    """`outer_window`, at least `window_size`; under a radius, which replaces it, `window_size`."""
+    _check_radius(radius_km, window_size)
+    if radius_km is not None:
+        if outer_window != OUTER_WINDOW:
+            print("Notice: 'outer_window' is ignored because 'radius_km' is set.")
+        return window_size
+    if outer_window < window_size:
+        print(f"Notice: 'outer_window' was smaller than 'window_size' and has been adjusted to {window_size}.")
+        return window_size
+    return outer_window
+
+
+def _normalise_levels(levels, radius_km):
+    """Sorted levels, rounded to continuous powers of two with 1 added, or "auto"."""
+    if levels is None:
+        raise ValueError("levels must be provided")
+    if isinstance(levels, str):
+        if levels.strip().lower() != "auto":
+            raise ValueError("levels must be a list of integers or 'auto'")
+        if radius_km is None:
+            raise ValueError("levels='auto' needs radius_km, the distance that the levels must reach")
+        return "auto"
+    # Round to nearest power of 2 (GDAL/rasterio overviews use 2, 4, 8, ...)
+    levels = sorted({1, *(_round_to_pow2(x) for x in levels)})
+    _check_continuous_levels(levels)
+    return levels
 
 
 # Calculate connected condition
@@ -159,7 +203,7 @@ def _make_traversal(cond_array: np.ndarray, res_array: np.ndarray | None) -> np.
     -------
     np.ndarray or None
         ``None`` when no resistance raster is supplied, so Rust falls back to condition for
-        path weighting (bit-identical to a resistance-free run). Otherwise a float32 array of
+        path weighting (identical to a resistance-free run). Otherwise a float32 array of
         ``1 - resistance`` (high resistance -> high traversal cost) confined to the condition
         domain (NaN where condition is NaN, since only condition-valid cells are graph nodes).
 

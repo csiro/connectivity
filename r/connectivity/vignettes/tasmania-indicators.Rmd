@@ -98,6 +98,10 @@ The flags guide review and do not prevent a calculation or select levels
 automatically. All calls below use two worker threads; `n_threads = NULL` uses
 all available cores.
 
+To set the reach as a distance instead of `outer_window`, use `radius_km`, with
+`lat_correction = TRUE` on geographic rasters such as these. `levels = "auto"`
+then uses the levels that the radius needs.
+
 ## 3. Connectedness
 
 `option = 1` returns raw connectedness, describing how well each cell is linked
