@@ -529,7 +529,8 @@ def test_crossing_indicators():
         assert not np.array_equal(bits(beri), bits(plain)) and np.nanmax(beri) <= 1
         gated = cn.connectedness(condition_file=COND, pa_file=PA, pa_to_pa=True, **settings)
         np.testing.assert_array_equal(np.isfinite(gated), np.isfinite(parc))
-        assert np.nanmin(gated) >= 0 and np.nanmax(gated) <= 1
+        # Routing's 10 m rounding of path lengths can lift a score just above 1, as without a crossing
+        assert np.nanmin(gated) >= 0 and np.nanmax(gated) <= 1.002
 
 
 def test_crossing_settings(capsys):
@@ -622,11 +623,12 @@ def test_signatures():
                                   bits(cn.beri(condition_file=COND, current_file=CURRENT, **SHORT)))
 
 
-# Frozen from the 3.0.0 build with the default strict crossing at 1 km (regression values,
-# not independent ones); the legacy values are FROZEN
+# Frozen from the 3.0.1-dev0 build with the default strict crossing at 1 km (regression values,
+# not independent ones), whose intact reference path pays the crossing cost; the legacy values
+# are FROZEN
 FROZEN_STRICT = {
-    "connectedness": 0.35848972145717334,
-    "beri": 0.4049220259882047,
+    "connectedness": 0.36719697439514853,
+    "beri": 0.4099616733146276,
 }
 
 
@@ -671,23 +673,26 @@ RIVER = dict(levels=[2, 4, 8], window_size=3, outer_window=5, option=1, n_thread
 
 
 # The crossing cost is a movement cost per kilometre relative to intact land, independent of
-# max_cost. On intact land (condition 1) every land cell costs 1 whatever max_cost is, so results
-# do not depend on max_cost at any crossing cost; a crossing costing 1 is as cheap as the land, so
-# adjusted paths equal intact ones up to routing's 10 m rounding of intact lengths and scores
-# stay near 1, while a dearer crossing lowers cells whose destinations lie across it
+# max_cost, paid by the adjusted and the intact reference path alike. On intact land (condition 1)
+# every land cell costs 1 whatever max_cost is, so results do not depend on max_cost, and adjusted
+# paths equal intact ones up to routing's 10 m rounding of path lengths, so the river does not
+# lower scores at any crossing cost. Water still shapes movement: with habitat in good condition
+# on one bank and poor on the other, a dearer crossing makes the far bank count for less, which
+# raises scores on the good bank and lowers them on the poor one
 def test_crossing_cost(tmp_path):
-    river = write_river(tmp_path / "river.tif")
+    intact = write_river(tmp_path / "intact.tif")
     cross = dict(nodata_crossing="strict", crossing_width=1.5)
-    runs = {(m, c): cn.connectedness(condition_file=river, max_cost=m, crossing_cost=c, **cross, **RIVER)
-            for m in (1.0, 2.0, 20.0) for c in (1, 4)}
+    runs = {(m, c): cn.connectedness(condition_file=intact, max_cost=m, crossing_cost=c, **cross, **RIVER)
+            for m in (1.0, 2.0, 20.0) for c in (1, 4, 30)}
     for (m, c), out in runs.items():
         np.testing.assert_array_equal(bits(out), bits(runs[1.0, c]), err_msg=f"max_cost {m} cost {c}")
-    one, four = runs[1.0, 1], runs[1.0, 4]
-    assert np.nanmin(one) > 0.999 and np.nanmax(one) <= 1
-    assert (four[np.isfinite(four)] <= one[np.isfinite(four)]).all() and np.nanmin(four) < 0.99
-    # A cost above max_cost lowers scores further
-    dear = cn.connectedness(condition_file=river, max_cost=2.0, crossing_cost=30, **cross, **RIVER)
-    assert (dear[np.isfinite(dear)] <= four[np.isfinite(dear)]).all() and np.nanmin(dear) < np.nanmin(four)
+        assert np.nanmin(out) > 0.998 and np.nanmax(out) < 1.002, (m, c)
+    # Good land in columns 0-19, the river in column 20 and poor land in columns 21-39; costs
+    # below, above and far above max_cost
+    river = write_river(tmp_path / "river.tif", condition=np.where(np.arange(40) < 20, 1.0, 0.2))
+    one, four, dear = (cn.connectedness(condition_file=river, crossing_cost=c, **cross, **RIVER) for c in (1, 4, 30))
+    for low, high in ((one, four), (four, dear)):
+        assert (high[:, :20] > low[:, :20]).all() and (high[:, 21:] < low[:, 21:]).all()
     # Widths just below, at and above the river's 1 km: crossed at 1 km and wider only
     zero = cn.connectedness(condition_file=river, nodata_crossing="strict", crossing_width=0, **RIVER)
     for width, crossed in ((0.99, False), (1.0, True), (1.01, True)):

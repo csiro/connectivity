@@ -1,6 +1,6 @@
 use crate::affine::Affine;
 use crate::climate::{part_sims, Climate};
-use crate::crossing::{mixed_weight, Part};
+use crate::crossing::{mixed_weight, reference_weight, Part};
 use crate::distances;
 use crate::gate::{Gate, MIXED};
 use crate::strict::{Strict, MULTI};
@@ -152,7 +152,8 @@ impl Grid {
 }
 
 /// Table entries of the eight same-level slots for one source row (`Tables::row`), with each
-/// hit's intact cost, read once for every node of that row.
+/// hit's distance cost (the intact cost into a node of reference weight 1), read once for every
+/// node of that row.
 struct Slots<'t> {
     row: Row<'t>,     // every slot, links included
     key: i32,         // source row on geographic grids, 0 on projected ones
@@ -234,6 +235,7 @@ impl Scratch {
         n.cond.reserve(nodes + 1);
         n.trav.reserve(nodes + 1);
         n.weight.reserve(nodes + 1);
+        n.reference.reserve(nodes + 1);
         n.count.reserve(nodes + 1);
         n.pa.reserve(nodes + 1);
         n.rim.reserve(nodes + 1);
@@ -488,6 +490,7 @@ impl Scratch {
         n.cond.push(condition);
         n.trav.push(t);
         n.weight.push((1.0 - ctx.factor) * t + ctx.factor);
+        n.reference.push(1.0);
         n.count.push(weight * fraction);
         n.pa.push(pa_value);
         n.rim.push(rim);
@@ -578,6 +581,7 @@ impl Scratch {
         n.cond.push(c);
         n.trav.push(t);
         n.weight.push(mixed_weight(t, x, ctx.factor, ctx.cost));
+        n.reference.push(reference_weight(x, ctx.cost));
         n.count.push(w * fraction);
         n.pa.push(pa);
         n.rim.push(rim);
@@ -635,8 +639,8 @@ impl Scratch {
                         // Two single pieces: their touch bit, else the precomputed relaxed bit
                         if touching || relaxed & (1 << k) != 0 {
                             self.counts[status as usize] += 1;
-                            let w = self.nodes.weight[v0 as usize];
-                            self.csr.edges.push(Edge::with_geo(v0, w, dist, geo));
+                            let (w, r) = (self.nodes.weight[v0 as usize], self.nodes.reference[v0 as usize]);
+                            self.csr.edges.push(Edge::with_ref(v0, w, r, dist, geo));
                         }
                         continue;
                     }
@@ -653,8 +657,8 @@ impl Scratch {
                     for &b in &linked {
                         self.counts[status as usize] += 1;
                         let v = v0 + b as u32;
-                        let w = self.nodes.weight[v as usize];
-                        self.csr.edges.push(Edge::with_geo(v, w, dist, geo));
+                        let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
+                        self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo));
                     }
                     self.linked = linked;
                 }
@@ -720,8 +724,8 @@ impl Scratch {
     #[inline]
     fn edge(&mut self, v: u32, dist: f32, status: u8) {
         self.counts[status as usize] += 1;
-        let w = self.nodes.weight[v as usize];
-        self.csr.edges.push(Edge::new(v, w, dist));
+        let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
+        self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo_cost(dist)));
     }
 
     /// Edges of every node in node order: same-level queen neighbours in COLS/ROWS order, then
@@ -755,11 +759,12 @@ impl Scratch {
                     }
                     let status = slots.status[k];
                     self.counts[status as usize] += 1;
-                    let w = self.nodes.weight[v as usize];
+                    let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
                     self.csr.edges.push(if status <= BOUNDED {
-                        Edge::with_geo(v, w, slots.dist[k], slots.geo[k])
+                        Edge::with_ref(v, w, r, slots.dist[k], slots.geo[k])
                     } else {
-                        Edge::new(v, w, far(&transform, (i, j), &transform, self.nodes.cell[v as usize], ctx.is_geo))
+                        let d = far(&transform, (i, j), &transform, self.nodes.cell[v as usize], ctx.is_geo);
+                        Edge::with_ref(v, w, r, d, geo_cost(d))
                     });
                 }
 
@@ -781,8 +786,8 @@ impl Scratch {
                             } else {
                                 far(&transform, (i, j), &upper, self.nodes.cell[v as usize], ctx.is_geo)
                             };
-                            let w = self.nodes.weight[v as usize];
-                            self.csr.edges.push(Edge::new(v, w, dist));
+                            let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
+                            self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo_cost(dist)));
                         }
                     }
                 }
@@ -814,7 +819,8 @@ impl Scratch {
         self.nodes.push_copy(s, (bi, bj + 1), ctx.n_scen());
         for u in 0..self.nodes.len() {
             if u == s {
-                self.csr.edges.push(Edge::new(fake, self.nodes.weight[s], dist));
+                let (w, r) = (self.nodes.weight[s], self.nodes.reference[s]);
+                self.csr.edges.push(Edge::with_ref(fake, w, r, dist, geo_cost(dist)));
             }
             self.csr.close();
         }
@@ -981,14 +987,14 @@ pub mod tests {
                     tally.ulp_more += (ulps > 1) as u64;
                     let adj_cost = (legacy.adj_dist * 100.0).round() as u32;
                     let geo_cost = (legacy.geo_dist * 100.0).round() as u32;
-                    tally.cost_mismatch += (edge.adj_cost != adj_cost || edge.geo_cost != geo_cost) as u64;
+                    tally.cost_mismatch += (edge.adj_cost != adj_cost || edge.ref_cost != geo_cost) as u64;
                     assert_eq!(
                         [edge.adj, edge.dist].map(f32::to_bits),
                         [legacy.adj_dist, legacy.geo_dist].map(f32::to_bits),
                         "{at}, edge {key:?}"
                     );
                     assert_eq!(edge.adj_cost, (legacy.adj_dist * 100.0).round() as u32);
-                    assert_eq!(edge.geo_cost, (legacy.geo_dist * 100.0).round() as u32);
+                    assert_eq!(edge.ref_cost, (legacy.geo_dist * 100.0).round() as u32);
                     ordered.push(key);
                 }
             }

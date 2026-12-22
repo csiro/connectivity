@@ -66,8 +66,10 @@ crossing_cost : float, optional
     >= 1; default 4): a penalty on permitted crossings, so 1 costs as much as intact land
     and 4 four times as much. It is independent of condition, resistance and `max_cost`,
     and may exceed `max_cost`; a coarse cell holding land and crossable NoData costs the
-    mean of their costs. No effect when `crossing_width` is 0; ignored when
-    `nodata_crossing` is None, with a notice when changed.
+    mean of their costs. The intact reference landscape pays the same cost, so water never
+    lowers the score of intact land by itself; it still makes habitat across water count for
+    less. No effect when `crossing_width` is 0; ignored when `nodata_crossing` is None, with
+    a notice when changed.
     Width and cost are both independent of `lambdas`. Their defaults are pragmatic,
     literature-informed choices, not universally calibrated ecological parameters:
     appropriate values depend on the species, spatial resolution, timescale and assessment

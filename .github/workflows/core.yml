@@ -98,10 +98,13 @@ jobs:
         run: |
           sed -i 's|^connectivity-core = .*|connectivity-core = { path = "../crates/connectivity-core" }|' Cargo.toml
           grep -qxF 'connectivity-core = { path = "../crates/connectivity-core" }' Cargo.toml
+      # Temporary: the Tasmania means come from core 0.3.0, whose intact reference path did not pay
+      # the NoData crossing cost. studio.yml still checks them against the published core. When
+      # Studio's pin moves to the next core release, update the means and remove the skip.
       - name: Test Studio
         env:
           CONNECTIVITY_DATA_DIR: ${{ github.workspace }}/python/connectivity/data
-        run: cargo test --release
+        run: cargo test --release -- --skip matches_tasmania_reference_means
       - name: Check Studio used this checkout's core
         run: |
           cargo tree -i connectivity-core -e normal | head -n 1 | tee /dev/stderr \

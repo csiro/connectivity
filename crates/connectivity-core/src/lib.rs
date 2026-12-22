@@ -21,7 +21,8 @@
 //! give, for every reached cell `v`, the condition-adjusted path length `a_v` and the intact
 //! path length `g_v` in kilometres: an edge into `v` of length `d` costs `w_v * d` and `d`,
 //! with `w_v = (1 - max_cost) * t_v + max_cost` for traversal value `t_v` (crossable NoData
-//! costs [`Crossing::cost`] instead; see NoData), rounded to integer units of 10 m for routing. With `q_v` the condition, `A_v` the habitat area weight and
+//! costs [`Crossing::cost`] instead, in both paths; see NoData), rounded to integer units of
+//! 10 m for routing. With `q_v` the condition, `A_v` the habitat area weight and
 //! `p_v` the protected fraction (1 unless [`Config::pa_to_pa`]), connectedness for one lambda
 //! is
 //!
@@ -51,7 +52,11 @@
 //!
 //! In both modes NoData in permitted gaps is crossed at path weight [`Crossing::cost`] per unit
 //! distance, independent of condition, traversal and [`Config::max_cost`], and adds no habitat
-//! area, protected fraction or climate similarity; it facilitates movement only. Outputs without
+//! area, protected fraction or climate similarity; it facilitates movement only. Lakes and rivers
+//! are part of the intact landscape, so the intact path `g_v` crosses them at the same cost as the
+//! adjusted path `a_v`, with only land counted as intact: on fully intact land under unchanged
+//! climate both paths are equal and the score is 1 whatever the cost, while the cost still makes
+//! habitat across water count for less, in the numerator and denominator alike. Outputs without
 //! NoData are bit-identical to `None`. A strict mode with a width of 0 crosses no gap, so its cost
 //! has no effect, but it is not `None`: coarse cells are still split into pieces linked only where
 //! their base cells touch, so coarse levels never link land across NoData. See [`Crossing`] for
@@ -260,7 +265,8 @@ impl CrossingMode {
 /// Path weights: an overview cell, or a part of one, holding land and crossable NoData has the
 /// mean of their weights over its cells with a weight: crossable cells at `cost`, land at
 /// `(1 - max_cost) * t + max_cost` for its mean traversal value `t`, as the overviews average
-/// traversal values.
+/// traversal values. Its weight in the intact reference path is the same mean with land at 1, so
+/// crossable NoData costs `cost` in both paths and only the land's condition separates them.
 ///
 /// BERI: a coarse cell's climate is the mean of its land (finite condition) cells' bands, as for
 /// each part of a cell holding several, so land that cannot be reached never changes a score.
@@ -283,7 +289,8 @@ pub struct Crossing {
     pub width: f32,
     /// Path weight of crossable NoData per unit distance, finite and `>= 1`: 1 costs as much as
     /// intact land (traversal value 1), 4 four times as much. It is independent of condition,
-    /// traversal values and [`Config::max_cost`], and may exceed `max_cost`.
+    /// traversal values and [`Config::max_cost`], and may exceed `max_cost`. The intact reference
+    /// path pays it too, so it never lowers the score of intact land by itself.
     pub cost: f32,
 }
 

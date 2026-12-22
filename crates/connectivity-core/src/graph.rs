@@ -20,6 +20,7 @@ pub struct Nodes {
     pub cond: Vec<f32>,        // condition
     pub trav: Vec<f32>,        // traversal value (condition when no traversal raster)
     pub weight: Vec<f32>,      // path weight w = (1 - max_cost) * trav + max_cost, or crossing::mixed_weight
+    pub reference: Vec<f32>,   // intact reference path weight: 1, or crossing::reference_weight
     pub count: Vec<f32>,       // cell count or area weight times the fraction
     pub pa: Vec<f32>,          // protected fraction (1.0 when pa_to_pa is off)
     pub rim: Vec<bool>,        // geometric outer-edge flag (circular windows)
@@ -38,6 +39,7 @@ impl Nodes {
         self.cond.clear();
         self.trav.clear();
         self.weight.clear();
+        self.reference.clear();
         self.count.clear();
         self.pa.clear();
         self.rim.clear();
@@ -52,6 +54,7 @@ impl Nodes {
         self.cond.push(self.cond[u]);
         self.trav.push(self.trav[u]);
         self.weight.push(self.weight[u]);
+        self.reference.push(self.reference[u]);
         self.count.push(self.count[u]);
         self.pa.push(self.pa[u]);
         self.rim.push(self.rim[u]);
@@ -67,6 +70,7 @@ impl Nodes {
                 + self.cond.capacity()
                 + self.trav.capacity()
                 + self.weight.capacity()
+                + self.reference.capacity()
                 + self.count.capacity()
                 + self.pa.capacity()
                 + self.sims.capacity())
@@ -79,19 +83,20 @@ impl Nodes {
 pub struct Edge {
     pub to: u32,
     pub adj_cost: u32, // (adj * 100).round()
-    pub geo_cost: u32, // (dist * 100).round()
+    pub ref_cost: u32, // intact reference cost: (r * dist * 100).round(), geo_cost(dist) when r = 1
     pub adj: f32,      // w * dist, with w of the target node
     pub dist: f32,     // distance in kilometres
 }
 
 impl Edge {
+    /// An edge into a node of path weight `w` whose intact reference weight is 1.
+    #[cfg(test)]
     #[inline]
     pub fn new(to: u32, w: f32, dist: f32) -> Self {
         Self::with_geo(to, w, dist, geo_cost(dist))
     }
 
-    /// `new` with the intact cost `geo_cost(dist)` already known, as for every edge of a distance
-    /// table slot.
+    /// `new` with `geo_cost(dist)` already known, as for every edge of a distance table slot.
     #[inline]
     pub fn with_geo(to: u32, w: f32, dist: f32, geo_cost: u32) -> Self {
         debug_assert_eq!(geo_cost, self::geo_cost(dist));
@@ -100,10 +105,22 @@ impl Edge {
             to,
             // Integer costs exactly as the legacy adjacency: 2-digit precision, saturating casts
             adj_cost: (adj * 100.0).round() as u32,
-            geo_cost,
+            ref_cost: geo_cost,
             adj,
             dist,
         }
+    }
+
+    /// `with_geo` into a node of intact reference weight `r` (`Nodes::reference`): crossable
+    /// NoData costs as much in the reference path as in the adjusted one. A weight of exactly 1
+    /// keeps `geo_cost`, so edges into land are as without a crossing mode, bit for bit.
+    #[inline]
+    pub fn with_ref(to: u32, w: f32, r: f32, dist: f32, geo_cost: u32) -> Self {
+        let mut edge = Self::with_geo(to, w, dist, geo_cost);
+        if r != 1.0 {
+            edge.ref_cost = ((r * dist) * 100.0).round() as u32;
+        }
+        edge
     }
 }
 

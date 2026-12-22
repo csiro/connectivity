@@ -1,6 +1,6 @@
 [package]
 name = "rust_conn"
-version = "3.0.0"
+version = "3.0.1-dev0"
 edition = "2021"
 license = "MIT"
 # Released as the eco-connectivity Python wheels; only connectivity-core goes to crates.io
@@ -14,7 +14,7 @@ name = "rust_conn"
 crate-type = ["cdylib"]
 
 [dependencies]
-connectivity-core = { path = "../crates/connectivity-core", version = "0.3.0" }
+connectivity-core = { path = "../crates/connectivity-core", version = "0.3.1-dev0" }
 pyo3 = {version = "0.30", default-features = false, features = ["macros", "abi3-py310"]}
 pyo3-built = "0.5"
 numpy = "0.30"

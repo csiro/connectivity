@@ -66,6 +66,23 @@ pub fn mixed_weight(t: f32, cross: f32, factor: f32, cost: f32) -> f32 {
     }
 }
 
+/// Intact reference path weight of the same node: `mixed_weight` with its land intact (weight 1)
+/// and its crossable NoData still at `cost`, since lakes and rivers are part of the intact
+/// landscape. Exactly 1 for a node without crossable NoData (share 0 or NaN), so the reference
+/// path then costs its distance, as without a crossing mode.
+#[inline(always)]
+pub fn reference_weight(cross: f32, cost: f32) -> f32 {
+    if cross > 0.0 {
+        if cross >= 1.0 {
+            cost
+        } else {
+            (1.0 - cross) + cross * cost
+        }
+    } else {
+        1.0
+    }
+}
+
 /// Running sums of one part, accumulated in f32 in row-major order as `overview` does, so a part
 /// gets the values the overviews would give its cell if it held only that part.
 #[derive(Clone, Default)]

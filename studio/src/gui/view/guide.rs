@@ -321,7 +321,10 @@ fn crossing(ui: &mut egui::Ui) {
                     "The width, in kilometres, is a hard limit; 0 crosses no gap, for NoData that \
                      marks areas that should not be traversed. The cost is relative to intact \
                      land: 1 costs as much, 4 four times as much. It is independent of the \
-                     maximum traversal cost and resistance, and may exceed them.",
+                     maximum traversal cost and resistance, and may exceed them. The intact \
+                     landscape a score is measured against pays the same cost, so water never \
+                     lowers the score of intact land by itself; habitat across water still \
+                     counts for less.",
                 );
                 paragraph(
                     ui,
