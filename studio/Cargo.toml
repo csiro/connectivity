@@ -1,6 +1,6 @@
 [package]
 name = "eco-connectivity-studio"
-version = "0.2.0"
+version = "0.2.1-dev0"
 edition = "2024"
 rust-version = "1.90"
 description = "Connected Habitat, PARC-connectedness and BERI for GeoTIFF rasters"
