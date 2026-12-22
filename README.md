@@ -12,6 +12,20 @@
 
 This repository implements an efficient multi-resolution least-cost algorithm for calculating connectivity-based biodiversity indicators, including **Connected Habitat** (connectivity-adjusted condition), the **Protected Area Connectedness Index (PARC-connectedness)**, and the **Bioclimatic Ecosystem Resilience Index (BERI)**. It combines habitat condition, least-cost paths and dispersal kernels to estimate how much surrounding habitat is accessible across dispersal scales. The algorithm retains fine spatial resolution near each focal cell and progressively coarsens with distance, enabling analysis of large landscapes. PARC-connectedness incorporates protected-area coverage, while BERI uses current and future climate-related compositional similarity to assess ecosystem resilience under climate change. The software is built around a shared Rust numerical engine, [`connectivity-core`](crates/connectivity-core/), with R and Python packages for spatial data processing and analysis, and a desktop application, Eco-Connectivity Studio, for running the indicators without code. See [Valavi et al. (2026)](https://doi.org/10.32942/X2S68V) for the full method.
 
+> [!WARNING]
+> **Numerical correction: NoData crossing cost**
+>
+> The affected versions omitted the NoData crossing cost from paths through the intact reference landscape. This can underestimate Connected Habitat, PARC-connectedness and BERI wherever the search window reaches NoData gaps narrow enough to cross. **The default settings are affected.**
+>
+> | Package | Affected | Corrected in |
+> |---|---|---|
+> | Python, [`eco-connectivity`](python/README.md) | 3.0.0 | 3.1.0 |
+> | R, [`connectivity`](r/connectivity/README.md) | 0.2.0 | 0.3.0 |
+> | Rust engine, [`connectivity-core`](crates/connectivity-core/README.md) | 0.3.0 | 0.4.0 |
+> | [Eco-Connectivity Studio](studio/README.md) | 0.2.0 | 0.3.0 |
+>
+> **Reassess potentially affected results with a corrected version.**
+
 ## Packages
 
 Each package has its own installation instructions, documentation and changelog:
