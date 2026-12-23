@@ -347,13 +347,11 @@ habitat_resistance <- connectedness(
 )
 ```
 
-The edge weight becomes `1 + (max_cost - 1) * resistance`, so resistance 0 costs
-1, as intact land does, and resistance 1 costs `max_cost`. Infinite resistance
-costs as much as 1, and so do finite values above 1, with a warning since they
-may mean a missing `resistance_scale`; negative values raise an error. Missing
-resistance at valid
-condition cells falls back to condition with a warning, so the analysis domain
-never changes silently. The same arguments are available in `beri()`.
+The edge weight is `1 + (max_cost - 1) * resistance`. Resistance 0 costs as much as
+intact land. Both 1 and positive infinity allow passage at `max_cost`. Finite values
+above 1 are capped with a warning. Negative values, including negative infinity,
+raise an error. On valid habitat, NaN and declared NoData (even an infinite sentinel)
+use condition with a warning. The same rules apply to `beri()`.
 
 ### PARC-connectedness
 

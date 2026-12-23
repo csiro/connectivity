@@ -266,14 +266,14 @@ connd = connectedness(
 )
 ```
 
-The edge weight becomes `w = 1 + (max_cost - 1) * resistance`, so `resistance = 0` costs as much as
-intact land (`w = 1`) and `resistance = 1` is the most costly (`w = max_cost`). Infinite resistance
-costs as much as 1, and so do finite values above 1, with a warning since they may mean a missing
-`resistance_scale`; negative values raise an error. When `resistance_file`
-is omitted, condition is used for traversal as before, and the output is unchanged. Cells valid in
-condition but missing a resistance value fall back to condition for traversal and raise a warning,
-so the analysis domain is never changed silently. The same `resistance_file` / `resistance_scale`
-arguments are available on `beri()`.
+The edge weight is `1 + (max_cost - 1) * resistance`. Resistance 0 costs as much as
+intact land. Both 1 and positive infinity allow passage at `max_cost`. Finite values
+above 1 are capped with a warning. Negative values, including negative infinity,
+raise an error. On valid habitat, NaN and declared NoData (even an infinite sentinel)
+use condition with a warning. The same rules apply to `beri()`.
+
+Use finite positive divisors for `scale` and `resistance_scale`. `None`, 0 and 1 leave
+values unchanged. Condition cells containing NaN are excluded even without a NoData tag.
 
 ### PARC-Connectedness
 To compute PARC-connectedness, provide both:

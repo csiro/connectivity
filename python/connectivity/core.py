@@ -135,7 +135,7 @@ def connectedness(
         only: `pa_file` and `resistance_file` must have one band whatever `band` is, so write
         the layer to use to a single-band raster first.
     scale : float or tuple, optional
-        Scaling factor(s) applied to the condition and PA rasters.
+        Finite positive divisors for the condition and PA rasters.
         - If a single float is provided, it is applied only to the condition raster.
         - If a tuple of two values is provided, the first value scales the condition raster
         and the second value scales the PA raster.
@@ -168,13 +168,12 @@ def connectedness(
         cross). When provided it is decoupled from condition and used *only* for path traversal:
         the weight becomes `w = 1 + (max_cost - 1) * resistance`. Condition still
         drives all indicator values (habitat area and the value multiplier). If ``None``
-        (default), the condition raster is used for traversal too. Cells valid in condition but
-        missing in resistance fall back to condition for traversal and emit a warning (no cell
-        is dropped). Infinite resistance costs as much as 1, the highest; so do finite values
-        above 1, with a warning, and negative values are an error.
+        (default), the condition raster is used for traversal too.
+        On valid habitat, NaN and declared NoData use condition with a warning. Positive
+        infinity allows passage at `max_cost`. Finite values above 1 are capped at 1 with
+        a warning. Negative values raise an error.
     resistance_scale : float, optional
-        Scaling factor applied to the resistance raster (divides it, like ``scale`` for
-        condition) so its values land in [0, 1]. If ``None``, 0, or 1, it is used unchanged.
+        Finite positive divisor for resistance. None, 0 and 1 leave it unchanged.
     lambdas : list of float, optional
         The bandwidth values for the connectivity kernels. Controls the distance over 
         which the condition is used in the connectivity as a measure of organism 
@@ -490,8 +489,7 @@ def beri(
         only: `resistance_file` must have one band whatever `band` is, and `current_file` and
         `future_files` keep all their bands, which are environmental variables.
     scale : float, optional
-        Scaling factor for condition raster. If None, 0, or 1, condition raster is used unchanged;
-        otherwise it is divided by scale.
+        Finite positive divisor for the condition raster. None, 0 and 1 leave it unchanged.
     current_file : str
         Required. Path to the current compositional turnover layer (e.g., dissimilarity surface
         under current climate), with one band or more.
@@ -503,12 +501,11 @@ def beri(
         cross). When provided it is decoupled from condition and used *only* for path traversal:
         the weight becomes `w = 1 + (max_cost - 1) * resistance`. Condition still
         drives all indicator values. If ``None`` (default), condition is used for traversal too.
-        Cells valid in condition but missing in resistance fall back to condition for traversal
-        and emit a warning (no cell is dropped). Infinite resistance costs as much as 1, the
-        highest; so do finite values above 1, with a warning, and negative values are an error.
+        On valid habitat, NaN and declared NoData use condition with a warning. Positive
+        infinity allows passage at `max_cost`. Finite values above 1 are capped at 1 with
+        a warning. Negative values raise an error.
     resistance_scale : float, optional
-        Scaling factor applied to the resistance raster (divides it, like ``scale``) so its
-        values land in [0, 1]. If ``None``, 0, or 1, it is used unchanged.
+        Finite positive divisor for resistance. None, 0 and 1 leave it unchanged.
     lambdas : list of float, optional
         The bandwidth values for the connectivity kernels. Controls the distance over 
         which the condition is used in the connectivity as a measure of organism 

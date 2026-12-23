@@ -148,7 +148,10 @@ pub fn run_with_progress(spec: &RunSpec, progress: impl FnMut(Progress)) -> Resu
 }
 
 /// As [`run_with_progress`], returning resistance warnings for display in the window.
-pub fn run_with_warnings(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> Result<Vec<String>> {
+pub fn run_with_warnings(
+    spec: &RunSpec,
+    mut progress: impl FnMut(Progress),
+) -> Result<Vec<String>> {
     spec.validate()?;
     let mut sources = Sources::open(spec, &mut progress)?;
     let grid = sources.grid.clone();
@@ -348,7 +351,9 @@ fn compute(
             || (!pa_to_pa && !in_core(index))
     });
     let empty = mask.slice(inner).iter().all(|v| *v);
-    if empty && (sources.resistance.is_none() || !condition.slice(inner).iter().any(|v| v.is_finite())) {
+    if empty
+        && (sources.resistance.is_none() || !condition.slice(inner).iter().any(|v| v.is_finite()))
+    {
         return Ok(None);
     }
 

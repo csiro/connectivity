@@ -44,11 +44,11 @@
 #' @param option Habitat output: 1 returns connectedness, 2 multiplies by
 #'   condition, and 3 (default) takes the square root of that product.
 #' @param resistance_file Optional single-layer resistance raster or filename.
-#'   After scaling, 0 is free passage and 1 the highest path cost. Infinite
-#'   resistance costs as much as 1; so do finite values above 1, with a warning,
-#'   and negative values are an error. Missing resistance at valid condition
-#'   cells falls back to condition and raises a warning. Resistance does not
-#'   alter habitat values or the domain.
+#'   After scaling, 0 costs as much as intact land. Both 1 and positive
+#'   infinity allow passage at `max_cost`. Finite values above 1 are capped
+#'   with a warning. Negative values raise an error. On valid habitat,
+#'   missing resistance (including declared NoData) uses condition with
+#'   a warning. Resistance affects movement costs only.
 #' @param resistance_scale Optional divisor applied only to resistance values.
 #' @param lambdas Positive dispersal bandwidths in kilometres. Scores are
 #'   averaged across bandwidths.

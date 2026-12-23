@@ -165,10 +165,10 @@ fn inputs(ui: &mut egui::Ui) {
             entry(ui, "Resistance raster", |ui| {
                 paragraph(
                     ui,
-                    "Optional. Values from 0 (no extra cost) to 1 (the most costly), used for \
-                     movement cost only; condition still sets the habitat value. A resistance of \
-                     1 is the maximum traversal cost, not a barrier. Cells without resistance \
-                     use condition.",
+                    "Optional. Resistance affects movement only. Zero costs as much as intact \
+                     land. Both 1 and positive infinity allow passage at the maximum traversal \
+                     cost. Finite values above 1 are capped with a warning. Negative values \
+                     stop the run. NaN and declared NoData use habitat condition with a warning.",
                 );
             });
             entry(ui, "Protected areas", |ui| {

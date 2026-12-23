@@ -63,11 +63,11 @@ climate. \code{NULL} or an empty list computes the current-climate index only.
 Missing climate bands give the cell a similarity of zero.}
 
 \item{resistance_file}{Optional single-layer resistance raster or filename.
-After scaling, 0 is free passage and 1 the highest path cost. Infinite
-resistance costs as much as 1; so do finite values above 1, with a warning,
-and negative values are an error. Missing resistance at valid condition
-cells falls back to condition and raises a warning. Resistance does not
-alter habitat values or the domain.}
+After scaling, 0 costs as much as intact land. Both 1 and positive
+infinity allow passage at \code{max_cost}. Finite values above 1 are capped
+with a warning. Negative values raise an error. On valid habitat,
+missing resistance (including declared NoData) uses condition with
+a warning. Resistance affects movement costs only.}
 
 \item{resistance_scale}{Optional divisor applied only to resistance values.}
 

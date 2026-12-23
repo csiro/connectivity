@@ -10,6 +10,7 @@ These come from `connectivity-core`, change results slightly with any settings, 
 
 ## Fixed
 
+* Resistance now follows Python and R. Positive infinity costs as much as 1, finite values above 1 are capped with a warning, and negative values stop the run. NaN and declared NoData still use habitat condition. The window and command line report affected cells once per run.
 * Under a NoData crossing mode, the intact landscape that scores are measured against now crosses NoData at the crossing cost, as the condition-adjusted landscape does, instead of at no extra cost (from `connectivity-core`). Lakes and rivers are part of the intact landscape, so they no longer lower scores by themselves: fully intact land under unchanged climate now scores 1 whatever the crossing cost. Results change wherever permitted crossings are reached; runs with **None (legacy)**, a widest gap of 0, or no NoData within the widest gap of land are unchanged.
 
 # Eco-Connectivity Studio 0.2.0

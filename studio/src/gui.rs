@@ -835,7 +835,11 @@ impl Studio {
                 JobEvent::Done(result) => result,
             };
             match result {
-                Ok(Finished { output, log, mut warnings }) => {
+                Ok(Finished {
+                    output,
+                    log,
+                    mut warnings,
+                }) => {
                     let mut done = format!("Completed · {}", output.display());
                     match log {
                         Some(Err(error)) => warnings.push(format!("Run log not saved: {error}")),
@@ -845,7 +849,10 @@ impl Studio {
                     if warnings.is_empty() {
                         self.set_status(Tone::Success, done);
                     } else {
-                        self.set_status(Tone::Warning, format!("{done} · {}", warnings.join(" · ")));
+                        self.set_status(
+                            Tone::Warning,
+                            format!("{done} · {}", warnings.join(" · ")),
+                        );
                     }
                 }
                 Err(error) => self.set_status(Tone::Error, format!("Analysis failed: {error}")),

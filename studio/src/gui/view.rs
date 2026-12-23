@@ -1397,7 +1397,7 @@ impl Studio {
                 }
                 note(
                     ui,
-                    "For example, 100 for percentages or 255 for 8-bit rasters. Habitat and protected-area values outside [0, 1] after scaling stop the run; resistance is clamped to it.",
+                    "Use 100 for percentages or 255 for 8-bit rasters. After scaling, habitat and protected areas must be in [0, 1]. Negative resistance stops the run. Values above 1 cost as much as 1.",
                     p.muted,
                 );
             },

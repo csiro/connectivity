@@ -53,12 +53,14 @@ of 2.x, with these corrections.
 - Condition and protected-area values outside [0, 1], once divided by `scale`, raise an error.
   Before they were used as they were, which gave scores without meaning. Rounding of up to a
   millionth beyond the range is accepted.
-- Negative resistance raises an error, and finite resistance above 1 a warning; it still costs as
-  much as 1. Infinite resistance remains the highest without a warning.
+- Negative resistance raises an error. Finite resistance above 1 is capped with a warning.
+  Positive infinity costs as much as 1 unless declared NoData.
+- Negative and non-finite scaling factors raise an error. `None`, 0 and 1 still skip scaling.
 - `lat_correction` must be True or False.
 
 ## Bug fixes
 
+- Whole-raster runs now mask untagged NaNs in condition just as polygon and tiled runs do.
 - Under a NoData crossing mode, the intact landscape that `connectedness()` and
   `beri()` measure against now crosses NoData at `crossing_cost`, as the
   condition-adjusted landscape does, instead of at no extra cost. Lakes and

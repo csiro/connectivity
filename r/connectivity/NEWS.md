@@ -60,9 +60,8 @@ handling of 0.1.0, with these corrections.
 
 * Condition and protected-area values up to a millionth outside `[0, 1]`, once
   scaled, are taken as rounding instead of raising an error, as in Python.
-* Negative resistance raises an error, and finite resistance above 1 a warning;
-  it still costs as much as 1. Infinite resistance remains the highest without a
-  warning.
+* Negative resistance raises an error. Finite resistance above 1 is capped with
+  a warning. Positive infinity costs as much as 1 unless declared NoData.
 
 ## Bug fixes
 
