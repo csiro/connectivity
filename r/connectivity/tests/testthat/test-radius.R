@@ -81,7 +81,7 @@ test_that("radius and correction settings are checked with Python's messages", {
                    "levels = \"auto\" uses levels up to 8 for a radius of 20 km")
     expect_no_message(chosen <- run_outer(fixture$condition, levels = c(2, 4, 8), radius_km = 20))
     expect_identical(values_of(auto), values_of(chosen))
-    expect_message(run_outer(fixture$condition, levels = 1, radius_km = 20),
+    expect_message(run_outer(raster_fixture(45L, 45L)$condition, levels = 1, radius_km = 20),
                    "radius_km = 20 adds about 1,257 cells of level 1 per focal cell, which is slow")
 })
 
@@ -104,4 +104,97 @@ test_that("levels = \"auto\" is the shortest hierarchy that reaches the radius",
             }
         }
     }
+})
+
+# `values` on a longitude/latitude grid of `dx` x `dy` degree cells from its
+# north-west corner
+cells_raster <- function(values, west, north, dx, dy = dx) {
+    raster <- terra::rast(nrows = nrow(values), ncols = ncol(values), xmin = west,
+                          xmax = west + ncol(values) * dx, ymin = north - nrow(values) * dy,
+                          ymax = north, crs = "EPSG:4326")
+    terra::values(raster) <- as.vector(t(values))
+    return(raster)
+}
+
+# A polygon over some rows and columns, just inside their edges
+cell_box <- function(raster, rows, cols) {
+    r <- terra::res(raster) * 0.4
+    x <- terra::xFromCol(raster, range(cols)) + c(-1, 1) * r[1]
+    y <- terra::yFromRow(raster, rev(range(rows))) + c(-1, 1) * r[2]
+    return(terra::as.polygons(terra::ext(c(x, y)), crs = terra::crs(raster)))
+}
+
+# The part of `whole` that `polygon` touches
+expect_part <- function(tile, whole, polygon) {
+    part <- terra::mask(terra::crop(whole, terra::ext(tile), snap = "near"), polygon, touches = TRUE)
+    return(expect_identical(values_of(tile), values_of(part)))
+}
+
+test_that("the limit of 85 degrees is one of the focal cells", {
+    # Row 41 is centred at 85 degrees
+    pattern <- matrix((seq_len(90 * 120) * 7) %% 10, 90, 120)
+    condition <- cells_raster(0.1 + 0.09 * pattern, 20, 85.405, 0.01)
+    everywhere <- terra::init(condition, 0.05)
+    south <- cells_raster(ifelse(row(pattern) > 40, 0.05, 0), 20, 85.405, 0.01)
+    inside <- cell_box(condition, 41:60, 40:70)
+    beyond <- cell_box(condition, 40:60, 40:70)
+    run <- function(...) return(run_outer(condition, lat_correction = TRUE, option = 1, ...))
+    message <- "lat_correction supports focal cells up to 85 degrees latitude"
+    expect_true(all(is.finite(values_of(run(polygon_mask = inside)))))
+    expect_error(run(polygon_mask = beyond), message)
+    expect_error(run(), message)
+    for (gated in c(FALSE, TRUE)) {
+        expect_part(run(pa_file = south, pa_to_pa = gated, polygon_mask = inside),
+                    run(pa_file = south, pa_to_pa = gated), inside)
+    }
+    # Protected cells beyond the limit are destinations, not focal cells
+    expect_identical(values_of(run(pa_file = everywhere, pa_to_pa = TRUE, polygon_mask = inside)),
+                     values_of(run(pa_file = everywhere, polygon_mask = inside)))
+    expect_error(run(pa_file = everywhere, polygon_mask = beyond), message)
+})
+
+test_that("levels follow the width of cells on rectangular geographic grids", {
+    # Cells twice as many degrees wide as high, up to 1.29 times as wide in km at 50 degrees
+    raster <- cells_raster(matrix(0.1 + 0.09 * ((seq_len(160 * 120) * 7) %% 10), 160, 120),
+                           10, 66, 0.2, 0.1)
+    radius <- 3 * 0.2 * .DEGREE_KM * cos(50 * pi / 180) * 2 * 0.999
+    run <- function(levels, polygon = NULL) {
+        return(run_outer(raster, levels = levels, radius_km = radius, lat_correction = TRUE,
+                         option = 1, polygon_mask = polygon))
+    }
+    expect_message(whole <- run("auto"), "uses levels up to 2 for")
+    expect_identical(values_of(run(2)), values_of(whole))
+    north <- cell_box(raster, 1:30, 21:60)
+    expect_message(tile <- run("auto", north), "uses levels up to 2 for")
+    expect_part(tile, whole, north)
+    # Level 4 has cells within the radius of the northern rows only
+    expect_true(all(is.finite(values_of(run(c(2, 4), north)))))
+    for (polygon in list(NULL, cell_box(raster, 131:160, 21:60))) {
+        expect_error(run(c(2, 4), polygon), "leaves level 4 without cells, since the window of level 2")
+    }
+})
+
+test_that("automatic levels stop at the raster, and a radius reaches beyond a cell", {
+    condition <- raster_fixture()$condition
+    for (radius in c(500, 1e6, 1e300)) {
+        expect_message(auto <- run_outer(condition, levels = "auto", radius_km = radius),
+                       "uses levels up to 8 for")
+    }
+    longer <- run_outer(condition, levels = c(2, 4, 8, 16, 32), radius_km = 500)
+    expect_identical(values_of(auto), values_of(longer))
+    for (levels in list("auto", 1)) {
+        expect_error(run_outer(condition, levels = levels, radius_km = 0.5),
+                     "^radius_km = 0.5 does not reach beyond the focal cell: use a radius above 0.5 km$")
+    }
+    for (value in list("FALSE", 1, NULL, NA)) {
+        expect_error(run_outer(condition, lat_correction = value), "lat_correction must be TRUE or FALSE")
+    }
+})
+
+test_that("a run whose reach needs much memory says so", {
+    settings <- list(levels = c(1, 2), window_size = 3, n_threads = 2)
+    expect_no_message(.memory_notice(c(1000, 1000), c(5, 5), settings))
+    # Level 1: 7 x 7 cells; level 2: 2001 x 3001; 430 bytes each on two threads
+    expect_message(.memory_notice(c(6000, 8000), c(1000, 1500), settings),
+                   "about 10 GB of memory: 5.3 GB for the 6,000 x 8,000 cells.* 5.2 GB for the graphs of 2 threads")
 })

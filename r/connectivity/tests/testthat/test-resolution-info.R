@@ -27,7 +27,7 @@ test_that("geographic reach uses the raster centre latitude", {
     output <- capture.output(plan <- resolution_info(grid, levels = c(1, 4)))
     # East-west cells are twice as wide in degrees but equal in km at 60 S.
     expect_equal(plan$reach, c(1, 4))
-    expect_equal(plan$reach_km, c(55.66, 222.64))
+    expect_equal(plan$reach_km, c(0.5, 2) * 6371 * pi / 180)
     expect_equal(attr(plan, "unit"), "degrees")
     expect_match(paste(output, collapse = "\n"), "centre latitude -60.000", fixed = TRUE)
 })
@@ -111,6 +111,11 @@ test_that("a radius or a corrected window shows each level's band as in Python",
     expect_error(resolution_info(grid, radius_km = 140), "needs lat_correction = TRUE")
     expect_error(resolution_info(grid, radius_km = 0), "radius_km must be")
     expect_error(resolution_info(grid, levels = "auto"), "needs radius_km")
+    # Settings that a run refuses, and automatic levels no longer than the raster needs
+    expect_error(resolution_info(grid, radius_km = 0.4, lat_correction = TRUE),
+                 "^radius_km = 0.4 does not reach beyond the focal cell")
+    capture.output(auto <- resolution_info(grid, levels = "auto", radius_km = 1e6, lat_correction = TRUE))
+    expect_equal(auto$level, 2^(0:8))
 })
 
 test_that("invalid planning arguments fail with useful errors", {

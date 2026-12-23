@@ -224,7 +224,7 @@ impl Fixture {
         let window_size = rng.pick(&[1, 3, 3, 5]);
         let outer_window = window_size + 2 * rng.below(3) as i32;
 
-        // Coarse value sets make tied and zero-cost edges common
+        // Coarse value sets make tied paths common
         let coarse = rng.chance(0.4);
         let nan_rate = rng.pick(&[0.0, 0.05, 0.2]);
         let value = |rng: &mut Rng| -> f32 {
@@ -278,7 +278,7 @@ impl Fixture {
             1 => vec![2.0],
             _ => vec![2.0, 20.0, 50.0],
         };
-        let max_cost = rng.pick(&[0.0, 1.0, 2.0, 2.0, 20.0]);
+        let max_cost = rng.pick(&[1.0, 1.0, 2.0, 2.0, 20.0]);
         let pa_to_pa = rng.chance(0.3);
 
         Self {
@@ -619,7 +619,7 @@ impl Fixture {
             (res, 0.0, origin, 0.0, -res * rng.pick(&[1.0, 1.0, 2.0]), origin + 5.0e6)
         };
         f.transforms = level_transforms(base, &f.levels, f.offsets);
-        f.max_cost = rng.pick(&[0.0, 1.0, 2.0]);
+        f.max_cost = rng.pick(&[1.0, 1.0, 2.0]);
         f.cond.mapv_inplace(|v| if v.is_nan() { v } else { rng.pick(&[0.5f32, 1.0]) });
         f
     }

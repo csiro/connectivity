@@ -16,14 +16,14 @@ import rust_conn
 
 CELLS = [(0, 1), (3, 5), (6, 8), (12, 13)]
 EXPECTED = {
-    ("circular", False, False): [0.035036724, 0.060928639, 0.057472181, 0.023413222],
-    ("circular", False, True): [0.031013189, 0.051940750, 0.050136760, 0.017623197],
-    ("circular", True, False): [0.287769228, 0.330879152, 0.336351663, 0.270322204],
-    ("circular", True, True): [0.287769228, 0.330879152, 0.336351663, 0.270322204],
-    ("square", False, False): [0.036365397, 0.062699854, 0.057887629, 0.023465034],
-    ("square", False, True): [0.032288730, 0.053552385, 0.050358951, 0.017685590],
-    ("square", True, False): [0.288273066, 0.334522188, 0.339534730, 0.269480884],
-    ("square", True, True): [0.288273066, 0.334522188, 0.339534730, 0.269480884],
+    ("circular", False, False): [0.035048712, 0.060955435, 0.057493471, 0.023422170],
+    ("circular", False, True): [0.031024139, 0.051964313, 0.050155673, 0.017629460],
+    ("circular", True, False): [0.287772715, 0.330885977, 0.336357504, 0.270324707],
+    ("circular", True, True): [0.287772715, 0.330885977, 0.336357504, 0.270324707],
+    ("square", False, False): [0.036377102, 0.062731005, 0.057909112, 0.023474086],
+    ("square", False, True): [0.032299470, 0.053579751, 0.050377980, 0.017691970],
+    ("square", True, False): [0.288276345, 0.334530979, 0.339540899, 0.269483536],
+    ("square", True, True): [0.288276345, 0.334530979, 0.339540899, 0.269483536],
 }
 F32 = np.float32
 
@@ -160,7 +160,7 @@ def test_input_errors(changes, error, message):
     (dict(levels=[1, 4]), "levels must form a continuous power-of-two sequence"),
     (dict(transforms={1: (1000.0, 0.0, 0.0, 0.0, -1000.0, 0.0)}), "Missing level in Affine set."),
     (dict(transforms={2: (2000.0, 0.0, 0.0, 0.0, -2000.0, 0.0)}), "Missing base-level transform (key=1)."),
-    (dict(max_cost=3.0e7), "Path cost overflow; check max_cost and resistance scaling!"),
+    (dict(max_cost=3.0e38), "Path cost overflow; check max_cost and resistance scaling!"),
     (dict(radius_km=-1.0), "radius_km must be a finite number of kilometres > 0, got -1"),
     (dict(radius_km=20.0, is_geo=True),
      "radius_km needs lat_correction on geographic grids, whose cells narrow towards the poles"),

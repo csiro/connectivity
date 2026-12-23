@@ -33,8 +33,9 @@
 >
 > See the
 > [changelog](https://github.com/csiro/connectivity/blob/main/r/connectivity/NEWS.md)
-> for details. This correction is separate from the new `radius_km` and
-> `lat_correction` options, which are off by default.
+> for details. This correction is separate from the numerical corrections of
+> version 0.3.0, which change every result slightly, and from the new `radius_km`
+> and `lat_correction` options, which are off by default.
 
 - [connectivity: multi-resolution landscape connectivity in R](#connectivity-multi-resolution-landscape-connectivity-in-r)
   - [Installation](#installation)
@@ -190,15 +191,15 @@ Distance note: approximate km values use centre latitude -41.550
 
 Candidate internally generated levels:
 Level Width Height   Cells   % base       Resolution         Reach Reach km               Note
-    1   588    516 303.41K 100.000% 0.008333 degrees 0.075 degrees 8.349 km
-    2   294    258  75.85K  25.000%  0.01667 degrees  0.15 degrees  16.7 km
-    4   147    129  18.96K   6.250%  0.03333 degrees   0.3 degrees  33.4 km
-    8    74     65   4.81K   1.585%  0.06667 degrees   0.6 degrees 66.79 km
-   16    37     33   1.22K   0.402%   0.1333 degrees   1.2 degrees 133.6 km
-   32    19     17     323   0.106%   0.2667 degrees   2.4 degrees 267.2 km
-   64    10      9      90   0.030%   0.5333 degrees   4.8 degrees 534.3 km small grid; review
+    1   588    516 303.41K 100.000% 0.008333 degrees 0.075 degrees  8.34 km
+    2   294    258  75.85K  25.000%  0.01667 degrees  0.15 degrees 16.68 km
+    4   147    129  18.96K   6.250%  0.03333 degrees   0.3 degrees 33.36 km
+    8    74     65   4.81K   1.585%  0.06667 degrees   0.6 degrees 66.72 km
+   16    37     33   1.22K   0.402%   0.1333 degrees   1.2 degrees 133.4 km
+   32    19     17     323   0.106%   0.2667 degrees   2.4 degrees 266.9 km
+   64    10      9      90   0.030%   0.5333 degrees   4.8 degrees 533.7 km small grid; review
   128     5      5      25   0.008%    1.067 degrees   9.6 degrees 1.07K km small grid; review
-  256     3      3       9   0.003%    2.133 degrees  19.2 degrees 2.14K km small grid; review
+  256     3      3       9   0.003%    2.133 degrees  19.2 degrees 2.13K km small grid; review
   512     2      2       4   0.001%    4.267 degrees  38.4 degrees 4.27K km small grid; review
 ```
 
@@ -231,12 +232,23 @@ connectedness(
   the poles: without it the east-west reach shrinks with the cosine of the
   latitude, to half at 60 degrees. It widens the outermost window east-west to
   reach as far in kilometres as north-south, with `outer_window` or
-  `radius_km`, for focal cells up to 85 degrees latitude. Finer levels keep
-  their windows, so at higher latitudes coarser cells start at shorter
-  distances east-west.
+  `radius_km`. Finer levels keep their windows, so at higher latitudes coarser
+  cells start at shorter distances east-west.
+* The width of the corrected window follows the focal cell's latitude, so the
+  reach differs with direction where cells narrow quickly: a radius of 300 km
+  reaches 295 to 305 km at 60 degrees latitude, 290 to 310 at 75 and 266 to 328
+  at 85. Focal cells beyond 85 degrees raise an error; that limit bounds the
+  size of the window and is not one of accuracy. For long distances at high
+  latitudes, use a raster in a suitable projection, such as a polar one.
 * `levels = "auto"` uses levels 1, 2, 4, ... up to the first whose window of
-  `window_size` reaches the radius. Levels are never added otherwise: with few
-  levels, a large radius needs many cells and is slow.
+  `window_size` reaches the radius, or spans the raster. They follow from the
+  raster alone, so tiles of one raster use the same levels. Levels are never
+  added otherwise: with few levels, a large radius needs many cells, which is
+  slow, and a message says when it also needs much memory.
+* The levels decide how distant land is aggregated, so a radius that adds a
+  level changes scores in a step: by up to 0.005 in a cell, and 0.0001 on
+  average, for plain connectedness on the bundled Tasmania raster. To compare
+  radii, give the same `levels` to each run.
 
 With these settings, `resolution_info()` shows each level as the coarsest of a
 run: the distances it covers, and about how many of its cells that takes for
@@ -335,9 +347,11 @@ habitat_resistance <- connectedness(
 )
 ```
 
-The edge weight becomes `(1 - max_cost) * (1 - resistance) + max_cost`, so
-resistance 0 costs 1 and resistance 1 costs `max_cost`. Resistance of 1 or
-more, including `Inf`, gives the highest cost. Missing resistance at valid
+The edge weight becomes `1 + (max_cost - 1) * resistance`, so resistance 0 costs
+1, as intact land does, and resistance 1 costs `max_cost`. Infinite resistance
+costs as much as 1, and so do finite values above 1, with a warning since they
+may mean a missing `resistance_scale`; negative values raise an error. Missing
+resistance at valid
 condition cells falls back to condition with a warning, so the analysis domain
 never changes silently. The same arguments are available in `beri()`.
 
@@ -469,15 +483,16 @@ habitat_2km <- connectedness(
     crossing_cost = 2
 )
 
-# Reproduce results of version 0.1.0
+# The NoData handling of version 0.1.0
 habitat_legacy <- connectedness(condition_file = condition_file, nodata_crossing = NULL)
 ```
 
 The default changes results wherever NoData lies near land, an intentional
 change of method after version 0.1.0. On the bundled Tasmania raster (cells
-about 0.69 x 0.93 km), it changes almost every cell of plain connectedness (by
-0.008 on average, up to 0.71); 17% of cells change by more than 0.01, and 89%
-of those lie within 8 cells of NoData or the raster edge.
+about 0.69 x 0.93 km), it changes almost every cell of plain connectedness
+compared with `nodata_crossing = NULL` (by 0.005 on average, up to 0.61); 5% of
+cells change by more than 0.01, and 95% of those lie within 8 cells of NoData or
+the raster edge.
 
 ### Run logs
 

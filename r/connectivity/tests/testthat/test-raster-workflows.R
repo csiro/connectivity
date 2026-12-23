@@ -40,7 +40,7 @@ test_that("resistance fallback preserves condition nodata and warns", {
     expect_python_result(fallback, "option1")
 })
 
-test_that("infinite resistance is impassable, as in Python", {
+test_that("positive infinite resistance has the maximum finite cost, as in Python", {
     fixture <- raster_fixture()
     resistance <- infinite_resistance(fixture)
     run <- function(surface) {
@@ -51,6 +51,39 @@ test_that("infinite resistance is impassable, as in Python", {
     expect_python_result(actual, "resistance_inf")
     expect_warning(capped <- run(terra::clamp(resistance, upper = 1)), "missing resistance")
     expect_identical(terra::values(capped), terra::values(actual))
+})
+
+test_that("resistance on a 1 km pair distinguishes high cost from missing data", {
+    land <- matrix(NA_real_, 4, 4)
+    land[2, 2:3] <- 1
+    condition <- fixture_raster(land)
+    score <- function(value, scale = NULL, nodata = NULL) {
+        surface <- matrix(-2, 4, 4)  # ignored outside habitat
+        surface[2, 2:3] <- c(0, value)
+        resistance <- fixture_raster(surface)
+        if (!is.null(nodata)) {
+            path <- tempfile(fileext = ".tif")
+            on.exit(unlink(path))
+            resistance <- terra::writeRaster(resistance, path, NAflag = nodata, datatype = "FLT4S")
+        }
+        out <- connectedness(condition, option = 1, resistance_file = resistance,
+                             resistance_scale = scale, levels = 1, lambdas = 1, max_cost = 5,
+                             nodata_crossing = NULL, n_threads = 1)
+        return(values_of(out)[6])
+    }
+    expect_no_warning(top <- score(Inf))
+    expect_equal(top, exp(-4), tolerance = 1e-7)
+    expect_identical(top, score(1))
+    expect_equal(score(50, scale = 100), exp(-2), tolerance = 1e-7)
+    expect_warning(high <- score(2), "^1 cell.*resistance above 1")
+    expect_identical(high, top)
+    for (value in c(-0.25, -Inf)) {
+        expect_error(score(value), "resistance_file values must not be negative")
+    }
+    for (sentinel in c(-9999, 999, Inf)) {
+        expect_warning(fallback <- score(sentinel, nodata = sentinel), "^1 cell.*missing resistance")
+        expect_equal(fallback, 1)
+    }
 })
 
 test_that("BERI preserves scenario and band order and current-only results", {
@@ -265,4 +298,38 @@ test_that("empty domains and input validation have predictable results", {
     }
     adjusted <- utils::modifyList(workflow_settings, list(outer_window = 1))
     expect_message(do.call(connectedness, c(list(condition_file = fixture$condition), adjusted)), "increased")
+})
+
+test_that("PARC of a polygon is the whole raster's within it", {
+    fixture <- raster_fixture(93L, 101L)
+    for (gated in c(FALSE, TRUE)) {
+        run <- function(polygon = NULL) {
+            return(do.call(connectedness, c(list(condition_file = fixture$condition, pa_file = fixture$pa,
+                                                 pa_to_pa = gated, polygon_mask = polygon), workflow_settings)))
+        }
+        tile <- run(fixture_polygon())
+        whole <- terra::crop(run(), terra::ext(tile), snap = "near")
+        expect_identical(values_of(tile), values_of(terra::mask(whole, fixture_polygon(), touches = TRUE)))
+    }
+})
+
+test_that("condition, protected-area and resistance values are checked as in Python", {
+    fixture <- raster_fixture()
+    run <- function(condition = fixture$condition, ...) {
+        return(do.call(connectedness, c(list(condition_file = condition, option = 1, ...), workflow_settings)))
+    }
+    top <- terra::ifel(fixture$condition == 1, 1 + 5e-7, fixture$condition)
+    expect_identical(values_of(run(top)), values_of(run()))
+    percent <- fixture$condition * 100
+    message <- " values must be in \\[0, 1\\] once divided by .*, but they range from 10 to 100$"
+    expect_error(run(percent), paste0("^condition_file", message))
+    expect_error(run(pa_file = percent), paste0("^pa_file", message))
+    expect_error(run(fixture$condition - 0.2), "^condition_file values .* range from -0.1 to 0.8$")
+    expect_error(run(resistance_file = fixture$condition - 0.2),
+                 "^resistance_file values must not be negative, but they go down to -0.1")
+    high <- fixture$condition + 0.05
+    expect_warning(actual <- run(resistance_file = high),
+                   "^[0-9]+ cell\\(s\\) have resistance above 1, which costs as much as 1")
+    expect_no_warning(capped <- run(resistance_file = terra::clamp(high, upper = 1)))
+    expect_identical(values_of(actual), values_of(capped))
 })

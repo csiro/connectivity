@@ -24,10 +24,11 @@
 #' @details Dimensions round up after division by each candidate level. Search
 #'   reach is `outer_window * level * max(x_resolution, y_resolution)` using base
 #'   resolutions. It is an approximate planning span, not a dispersal bandwidth.
-#'   Geographic distances use 111.32 km per degree of latitude and its cosine
-#'   adjustment at the raster's centre latitude for longitude. Projected units
-#'   are converted using the CRS conversion factor. Small grids are labelled
-#'   when either dimension is strictly below `min_dimension`.
+#'   Geographic distances are those of the calculation, on a sphere of 6371 km
+#'   radius, with the cosine adjustment for longitude at the raster's centre
+#'   latitude. Projected units are converted using the CRS conversion factor.
+#'   Small grids are labelled when either dimension is strictly below
+#'   `min_dimension`.
 #'
 #'   With `radius_km` or `lat_correction`, each level is shown as the coarsest
 #'   of a run. Its band of the window starts where the finer levels end,
@@ -35,8 +36,9 @@
 #'   `reach_km` and `reach_ew_km`. `band_cells` is about how many cells of the
 #'   level that takes for each focal cell, with a circular window. East-west
 #'   distances and cells are those at the raster's latitude nearest a pole, where
-#'   windows are widest. They are `NA` for levels too coarse for the radius, and
-#'   `note` marks the coarsest level of `levels = "auto"`.
+#'   windows are widest. They are `NA` for levels too coarse for a run over the
+#'   whole raster with that radius, and `note` marks the coarsest level of
+#'   `levels = "auto"`. Settings that such a run refuses are errors here too.
 #' @export
 #' @examples
 #' grid <- terra::rast(nrows = 65, ncols = 129, xmin = 0, xmax = 12900,
@@ -84,7 +86,7 @@ resolution_info <- function(file_path, levels = NULL, min_dimension = 16L,
         if (outer$is_geo) {
             distances$note <- sprintf(paste(
                 "east-west distances and band cells are at %.1f degrees latitude,",
-                "where windows are widest"), acos(outer$least / outer$width) * 180 / pi)
+                "where windows are widest"), outer$latitude)
         }
     }
 
@@ -147,10 +149,14 @@ resolution_info <- function(file_path, levels = NULL, min_dimension = 16L,
     coordinates <- .coordinate_info(raster)
     if (coordinates$is_geo && !lat_correction) stop(.NEEDS_CORRECTION, call. = FALSE)
     km <- .cell_km(raster, coordinates)
-    auto <- if (!is.null(radius_km)) {
-        .auto_levels(radius_km, window_size, max(km$height, km$width))
+    auto <- fits <- NULL
+    if (!is.null(radius_km)) {
+        # As .outer_reach() finds them for a run over the whole raster
+        cell <- max(km$height, km$width)
+        auto <- .auto_levels(radius_km, window_size, cell, .raster_span(raster))
+        fits <- max(.auto_levels(radius_km, window_size, cell))
     }
-    return(c(km, list(is_geo = coordinates$is_geo, auto = auto)))
+    return(c(km, list(is_geo = coordinates$is_geo, auto = auto, fits = fits)))
 }
 
 # `plan` with each level's band of the window as the coarsest of a run.
@@ -168,7 +174,7 @@ resolution_info <- function(file_path, levels = NULL, min_dimension = 16L,
     }
     cells <- .band_cells(level, rows / (level * outer$height), cols / (level * outer$least),
                          window_size)
-    coarse <- !is.null(radius_km) & level > max(outer$auto, 1)
+    coarse <- !is.null(radius_km) & level > max(outer$fits, 1)
     pick <- function(x) return(ifelse(coarse, NA_real_, x))
     note <- plan$note
     if (!is.null(radius_km)) {
@@ -211,7 +217,7 @@ resolution_info <- function(file_path, levels = NULL, min_dimension = 16L,
         if (terra::is.lonlat(raster)) {
             unit <- "degrees"
             latitude <- (terra::ymin(raster) + terra::ymax(raster)) / 2
-            km <- resolution * 111.32 * c(abs(cos(latitude * pi / 180)), 1)
+            km <- resolution * .DEGREE_KM * c(abs(cos(latitude * pi / 180)), 1)
             note <- sprintf("approximate km values use centre latitude %.3f", latitude)
         } else {
             # terra returns WKT2; the final LENGTHUNIT describes projected axes.

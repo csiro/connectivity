@@ -139,7 +139,7 @@ land, and no wider gap at any aggregation level. With cells of about
 0.69 x 0.93 km, only gaps about one cell wide are crossed. These defaults are
 pragmatic choices, not calibrated values: adjust them to the species,
 resolution and purpose of an assessment, set `crossing_width = 0` when NoData
-should never be traversed, or `nodata_crossing = NULL` to reproduce results of
+should never be traversed, or `nodata_crossing = NULL` for the NoData handling of
 version 0.1.0.
 
 ## 4. Connected habitat

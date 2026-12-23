@@ -23,7 +23,7 @@ mod extract;
 ///   effective dispersal distance (e.g. [2.0, 20.0, 200.0]).
 /// * `is_geo` - Whether coordinates are geographic (lat/lon) rather than projected.
 /// * `max_cost` - Relative cost of moving through a fully-degraded cell (traversal value 0).
-///   The path weight is `w = (1.0 - max_cost) * t + max_cost`, where `t` is the traversal
+///   The path weight is `w = 1 + (max_cost - 1) * (1 - t)`, where `t` is the traversal
 ///   value: the `condition` value by default, or the (pre-inverted) `traversal` raster when
 ///   supplied. `t = 1` gives `w = 1` (cheapest), `t = 0` gives `w = max_cost` (costliest).
 /// * `window_size` - Odd local window width used for non-coarsest levels
@@ -40,6 +40,8 @@ mod extract;
 /// * `pa_to_pa` - PARC edition only. When `true`, only nodes on a protected area are
 ///   counted as destinations (weighted by their protected fraction); paths still route through
 ///   the non-PA landscape. An isolated PA scores 0. When `false`, all reachable nodes count.
+/// * `pa_mask` - Optional 2D boolean array for `pa_to_pa`: `false` marks protected cells, in place
+///   of `mask`, so that protected cells around the focal cells count as destinations.
 /// * `n_threads` - Optional number of CPU threads to use. If `None`, all available
 ///   cores are used.
 /// * `nodata_crossing` - `"strict"` (default), `"landmass"`, or `None` for the legacy NoData
@@ -57,9 +59,9 @@ mod extract;
 ///
 /// # Returns
 /// A 2D array of connectivity values for each cell at the native resolution.
-#[pyfunction(signature = (condition, mask, transgrid_list, transforms, levels, lambdas, is_geo, max_cost, window_size, outer_window, offsets, traversal=None, n_threads=None, window_mode="circular", pa_to_pa=false, nodata_crossing=Some("strict"), crossing_width=0.5, crossing_cost=4.0, radius_km=None, lat_correction=false))]
+#[pyfunction(signature = (condition, mask, transgrid_list, transforms, levels, lambdas, is_geo, max_cost, window_size, outer_window, offsets, traversal=None, n_threads=None, window_mode="circular", pa_to_pa=false, nodata_crossing=Some("strict"), crossing_width=0.5, crossing_cost=4.0, radius_km=None, lat_correction=false, pa_mask=None))]
 // Spelled out because PyO3 shows the `Some("strict")` default as `...`
-#[pyo3(text_signature = "(condition, mask, transgrid_list, transforms, levels, lambdas, is_geo, max_cost, window_size, outer_window, offsets, traversal=None, n_threads=None, window_mode='circular', pa_to_pa=False, nodata_crossing='strict', crossing_width=0.5, crossing_cost=4.0, radius_km=None, lat_correction=False)")]
+#[pyo3(text_signature = "(condition, mask, transgrid_list, transforms, levels, lambdas, is_geo, max_cost, window_size, outer_window, offsets, traversal=None, n_threads=None, window_mode='circular', pa_to_pa=False, nodata_crossing='strict', crossing_width=0.5, crossing_cost=4.0, radius_km=None, lat_correction=False, pa_mask=None)")]
 fn connectivity(
     py: Python<'_>,
     condition: &Bound<PyAny>,
@@ -82,6 +84,7 @@ fn connectivity(
     crossing_cost: f32,
     radius_km: Option<f64>,
     lat_correction: bool,
+    pa_mask: Option<Bound<PyAny>>,
 ) -> PyResult<Py<PyArray2<f32>>> {
     // Get the Numpy array
     let cond_array = extract::to_array(condition)
@@ -110,6 +113,10 @@ fn connectivity(
 
     let mask_array = extract::to_mask(mask)
         .map_err(|er| PyRuntimeError::new_err(format!("Reading mask failed: {er}")))?;
+    let pa_mask = pa_mask
+        .map(|obj| extract::to_mask(&obj))
+        .transpose()
+        .map_err(|er| PyRuntimeError::new_err(format!("Reading pa_mask failed: {er}")))?;
 
     // Optional traversal raster (resistance-derived; pre-inverted Python-side). `None` when
     // absent, in which case the graph weight falls back to condition.
@@ -161,6 +168,7 @@ fn connectivity(
         offsets,
         window_mode,
         pa_to_pa,
+        pa_mask: pa_mask.as_ref(),
         crossing,
     };
 

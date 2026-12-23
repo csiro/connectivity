@@ -49,6 +49,7 @@ fn connectivity_matrix_impl(
     offsets: Vec<i32>,
     window_mode: &str,
     pa_to_pa: bool,
+    pa_mask: Vec<i32>,
     nodata_crossing: &str,
     crossing_width: f64,
     crossing_cost: f64,
@@ -67,10 +68,21 @@ fn connectivity_matrix_impl(
     }
     let (rows, cols) = (shape[0] as usize, shape[1] as usize);
     let condition = matrix(&condition, rows, cols)?;
-    if mask.len() != rows * cols {
-        return Err(error("Mask dimensions do not match condition"));
-    }
-    let mask = Array2::from_shape_fn((rows, cols), |(row, col)| mask[row + rows * col] != 0);
+    let flags = |values: Vec<i32>| {
+        if values.len() != rows * cols {
+            return Err(error("Mask dimensions do not match condition"));
+        }
+        Ok(Array2::from_shape_fn((rows, cols), |(row, col)| {
+            values[row + rows * col] != 0
+        }))
+    };
+    let mask = flags(mask)?;
+    // Empty for NULL
+    let pa_mask = if pa_mask.is_empty() {
+        None
+    } else {
+        Some(flags(pa_mask)?)
+    };
     let traversal = if traversal.is_empty() {
         None
     } else {
@@ -153,6 +165,7 @@ fn connectivity_matrix_impl(
         offsets,
         window_mode: WindowMode::parse(window_mode).map_err(error)?,
         pa_to_pa,
+        pa_mask: pa_mask.as_ref(),
         crossing,
     };
     let pool = rayon::ThreadPoolBuilder::new()

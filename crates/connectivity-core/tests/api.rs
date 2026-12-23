@@ -87,12 +87,12 @@ fn multilevel_samples() {
     let t = tile();
     let cells = [(0, 1), (3, 5), (6, 8), (12, 13)];
     for (mode, beri, pa_to_pa, expected) in [
-        (WindowMode::Circular, false, false, [0.035036724, 0.060928639, 0.057472181, 0.023413222]),
-        (WindowMode::Circular, false, true, [0.031013189, 0.051940750, 0.050136760, 0.017623197]),
-        (WindowMode::Circular, true, false, [0.287769228, 0.330879152, 0.336351663, 0.270322204]),
-        (WindowMode::Square, false, false, [0.036365397, 0.062699854, 0.057887629, 0.023465034]),
-        (WindowMode::Square, false, true, [0.032288730, 0.053552385, 0.050358951, 0.017685590]),
-        (WindowMode::Square, true, false, [0.288273066, 0.334522188, 0.339534730, 0.269480884]),
+        (WindowMode::Circular, false, false, [0.035048712, 0.060955435, 0.057493471, 0.023422170]),
+        (WindowMode::Circular, false, true, [0.031024139, 0.051964313, 0.050155673, 0.017629460]),
+        (WindowMode::Circular, true, false, [0.287772715, 0.330885977, 0.336357504, 0.270324707]),
+        (WindowMode::Square, false, false, [0.036377102, 0.062731005, 0.057909112, 0.023474086]),
+        (WindowMode::Square, false, true, [0.032299470, 0.053579751, 0.050377980, 0.017691970]),
+        (WindowMode::Square, true, false, [0.288276345, 0.334530979, 0.339540899, 0.269483536]),
     ] {
         let out = connectivity(&inputs(&t, beri), &config(mode, pa_to_pa)).unwrap();
         for (cell, expected) in cells.iter().zip(expected) {
@@ -266,11 +266,8 @@ fn crossing_cost() {
 
 // Lakes and rivers belong to the intact landscape: on intact land (condition 1) with unchanged
 // climate, connectedness and BERI score 1 whatever the crossing cost, across levels, in both
-// modes, with a crossable channel and a crossable island. The only departure from 1 is the
-// 10 m rounding of the intact path costs, as on land without NoData (about 0.001 here); it weighs
-// more on the long paths of a high cost under BERI's Gaussian kernel, but stays far below the drop
-// of an intact reference that crosses NoData at no extra cost (here 0.15 for BERI and 0.5 for
-// connectedness at cost 4)
+// modes, with a crossable channel and a crossable island. An intact reference that crossed NoData at
+// no extra cost would lower BERI by 0.15 and connectedness by 0.5 here at cost 4
 #[test]
 fn crossing_intact_reference() {
     let (h, w) = (31, 24);
@@ -292,13 +289,14 @@ fn crossing_intact_reference() {
             let out = connectivity(&inputs, &config).unwrap();
             out.iter().filter(|v| v.is_finite()).fold(0.0f32, |m, v| m.max((v - 1.0).abs()))
         };
-        // Rounding alone, on land without NoData
-        let rounding = run(&land, None);
-        assert!(rounding < 2.0e-3, "beri {beri}: {rounding}");
+        // Connectedness is 1 exactly. BERI is within rounding of it: its two scenarios are averaged
+        let tolerance = if beri { 2.0e-7 } else { 0.0 };
+        let off = run(&land, None);
+        assert!(off <= tolerance, "beri {beri}: {off}");
         for mode in [CrossingMode::Strict, CrossingMode::Landmass] {
             for cost in [1.0, 2.0, 4.0, 30.0] {
                 let off = run(&lake, Some(Crossing { mode, width: 3.5, cost }));
-                assert!(off < 2.0e-3, "beri {beri} {mode:?} cost {cost}: {off}");
+                assert!(off <= tolerance, "beri {beri} {mode:?} cost {cost}: {off}");
             }
         }
     }
@@ -562,11 +560,11 @@ fn shape_errors() {
     }
 }
 
-// A path cost beyond u32::MAX on any worker thread comes back as an error
+// A path length beyond f32 on any worker thread comes back as an error
 #[test]
 fn cost_overflow() {
     let t = tile();
-    let config = Config { max_cost: 3.0e7, ..config(WindowMode::Circular, false) };
+    let config = Config { max_cost: 3.0e38, ..config(WindowMode::Circular, false) };
     for threads in [1, 4] {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         let error = pool.install(|| connectivity(&inputs(&t, false), &config)).unwrap_err();

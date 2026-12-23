@@ -140,21 +140,30 @@ pub fn run(spec: &RunSpec) -> Result<()> {
 /// windows reach, and appends each completed row of tiles to the output, so only that row's
 /// values wait in memory. The values match a whole-raster run's, apart from rare cells that
 /// differ in the last bit of their float32 value.
-pub fn run_with_progress(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> Result<()> {
+pub fn run_with_progress(spec: &RunSpec, progress: impl FnMut(Progress)) -> Result<()> {
+    for warning in run_with_warnings(spec, progress)? {
+        eprintln!("Warning: {warning}");
+    }
+    Ok(())
+}
+
+/// As [`run_with_progress`], returning resistance warnings for display in the window.
+pub fn run_with_warnings(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> Result<Vec<String>> {
     spec.validate()?;
     let mut sources = Sources::open(spec, &mut progress)?;
     let grid = sources.grid.clone();
     let pool = ThreadPoolBuilder::new()
         .num_threads(spec.threads.unwrap_or_else(rayon::current_num_threads))
         .build()?;
+    let mut counts = ResistanceCounts::default();
     let Some(tiling) = spec.tiling else {
         let window = Window::full(grid.width, grid.height);
-        let (values, fallback) = compute(spec, &mut sources, &pool, window, window)?
+        let values = compute(spec, &mut sources, &pool, window, window, &mut counts)?
             .context("Habitat raster has no valid cells")?;
-        warn_fallback(fallback);
         let mut output = OutputWriter::create(&spec.output, &grid)?;
         output.write(values.as_slice().expect("standard layout"))?;
-        return output.finish();
+        output.finish()?;
+        return Ok(counts.warnings());
     };
 
     progress(Progress::Planning);
@@ -173,18 +182,17 @@ pub fn run_with_progress(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> 
         memory: memory::check_tiles(spec, &tiles)?,
     });
     let mut output = OutputWriter::create(&spec.output, &grid)?;
-    let (mut done, mut fallback, mut computed) = (0, 0, false);
+    let (mut done, mut computed) = (0, false);
     let context = tiles::context(&grid, max_level, spec.outer_window, spec.crossing);
     // Balanced tile rows span the full width, so each one completes a band of output rows
     for row in tiles.chunk_by(|a, b| a.rows == b.rows) {
         let mut band = Array2::from_elem((row[0].rows.len(), grid.width), f32::NAN);
         for tile in row {
             let read = tile.read_window(&grid, max_level, context);
-            let result = compute(spec, &mut sources, &pool, read, tile.core())
+            let result = compute(spec, &mut sources, &pool, read, tile.core(), &mut counts)
                 .with_context(|| format!("Tile {} of {total}", done + 1))?;
-            if let Some((values, cells)) = result {
+            if let Some(values) = result {
                 band.slice_mut(s![.., tile.cols.clone()]).assign(&values);
-                fallback += cells;
                 computed = true;
             }
             done += 1;
@@ -195,8 +203,8 @@ pub fn run_with_progress(spec: &RunSpec, mut progress: impl FnMut(Progress)) -> 
     if !computed {
         bail!("Habitat raster has no valid cells");
     }
-    warn_fallback(fallback);
-    output.finish()
+    output.finish()?;
+    Ok(counts.warnings())
 }
 
 /// The run's inputs, open and checked against the habitat grid.
@@ -283,15 +291,15 @@ impl Sources {
 }
 
 /// Values of the `core` cells, computed from inputs read over `read`, which contains `core`
-/// and gives its cells their context, and the number of core cells that fell back to habitat
-/// condition for traversal; `None` when no core cell is analysed.
+/// and gives its cells their context. Count resistance warnings only in the core.
 fn compute(
     spec: &RunSpec,
     sources: &mut Sources,
     pool: &ThreadPool,
     read: Window,
     core: Window,
-) -> Result<Option<(Array2<f32>, usize)>> {
+    counts: &mut ResistanceCounts,
+) -> Result<Option<Array2<f32>>> {
     let mut condition = sources.habitat.read(read, spec.habitat_scale)?;
     for &value in condition.iter().filter(|v| v.is_finite()) {
         ensure!(
@@ -339,7 +347,42 @@ fn compute(
                 .is_some_and(|pa| !pa[index].is_finite() || pa[index] <= 0.0)
             || (!pa_to_pa && !in_core(index))
     });
-    if mask.slice(inner).iter().all(|v| *v) {
+    let empty = mask.slice(inner).iter().all(|v| *v);
+    if empty && (sources.resistance.is_none() || !condition.slice(inner).iter().any(|v| v.is_finite())) {
+        return Ok(None);
+    }
+
+    // Even a tile without protected focal cells can supply traversal to adjacent tiles.
+    let traversal = if let Some(reader) = &mut sources.resistance {
+        let mut values = reader.read_resistance(read)?;
+        for (index, value) in values.indexed_iter_mut() {
+            let habitat = condition[index];
+            if !habitat.is_finite() {
+                *value = f32::NAN;
+                continue;
+            }
+            let resistance = *value / spec.resistance_scale;
+            if resistance.is_nan() {
+                counts.missing += usize::from(in_core(index));
+                *value = habitat;
+            } else {
+                const ROUNDING: f32 = 1e-6;
+                ensure!(
+                    resistance >= -ROUNDING,
+                    "Resistance values must not be negative. Found {resistance} after scaling"
+                );
+                if resistance.is_finite() && resistance > 1.0 + ROUNDING {
+                    counts.high += usize::from(in_core(index));
+                }
+                // Positive infinity has the same finite cost as resistance 1.
+                *value = (1.0 - resistance).clamp(0.0, 1.0);
+            }
+        }
+        Some(values)
+    } else {
+        None
+    };
+    if empty {
         return Ok(None);
     }
 
@@ -348,26 +391,6 @@ fn compute(
         .iter_mut()
         .map(|reader| read_multiband_f32(reader, read))
         .collect::<Result<Vec<_>>>()?;
-
-    let mut fallback = 0usize;
-    let traversal = if let Some(reader) = &mut sources.resistance {
-        let values = reader.read(read, spec.resistance_scale)?;
-        Some(Array2::from_shape_fn(condition.dim(), |index| {
-            let habitat = condition[index];
-            if !habitat.is_finite() {
-                return f32::NAN;
-            }
-            let resistance = values[index];
-            if resistance.is_finite() {
-                (1.0 - resistance).clamp(0.0, 1.0)
-            } else {
-                fallback += usize::from(in_core(index));
-                habitat
-            }
-        }))
-    } else {
-        None
-    };
 
     let gt = sources.grid.transform;
     let base = (gt[1], gt[2], gt[0], gt[4], gt[5], gt[3]);
@@ -413,14 +436,31 @@ fn compute(
             }
         }
     }
-    Ok(Some((result, fallback)))
+    Ok(Some(result))
 }
 
-fn warn_fallback(cells: usize) {
-    if cells > 0 {
-        eprintln!(
-            "Warning: {cells} cells lack resistance; using habitat condition for traversal there"
-        );
+#[derive(Default)]
+struct ResistanceCounts {
+    high: usize,
+    missing: usize,
+}
+
+impl ResistanceCounts {
+    fn warnings(&self) -> Vec<String> {
+        let mut messages = Vec::new();
+        if self.high > 0 {
+            messages.push(format!(
+                "{} cell(s) have resistance above 1, capped at 1. Check the resistance scale.",
+                self.high
+            ));
+        }
+        if self.missing > 0 {
+            messages.push(format!(
+                "{} cell(s) have missing resistance. Using habitat condition for traversal.",
+                self.missing
+            ));
+        }
+        messages
     }
 }
 
@@ -435,6 +475,10 @@ mod tests {
 
     /// Writes `bands` band-major planes as a float32 GeoTIFF in EPSG:3857.
     fn write_tiff(path: &Path, bands: &[Vec<f32>]) {
+        write_tiff_nodata(path, bands, f64::NAN);
+    }
+
+    fn write_tiff_nodata(path: &Path, bands: &[Vec<f32>], nodata: f64) {
         let config = RasterConfig {
             cols: COLS,
             rows: ROWS,
@@ -443,7 +487,7 @@ mod tests {
             y_min: 6_000_000.0 - 100.0 * ROWS as f64,
             cell_size: 100.0,
             cell_size_y: Some(100.0),
-            nodata: f64::NAN,
+            nodata,
             data_type: DataType::F32,
             crs: CrsInfo::from_epsg(3857),
             ..Default::default()
@@ -482,6 +526,64 @@ mod tests {
                 if v.is_nan() { u32::MAX } else { v.to_bits() }
             })
             .collect()
+    }
+
+    #[test]
+    fn resistance_pair_distinguishes_maximum_cost_from_nodata() {
+        let directory =
+            std::env::temp_dir().join(format!("eco-connectivity-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = ROWS / 2 * COLS + COLS / 2 - 1;
+        let mut habitat = vec![f32::NAN; ROWS * COLS];
+        habitat[source..=source + 1].fill(1.0);
+        write_tiff(&directory.join("land.tif"), &[habitat]);
+        let pair = |value: f32, nodata: f64, tiling| {
+            let resistance = directory.join("resistance.tif");
+            let mut surface = vec![-2.0; ROWS * COLS]; // ignored outside habitat
+            surface[source] = 0.0;
+            surface[source + 1] = value;
+            write_tiff_nodata(&resistance, &[surface], nodata);
+            let spec = RunSpec {
+                habitat: directory.join("land.tif"),
+                resistance: Some(resistance),
+                output: directory.join("result.tif"),
+                habitat_output: HabitatOutput::Connectedness,
+                levels: vec![1],
+                lambdas_km: vec![0.1], // one cell, as in the Python and R pair
+                max_cost: 5.0,
+                threads: Some(1),
+                crossing: None,
+                tiling,
+                ..RunSpec::default()
+            };
+            let warnings = run_with_warnings(&spec, |_| {})?;
+            let score = f32::from_bits(bits(&spec.output)[source]);
+            std::fs::remove_file(spec.output).unwrap();
+            Ok::<_, anyhow::Error>((score, warnings))
+        };
+        let (top, warnings) = pair(f32::INFINITY, f64::NAN, None).unwrap();
+        assert!(warnings.is_empty());
+        assert!((top - (-4.0_f32).exp()).abs() < 1e-7);
+        assert_eq!(pair(1.0, f64::NAN, None).unwrap().0, top);
+        assert_eq!(pair(1.0 + 5e-7, f64::NAN, None).unwrap(), (top, vec![]));
+        assert_eq!(pair(-5e-7, f64::NAN, None).unwrap(), (1.0, vec![]));
+        for tiling in [None, Some(Tiling { rows: 2, cols: 2 })] {
+            let (score, warnings) = pair(2.0, f64::NAN, tiling).unwrap();
+            assert_eq!(score, top);
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].starts_with("1 cell(s) have resistance above 1"));
+            for nodata in [f64::NAN, -9999.0, 999.0, f64::INFINITY] {
+                let (score, warnings) = pair(nodata as f32, nodata, tiling).unwrap();
+                assert_eq!(score, 1.0, "NoData {nodata}");
+                assert_eq!(warnings.len(), 1);
+                assert!(warnings[0].starts_with("1 cell(s) have missing resistance"));
+            }
+        }
+        for value in [-0.25, f32::NEG_INFINITY] {
+            let error = pair(value, f64::NAN, None).unwrap_err();
+            assert!(error.to_string().contains("must not be negative"));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

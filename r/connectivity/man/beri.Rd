@@ -36,7 +36,7 @@ beri(
 \arguments{
 \item{condition_file}{Single-layer \code{terra::SpatRaster} or raster filename,
 or a multi-layer one with \code{band}. Habitat condition must be in \verb{[0, 1]}
-after scaling. Missing values are excluded. All raster inputs must share a
+after scaling; other values are an error. Missing values are excluded. All raster inputs must share a
 CRS, resolution and pixel grid; auxiliary rasters must cover the analysis
 window. They are not resampled.}
 
@@ -63,11 +63,11 @@ climate. \code{NULL} or an empty list computes the current-climate index only.
 Missing climate bands give the cell a similarity of zero.}
 
 \item{resistance_file}{Optional single-layer resistance raster or filename.
-After scaling, \code{1 - resistance} is
-clipped to \verb{[0, 1]} for path traversal, so resistance of 1 or more,
-including \code{Inf}, gives the highest path cost. Missing resistance at valid
-condition cells falls back to condition and raises a warning. Resistance
-does not alter habitat values or the domain.}
+After scaling, 0 is free passage and 1 the highest path cost. Infinite
+resistance costs as much as 1; so do finite values above 1, with a warning,
+and negative values are an error. Missing resistance at valid condition
+cells falls back to condition and raises a warning. Resistance does not
+alter habitat values or the domain.}
 
 \item{resistance_scale}{Optional divisor applied only to resistance values.}
 
@@ -81,7 +81,11 @@ nearest power of two, with ties rounded down; level 1 is included. The
 result must be a continuous power-of-two sequence. Aggregated grids are
 computed from the base-resolution values. \code{"auto"} needs \code{radius_km}: it
 uses levels 1, 2, 4, ... up to the first whose window of \code{window_size}
-reaches the radius. No other setting adds levels.}
+reaches the radius, or spans the raster. It depends on the raster, not on
+\code{polygon_mask}: on geographic grids it takes the raster's widest cells,
+those nearest the equator. No other setting adds levels. The levels decide
+how distant land is aggregated, so scores can step where a larger radius
+adds one; to compare radii, give the same levels to each run.}
 
 \item{window_size}{Positive odd window size for non-coarsest levels.}
 
@@ -93,17 +97,22 @@ Ignored when \code{radius_km} is given.}
 side of a square one. The coarsest level covers the distances from the
 window of the level before it, \code{max(levels) / 2 * window_size} cells, to
 the radius, and must have some to cover; cells cut by the radius count with
-the fraction inside it. With few levels a large radius needs many cells and
-is slow. Geographic rasters also need \code{lat_correction = TRUE}.}
+the fraction inside it. With few levels a large radius needs many cells: it
+is slow, and a message says when it also needs much memory. Geographic
+rasters also need \code{lat_correction = TRUE}.}
 
 \item{lat_correction}{If \code{TRUE}, on geographic rasters, whose cells narrow
 towards the poles, widen the coarsest level's window east-west to reach as
 many kilometres as north-south, with \code{outer_window} or \code{radius_km}. Without
 it the east-west reach shrinks with the cosine of the latitude, to half at
-60 degrees. The width follows the focal cell's latitude; focal cells beyond
-85 degrees raise an error. Finer levels keep their windows, so at higher
-latitudes coarser cells start at shorter distances east-west. Ignored on
-projected rasters, with a message.}
+60 degrees. Finer levels keep their windows, so at higher latitudes coarser
+cells start at shorter distances east-west. The width follows the focal
+cell's latitude for the whole window, whose reach therefore differs with
+direction: a radius of 300 km reaches 295 to 305 km at 60 degrees, 290 to
+310 at 75 and 266 to 328 at 85. Focal cells beyond 85 degrees raise an
+error; the limit bounds the window's width and is not one of accuracy, so
+use a raster in a suitable projection, such as a polar one, for long
+distances at high latitudes. Ignored on projected rasters, with a message.}
 
 \item{window_mode}{Either \code{"circular"} (default) or \code{"square"}.}
 
@@ -134,7 +143,7 @@ within one landmass coarse levels still link land across wider water
 NoData, but coarser levels link land on both sides of gaps narrower than
 about twice their cell size, at no cost, and only from some cells: a
 compact island near other land can have a linked part and a sealed
-part. Pass \code{nodata_crossing = NULL} to reproduce results of 0.1.0.
+part. Results then differ from 0.1.0 only by its rounding (see Details).
 }
 
 Without NoData every setting gives the same results. \code{"strict"} with
@@ -145,8 +154,10 @@ never link land across NoData.}
 at least 0; default 1). A hard limit: wider gaps are never crossed,
 whatever their cost. Set it to 0 when NoData marks areas that should not
 be traversed. A gap's width is measured once at base resolution, as the
-widest disc that fits between the land cells; on geographic grids cells
-are narrower towards the poles. This also makes NoData in concave corners
+widest disc that fits between the land cells, and may pass the limit by a
+millionth of it, for rounding; on geographic grids cells are narrower
+towards the poles. Land across a gap within the limit can still stay
+unlinked where no two cells of the graph face each other across it. This also makes NoData in concave corners
 of a coastline crossable, within about a fifth of the width of the corner.
 With an open-border \code{polygon_mask}, the read window grows by this width.
 Ignored when \code{nodata_crossing} is \code{NULL}, with a message when changed.}
@@ -225,8 +236,9 @@ With a NoData crossing mode (\code{nodata_crossing} other than \code{NULL}), cro
 NoData carries no climate, and coarse cells average climate over their land
 cells only, so climate values on NoData and on unreachable land are
 excluded from scores. After version 0.1.0 the default changed from the
-legacy NoData handling to \code{"strict"}; pass \code{nodata_crossing = NULL} to reproduce
-results of 0.1.0.
+legacy NoData handling to \code{"strict"}; pass \code{nodata_crossing = NULL} for the
+handling of 0.1.0. Since version 0.3.0 paths and sums are calculated in double
+precision, which changes results slightly; see \code{\link[=connectedness]{connectedness()}}.
 }
 \examples{
 condition_file <- system.file("extdata", "site_condition.tif", package = "connectivity")

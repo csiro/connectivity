@@ -28,6 +28,12 @@ impl BandReader {
     pub fn read(&mut self, window: Window, scale: f32) -> Result<Array2<f32>> {
         read_f32(&mut self.reader, window, self.band, scale)
     }
+
+    /// Keep both signs of infinity for resistance validation. terrio has already
+    /// applied the validity mask or declared NoData, including an infinite sentinel.
+    pub fn read_resistance(&mut self, window: Window) -> Result<Array2<f32>> {
+        read_masked_f32(&mut self.reader, window, self.band)
+    }
 }
 
 /// Opens the habitat raster at `path` to read `band`, which a multi-band raster needs; without
@@ -184,20 +190,24 @@ pub(crate) fn matching_grid(name: &str, expected: &Grid, actual: &Grid) -> Resul
     Ok(())
 }
 
-/// Band `band` of `window`, divided by `scale`, NaN where invalid.
+fn read_masked_f32(reader: &mut LazyRaster, window: Window, band: usize) -> Result<Array2<f32>> {
+    Ok(reader.read_window_array2::<f32>(
+        window,
+        &FloatReadOptions {
+            bands: vec![band],
+            ..Default::default()
+        },
+    )?)
+}
+
+/// Habitat or protected-area band divided by `scale`, NaN where invalid.
 pub(crate) fn read_f32(
     reader: &mut LazyRaster,
     window: Window,
     band: usize,
     scale: f32,
 ) -> Result<Array2<f32>> {
-    let mut values = reader.read_window_array2::<f32>(
-        window,
-        &FloatReadOptions {
-            bands: vec![band],
-            ..Default::default()
-        },
-    )?;
+    let mut values = read_masked_f32(reader, window, band)?;
     values.mapv_inplace(|v| if v.is_finite() { v / scale } else { f32::NAN });
     Ok(values)
 }

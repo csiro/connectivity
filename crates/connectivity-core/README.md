@@ -82,7 +82,7 @@ let connectedness = connectivity(&inputs, &config)?;
 - `Inputs`: borrowed condition, mask, optional traversal and transgrids, and level transforms.
 - `Config`: levels, lambdas (km), `is_geo`, `max_cost`, window sizes or a search radius (km),
   latitude correction of the outermost window on geographic grids, global tile offsets,
-  window mode, PARC `pa_to_pa` gating and the NoData crossing. `Config::default()` matches
+  window mode, PARC `pa_to_pa` gating with its optional `pa_mask`, and the NoData crossing. `Config::default()` matches
   the defaults of the Python package 3.0 except `window_size`, which is 3 here and 5 in
   Python and R.
 - `Crossing` and `CrossingMode`: how NoData gaps are crossed (`Strict`, the default, or

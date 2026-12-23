@@ -1,7 +1,9 @@
 //! Frozen 95554da CPU path (window, graph, routing and metrics), kept as the test reference.
 //!
 //! `conn` is the baseline `core::conn`, split into `Prepared` (the per-call overviews) and its
-//! per-cell steps so the canonical reference can reuse the legacy construction unchanged.
+//! per-cell steps so the canonical reference can reuse the legacy construction unchanged. Its
+//! overviews come from the production code; its integer routing and f32 sums are those of versions
+//! up to 0.3.0, so its scores differ slightly from production's.
 //! Distances and geometry come from `Affine::xy`, `distances::distance_km` and the window
 //! helpers, never from production templates or tables.
 pub mod builder;
@@ -312,111 +314,4 @@ pub fn map_cells(
             }
         });
     outarray
-}
-
-#[cfg(test)]
-mod tests {
-    use super::canonical::{edge_order, Inject};
-    use super::routing::Routed;
-    use crate::testkit::{diff, Fixture};
-    use rustc_hash::FxHashMap;
-
-    /// Reached nodes with (adjusted, intact) integer path costs, keyed by legacy node id.
-    fn costs(routed: &Routed) -> FxHashMap<u64, (u32, u32)> {
-        let nodes = &routed.adjacency.nodes;
-        routed
-            .altered
-            .order
-            .iter()
-            .map(|&i| (nodes[i], (routed.altered.cost[i], routed.intact.cost[i])))
-            .collect()
-    }
-
-    // Reordering never changes the edge set, reachability or shortest-path costs
-    #[test]
-    fn canonical_invariants() {
-        for seed in 0..60 {
-            let fixture = Fixture::random(seed);
-            let prepared = fixture.prepared();
-            for ((i, j), &masked) in fixture.mask.indexed_iter() {
-                if masked {
-                    continue;
-                }
-                let windows = prepared.windows(i, j);
-                let graph = prepared.graph(i, j, &windows);
-                let keys = edge_order(&graph, fixture.offsets);
-                let legacy = graph.route(graph.to_adjacency());
-                let canonical = graph.route(graph.to_adjacency_in(&keys));
-                assert_eq!(costs(&legacy), costs(&canonical), "seed {seed}, cell ({i}, {j})");
-                assert_eq!(legacy.paths.len(), canonical.paths.len());
-            }
-        }
-    }
-
-    // Injecting the legacy distances themselves leaves the canonical output unchanged
-    #[test]
-    fn identity_injection() {
-        for seed in 0..20 {
-            let fixture = Fixture::random(seed);
-            let prepared = fixture.prepared();
-            let mut legacy_dist: FxHashMap<(u64, u64), f32> = FxHashMap::default();
-            for ((i, j), &masked) in fixture.mask.indexed_iter() {
-                if !masked {
-                    let windows = prepared.windows(i, j);
-                    for (&key, edge) in &prepared.graph(i, j, &windows).data {
-                        legacy_dist.insert(key, edge.geo_dist);
-                    }
-                }
-            }
-            let inject = |u: u64, v: u64, _: bool| legacy_dist.get(&(u, v)).copied();
-            let inject: Inject = &inject;
-            let plain = fixture.canonical(None);
-            let injected = fixture.canonical(Some(inject));
-            assert!(crate::testkit::same_bits(&plain, &injected), "seed {seed}");
-        }
-    }
-
-    // Ordering-only effect on fixtures; reported, masks must agree
-    #[test]
-    fn ordering_effect() {
-        let mut total = 0;
-        for seed in 0..60 {
-            let fixture = Fixture::random(seed);
-            let d = diff(&fixture.canonical(None), &fixture.legacy());
-            assert_eq!(d.mask_mismatch, 0);
-            total += d.differing;
-            if d.differing > 0 {
-                println!("seed {seed}: {d:?}");
-            }
-        }
-        println!("ordering-only differing cells over 60 fixtures: {total}");
-    }
-}
-
-#[cfg(test)]
-mod frozen {
-    use crate::testkit::Fixture;
-    use crate::window::WindowMode;
-
-    // Prints Legacy and Canonical values at the multilevel sample cells
-    #[test]
-    #[ignore]
-    fn print_multilevel() {
-        let cells = [(0, 1), (3, 5), (6, 8), (12, 13)];
-        for mode in [WindowMode::Circular, WindowMode::Square] {
-            for beri in [false, true] {
-                for pa_to_pa in [false, true] {
-                    let f = Fixture::multilevel(mode, beri, pa_to_pa);
-                    let (legacy, canonical) = (f.legacy(), f.canonical(None));
-                    let l: Vec<String> = cells.iter().map(|&c| format!("{:.9}", legacy[c])).collect();
-                    let c: Vec<String> = cells.iter().map(|&c| format!("{:.9}", canonical[c])).collect();
-                    let d: Vec<String> = cells.iter().map(|&c| format!("{:+.2e}", canonical[c] - legacy[c])).collect();
-                    let bits: Vec<String> = cells.iter().map(|&c| format!("{:#010x}", canonical[c].to_bits())).collect();
-                    println!("{mode:?} beri={beri} pa={pa_to_pa}\n  legacy    {l:?}\n  canonical {c:?}\n  diff      {d:?}\n  bits      {bits:?}");
-                    let diff = crate::testkit::diff(&canonical, &legacy);
-                    println!("  whole fixture: {diff:?}");
-                }
-            }
-        }
-    }
 }

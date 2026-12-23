@@ -1,5 +1,13 @@
 # Unreleased
 
+## Numerical corrections
+
+These come from `connectivity-core`, change results slightly with any settings, and are separate from the correction under *Fixed*.
+
+* Path lengths and the sums of scores and coarser cells' means are calculated in double precision. Before, every step of a path was rounded to 10 m, which biased scores, the more the smaller the cells. Land in perfect condition now scores exactly 1. On the Tasmania example data the mean of plain connectedness changes by 0.0001 and single cells by at most 0.001.
+* Whether a gap is within the widest gap no longer depends on the tiles when its width equals the limit within rounding.
+* **None (legacy)** gives the NoData handling of 0.1.0 with these corrections, not its exact results.
+
 ## Fixed
 
 * Under a NoData crossing mode, the intact landscape that scores are measured against now crosses NoData at the crossing cost, as the condition-adjusted landscape does, instead of at no extra cost (from `connectivity-core`). Lakes and rivers are part of the intact landscape, so they no longer lower scores by themselves: fully intact land under unchanged climate now scores 1 whatever the crossing cost. Results change wherever permitted crossings are reached; runs with **None (legacy)**, a widest gap of 0, or no NoData within the widest gap of land are unchanged.

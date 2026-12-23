@@ -37,8 +37,9 @@
 #' NoData carries no climate, and coarse cells average climate over their land
 #' cells only, so climate values on NoData and on unreachable land are
 #' excluded from scores. After version 0.1.0 the default changed from the
-#' legacy NoData handling to `"strict"`; pass `nodata_crossing = NULL` to reproduce
-#' results of 0.1.0.
+#' legacy NoData handling to `"strict"`; pass `nodata_crossing = NULL` for the
+#' handling of 0.1.0. Since version 0.3.0 paths and sums are calculated in double
+#' precision, which changes results slightly; see [connectedness()].
 #'
 #' @param current_file Required current-climate `terra::SpatRaster` or raster filename
 #'   of GDM-transformed environmental layers (transgrids). One or more layers

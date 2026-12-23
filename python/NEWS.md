@@ -10,13 +10,52 @@
   `outer_window` and `radius_km`, which requires it on geographic rasters. Finer levels keep their
   windows. Focal cells beyond 85 degrees latitude raise an error.
 - `levels="auto"` chooses the levels for `radius_km`: 1, 2, 4, ... up to the first whose window of
-  `window_size` reaches it.
+  `window_size` reaches it or spans the raster. Every tile of a raster uses the same levels.
 - `resolution_info()` takes `radius_km`, `lat_correction` and `window_size`, and then shows the
   distances each level would cover as the coarsest and about how many cells that takes.
+- A run with a radius or a corrected window that needs more than about 8 GB of memory says so.
 - Runs with a radius or a corrected window are logged in format 3, with the levels used. Studio 0.2
   refuses such logs instead of restoring another window. Other runs keep format 2.
 
-The defaults are unchanged, and results without these settings are identical to before.
+The default settings are unchanged, and runs without the new settings do not depend on them. Results
+of all runs change slightly through the numerical corrections below.
+
+## Numerical corrections
+
+These change results slightly with any settings, and are separate from the NoData correction under
+*Bug fixes* and from the new settings.
+
+- Path lengths are added up in double precision. Before, every step of a path was rounded to 10 m
+  before the shortest path was chosen, and the intact landscape's path lengths kept that rounding,
+  so scores were biased, the more the smaller the cells.
+- Sums over the cells of a window, and over the base cells of a coarser one, are also double
+  precision. Coarse cells of more than 16.7 million base cells (levels of 8192 and above) lost
+  cells from their means before.
+- Land in perfect condition with no resistance now scores exactly 1. It could score more or less
+  than 1 before, by up to 0.009 with 90 m cells and 0.058 with 25 m cells on a test landscape.
+- A dispersal distance (`lambdas`) many times shorter than a cell no longer gives 0 where the exact
+  score is above it.
+- Whether a gap is within `crossing_width` no longer depends on how the raster is tiled when its
+  width equals the limit within rounding: the limit is met up to a millionth of the width.
+
+| Plain connectedness | Mean, before | Mean, now | Largest change in a cell |
+|---|---|---|---|
+| Bundled Tasmania raster, default settings | 0.36720 | 0.36704 | 0.0013 |
+| The same values on 90 m cells, `lambdas=[0.2, 2, 20]`, no crossing | 0.35878 | 0.35827 | 0.0040 |
+| The same values on 25 m cells, `lambdas=[0.2, 2, 20]`, no crossing | 0.41183 | 0.40000 | 0.025 |
+
+On the bundled raster PARC changes by at most 0.0022 and BERI by at most 0.0002. Results of earlier
+versions cannot be reproduced exactly by this one: `nodata_crossing=None` gives the NoData handling
+of 2.x, with these corrections.
+
+## Input checks
+
+- Condition and protected-area values outside [0, 1], once divided by `scale`, raise an error.
+  Before they were used as they were, which gave scores without meaning. Rounding of up to a
+  millionth beyond the range is accepted.
+- Negative resistance raises an error, and finite resistance above 1 a warning; it still costs as
+  much as 1. Infinite resistance remains the highest without a warning.
+- `lat_correction` must be True or False.
 
 ## Bug fixes
 
@@ -29,9 +68,13 @@ The defaults are unchanged, and results without these settings are identical to 
   intact land while wider gaps did not, which depressed scores in lake-rich and
   coastal areas. Water still shapes movement: habitat across it counts for less,
   and under degradation or climate change it still affects scores. Results
-  change wherever permitted crossings are reached; results with
+  change wherever permitted crossings are reached; it does not affect results with
   `nodata_crossing=None`, `crossing_width=0`, or without NoData within the
-  crossing width of land are unchanged.
+  crossing width of land.
+- PARC with `polygon_mask` calculates only the cells the polygon touches. It
+  also calculated the protected cells read around them, which were not returned.
+- `resolution_info()` converts degrees to kilometres as the calculation does, on
+  a sphere of 6371 km radius, which shortens its distances by 0.1%.
 
 # Version 3.0.0
 

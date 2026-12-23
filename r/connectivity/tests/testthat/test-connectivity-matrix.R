@@ -1,11 +1,11 @@
 test_that("R reaches the frozen Rust and Python results without transposing cells", {
     cases <- list(
-        list("circular", FALSE, FALSE, c(0.035036724, 0.060928639, 0.057472181, 0.023413222)),
-        list("circular", FALSE, TRUE, c(0.031013189, 0.051940750, 0.050136760, 0.017623197)),
-        list("circular", TRUE, FALSE, c(0.287769228, 0.330879152, 0.336351663, 0.270322204)),
-        list("square", FALSE, FALSE, c(0.036365397, 0.062699854, 0.057887629, 0.023465034)),
-        list("square", FALSE, TRUE, c(0.032288730, 0.053552385, 0.050358951, 0.017685590)),
-        list("square", TRUE, FALSE, c(0.288273066, 0.334522188, 0.339534730, 0.269480884))
+        list("circular", FALSE, FALSE, c(0.035048712, 0.060955435, 0.057493471, 0.023422170)),
+        list("circular", FALSE, TRUE, c(0.031024139, 0.051964313, 0.050155673, 0.017629460)),
+        list("circular", TRUE, FALSE, c(0.287772715, 0.330885977, 0.336357504, 0.270324707)),
+        list("square", FALSE, FALSE, c(0.036377102, 0.062731005, 0.057909112, 0.023474086)),
+        list("square", FALSE, TRUE, c(0.032299470, 0.053579751, 0.050377980, 0.017691970)),
+        list("square", TRUE, FALSE, c(0.288276345, 0.334530979, 0.339540899, 0.269483536))
     )
     for (case in cases) {
         args <- multilevel(case[[1]], case[[2]], case[[3]])
@@ -14,6 +14,18 @@ test_that("R reaches the frozen Rust and Python results without transposing cell
         expect_true(all(abs(score[fixture_cells] - case[[4]]) <= 1e-6))
         expect_identical(is.na(score), args$mask)
     }
+})
+
+test_that("pa_mask marks protected destinations beyond the focal cells", {
+    args <- multilevel(pa_to_pa = TRUE)
+    whole <- do.call(connectivity_matrix, args)
+    args$pa_mask <- args$mask
+    args$mask <- args$mask | row(args$mask) > 6
+    expect_identical(do.call(connectivity_matrix, args)[1:6, ], whole[1:6, ])
+    args$pa_mask <- NULL
+    expect_false(identical(do.call(connectivity_matrix, args)[1:6, ], whole[1:6, ]))
+    args$pa_mask <- matrix(FALSE, 2, 3)
+    expect_error(do.call(connectivity_matrix, args), "^pa_mask must be NULL or a logical matrix")
 })
 
 test_that("thread counts preserve complete results, including BERI", {

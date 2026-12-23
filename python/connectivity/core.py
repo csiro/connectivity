@@ -13,6 +13,7 @@ from .rastio import (
     _input_frame,
     _input_window,
     _match_crs,
+    _memory_notice,
     _outer_reach,
     _read_window,
     read_raster,
@@ -23,11 +24,13 @@ from .utils import (
     CROSSING_COST,
     CROSSING_WIDTH,
     OUTER_WINDOW,
+    _check_scale,
     _normalise_crossing,
     _normalise_levels,
     _normalise_outer,
     _normalise_window_mode,
     _make_traversal,
+    _unit_values,
     _connected_habitat,
     _crop_array,
     _metre_transforms,
@@ -51,15 +54,17 @@ _CROSSING_DOC = """nodata_crossing : {"strict", "landmass", None}, optional
       `crossing_cost`. The finest level does not cross NoData, but coarser levels link land
       on both sides of gaps narrower than about twice their cell size, at no cost, and only
       from some cells: a compact island near other land can have a linked part and a sealed
-      part. Pass `nodata_crossing=None` to reproduce results of version 2.x.
+      part. Results then differ from version 2.x only by its rounding (see Notes).
     Without NoData every setting gives the same results. "strict" with `crossing_width=0`
     crosses no gap, but it is not None: coarse levels never link land across NoData.
 crossing_width : float, optional
     Widest NoData gap crossed, in kilometres (finite, >= 0; default 1). A hard limit: wider
     gaps are never crossed, whatever their cost. Set it to 0 when NoData marks areas that
     should not be traversed. A gap's width is measured once at base resolution, as the
-    widest disc that fits between the land cells; on geographic grids cells are narrower
-    towards the poles. This also makes NoData in concave corners of a coastline crossable,
+    widest disc that fits between the land cells, and may pass the limit by a millionth of
+    it, for rounding; on geographic grids cells are narrower towards the poles. Land across a
+    gap within the limit can still stay unlinked where no two cells of the graph face each
+    other across it. This also makes NoData in concave corners of a coastline crossable,
     within about a fifth of the width of the corner. With an open-border `polygon_mask`, the
     read window grows by this width. Ignored when `nodata_crossing` is None, with a notice
     when changed.
@@ -121,8 +126,8 @@ def connectedness(
     Parameters
     ----------
     condition_file : str
-        Path to the input habitat-condition raster file. Values should range from 0 to 1 and can be 
-        adjusted using the `scale` parameter.
+        Path to the input habitat-condition raster file. Values must range from 0 to 1, after
+        division by `scale` when it is given; others are an error.
     band : int, optional
         The 1-based band of `condition_file` to use, numbered as in GDAL, rasterio and terra,
         e.g. one year of a condition time series stored as a multi-band raster. If None
@@ -136,7 +141,8 @@ def connectedness(
         and the second value scales the PA raster.
         - Each element may be ``None``, ``0``, or ``1`` to indicate no scaling for that raster.
     pa_file : str, optional
-        Path to the single-band raster file containing protected-area (PA) proportions. This
+        Path to the single-band raster file containing protected-area (PA) proportions, from 0 to
+        1 after division by the second value of `scale`. This
         file is required to calculate PARC-connectedness. If provided, the function will
         compute PARC-connectedness instead of standard habitat connectedness. If `None`, only
         habitat connectedness is calculated.
@@ -160,11 +166,12 @@ def connectedness(
     resistance_file : str, optional
         Path to an optional single-band resistance raster (values in [0, 1], high = harder to
         cross). When provided it is decoupled from condition and used *only* for path traversal:
-        the weight becomes `w = (1.0 - max_cost) * (1 - resistance) + max_cost`. Condition still
+        the weight becomes `w = 1 + (max_cost - 1) * resistance`. Condition still
         drives all indicator values (habitat area and the value multiplier). If ``None``
         (default), the condition raster is used for traversal too. Cells valid in condition but
         missing in resistance fall back to condition for traversal and emit a warning (no cell
-        is dropped).
+        is dropped). Infinite resistance costs as much as 1, the highest; so do finite values
+        above 1, with a warning, and negative values are an error.
     resistance_scale : float, optional
         Scaling factor applied to the resistance raster (divides it, like ``scale`` for
         condition) so its values land in [0, 1]. If ``None``, 0, or 1, it is used unchanged.
@@ -175,7 +182,7 @@ def connectedness(
     max_cost : float, optional
         The cost of moving through a fully-degraded site. Used in weighting the path traversal
         (default = 2, i.e. twice the cost of passing through an intact cell). Applied as
-        `w = (1.0 - max_cost) * t + max_cost`, where `t` is the traversal value: the condition
+        `w = 1 + (max_cost - 1) * (1 - t)`, where `t` is the traversal value: the condition
         value by default, or `1 - resistance` when `resistance_file` is given (see above).
         Crossed NoData costs `crossing_cost` instead.
     levels : list of int or "auto"
@@ -183,7 +190,11 @@ def connectedness(
         power-of-two sequence (1 is added internally).
         Default is [2, 4, 8, 16, 32].
         "auto" needs `radius_km`: it uses levels 1, 2, 4, ... up to the first whose window of
-        `window_size` reaches the radius. No other setting adds levels.
+        `window_size` reaches the radius, or spans the raster. It depends on the raster, not on
+        `polygon_mask`: on geographic grids it takes the raster's widest cells, those nearest
+        the equator. No other setting adds levels. The levels decide how distant land is
+        aggregated, so scores can step where a larger radius adds one; to compare radii, give
+        the same levels to each run.
     window_size : int
         Odd local window width used for non-coarsest levels. For instance,
         window_size=3 produces an effective 6×6 current-level window in the
@@ -198,16 +209,21 @@ def connectedness(
         a circular window, or half the side of a square one. The coarsest level covers the
         distances from the window of the level before it, `max(levels) / 2 * window_size` cells,
         to the radius, and must have some to cover; cells cut by the radius count with the
-        fraction inside it. With few levels a large radius needs many cells and is slow.
-        Geographic rasters also need `lat_correction=True`. Default is None.
+        fraction inside it. With few levels a large radius needs many cells: it is slow, and a
+        notice says when it also needs much memory. Geographic rasters also need
+        `lat_correction=True`. Default is None.
     lat_correction : bool, optional
         On geographic rasters, whose cells narrow towards the poles, widen the coarsest level's
         window east-west to reach as many kilometres as north-south, with `outer_window` or
         `radius_km`. Without it the east-west reach shrinks with the cosine of the latitude, to
-        half at 60 degrees. The width follows the focal cell's latitude; focal cells beyond 85
-        degrees raise an error. Finer levels keep their windows, so at higher latitudes coarser
-        cells start at shorter distances east-west. Ignored on projected rasters, with a notice.
-        Default is False.
+        half at 60 degrees. Finer levels keep their windows, so at higher latitudes coarser
+        cells start at shorter distances east-west. The width follows the focal cell's latitude
+        for the whole window, whose reach therefore differs with direction: a radius of 300 km
+        reaches 295 to 305 km at 60 degrees, 290 to 310 at 75 and 266 to 328 at 85. Focal cells
+        beyond 85 degrees raise an error; the limit bounds the window's width and is not one of
+        accuracy, so use a raster in a suitable projection, such as a polar one, for long
+        distances at high latitudes. Ignored on projected rasters, with a notice. Default is
+        False.
     window_mode : {"circular", "square"}, optional
         Multi-resolution window construction mode. "circular" uses
         source-centered circular annuli with fractional area/count support at
@@ -259,10 +275,14 @@ def connectedness(
       coordinates are then assumed to be degrees for cells smaller than one unit and metres
       for larger cells; mixed cases are judged from whether the extent fits longitude/latitude
       bounds.
+    - Paths and sums are calculated in double precision since version 3.1. Earlier versions
+      rounded each step of a path to 10 m, so their results differ slightly from these with
+      any settings, and more on cells of tens of metres. Scores are repeatable for any number
+      of threads on the same build and platform.
     - The default NoData crossing changed in version 3.0 from the legacy handling to
       "strict" with a 1 km width and a cost of 4, an intentional change of method: results
-      change wherever NoData lies near land. Pass `nodata_crossing=None` to reproduce
-      results of version 2.x.
+      change wherever NoData lies near land. Pass `nodata_crossing=None` for the handling of
+      version 2.x.
     - Appropriate choice of `lambdas` and `levels` significantly affects the output connectedness.
     - This function is suitable for applications in spatial pattern analysis, texture segmentation,
 
@@ -280,11 +300,15 @@ def connectedness(
         print("Notice: 'pa_to_pa' is ignored because no 'pa_file' was provided.")
     pa_to_pa = bool(pa_to_pa) and (pa_file is not None)
 
-    # Take of care of two scales in case PA has a different scale
+    # Validate optional divisors even if the focal mask later proves empty.
     if isinstance(scale, tuple):
-        s1, s2 = (scale + (None,))[:2]   # pad with None and take first 2
+        if len(scale) not in (1, 2):
+            raise ValueError("scale must give one condition divisor or a pair of condition and PA divisors")
+        s1, s2 = (scale + (None,))[:2]
     else:
         s1, s2 = scale, None
+    _check_scale(s2, "the second value of scale")
+    _check_scale(resistance_scale, "resistance_scale")
 
     levels = _normalise_levels(levels, radius_km)
 
@@ -306,6 +330,8 @@ def connectedness(
     if pad_size and nodata_crossing is not None:
         gap = _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
         pad_size = (reach[0] + gap, reach[1] + gap)
+    if radius_km is not None or lat_correction:
+        _memory_notice(condition_file, polygon_mask, levels, reach, pad_size or (0, 0), window_size, n_threads)
 
     # Read condition raster overviews; this checks levels as well
     cond_array, mask_array, affine_dict, _, tile_row0, tile_col0 = read_raster(
@@ -316,6 +342,7 @@ def connectedness(
         expand_px=pad_size,
         band=cond_band,
     )
+    cond_array = _unit_values(cond_array, "condition_file", "scale")
 
     # Other inputs must cover the condition's window on its grid, as in R; check them all first
     window, outside = _input_frame(polygon_mask, closed_border, affine_dict, mask_array, tile_row0, tile_col0)
@@ -329,14 +356,18 @@ def connectedness(
         out_array = np.full(mask_array.shape, np.nan, dtype=np.float32)
     else:
         # Process PA-array for PARC-connectedness
+        pa_mask = None
         if pa_file is not None:
             pa_array = _read_window(pa_file, pa_window, outside, scale=s2, band=1)
+            pa_array = _unit_values(pa_array, "pa_file", "the second value of scale")
 
             # Update the condition dict with the max(c, p) for each cell in each level
             cond_array = np.maximum(cond_array, pa_array)
 
-            # Filter for protected areas, prop > 0 or NaN; and any NaN in condition stays NaN;
-            mask_array = np.where((pa_array > 0) & ~np.isnan(cond_array), False, True).astype(bool)
+            # Protected cells, prop > 0, where condition and PA are valid. Those that the polygon
+            # touches are the focal cells; the others are destinations of `pa_to_pa` only
+            pa_mask = ~((pa_array > 0) & ~np.isnan(cond_array))
+            mask_array = mask_array | pa_mask
 
         # After applying polygon/PA masks, there may be no valid cells left to analyse.
         if np.all(mask_array):
@@ -368,6 +399,7 @@ def connectedness(
                 n_threads = n_threads,
                 window_mode = window_mode,
                 pa_to_pa = pa_to_pa,
+                pa_mask = pa_mask if pa_to_pa else None,
                 nodata_crossing = nodata_crossing,
                 crossing_width = crossing_width,
                 crossing_cost = crossing_cost,
@@ -449,8 +481,8 @@ def beri(
     Parameters
     ----------
     condition_file : str
-        Path to the input habitat-condition raster file. Values should range from 0 to 1 and can be 
-        adjusted using the `scale` parameter. 
+        Path to the input habitat-condition raster file. Values must range from 0 to 1, after
+        division by `scale` when it is given; others are an error.
     band : int, optional
         The 1-based band of `condition_file` to use, numbered as in GDAL, rasterio and terra,
         e.g. one year of a condition time series stored as a multi-band raster. If None
@@ -469,10 +501,11 @@ def beri(
     resistance_file : str, optional
         Path to an optional single-band resistance raster (values in [0, 1], high = harder to
         cross). When provided it is decoupled from condition and used *only* for path traversal:
-        the weight becomes `w = (1.0 - max_cost) * (1 - resistance) + max_cost`. Condition still
+        the weight becomes `w = 1 + (max_cost - 1) * resistance`. Condition still
         drives all indicator values. If ``None`` (default), condition is used for traversal too.
         Cells valid in condition but missing in resistance fall back to condition for traversal
-        and emit a warning (no cell is dropped).
+        and emit a warning (no cell is dropped). Infinite resistance costs as much as 1, the
+        highest; so do finite values above 1, with a warning, and negative values are an error.
     resistance_scale : float, optional
         Scaling factor applied to the resistance raster (divides it, like ``scale``) so its
         values land in [0, 1]. If ``None``, 0, or 1, it is used unchanged.
@@ -483,7 +516,7 @@ def beri(
     max_cost : float, optional
         The cost of moving through a fully-degraded site. Used in weighting the path traversal
         (default = 2, i.e. twice the cost of passing through an intact cell). Applied as
-        `w = (1.0 - max_cost) * t + max_cost`, where `t` is the traversal value: the condition
+        `w = 1 + (max_cost - 1) * (1 - t)`, where `t` is the traversal value: the condition
         value by default, or `1 - resistance` when `resistance_file` is given (see above).
         Crossed NoData costs `crossing_cost` instead.
     levels : list of int or "auto"
@@ -491,7 +524,11 @@ def beri(
         power-of-two sequence (1 is added internally).
         Default is [2, 4, 8, 16, 32].
         "auto" needs `radius_km`: it uses levels 1, 2, 4, ... up to the first whose window of
-        `window_size` reaches the radius. No other setting adds levels.
+        `window_size` reaches the radius, or spans the raster. It depends on the raster, not on
+        `polygon_mask`: on geographic grids it takes the raster's widest cells, those nearest
+        the equator. No other setting adds levels. The levels decide how distant land is
+        aggregated, so scores can step where a larger radius adds one; to compare radii, give
+        the same levels to each run.
     window_size : int
         Odd local window width used for non-coarsest levels. For instance,
         window_size=3 produces an effective 6x6 current-level window in the
@@ -506,16 +543,21 @@ def beri(
         a circular window, or half the side of a square one. The coarsest level covers the
         distances from the window of the level before it, `max(levels) / 2 * window_size` cells,
         to the radius, and must have some to cover; cells cut by the radius count with the
-        fraction inside it. With few levels a large radius needs many cells and is slow.
-        Geographic rasters also need `lat_correction=True`. Default is None.
+        fraction inside it. With few levels a large radius needs many cells: it is slow, and a
+        notice says when it also needs much memory. Geographic rasters also need
+        `lat_correction=True`. Default is None.
     lat_correction : bool, optional
         On geographic rasters, whose cells narrow towards the poles, widen the coarsest level's
         window east-west to reach as many kilometres as north-south, with `outer_window` or
         `radius_km`. Without it the east-west reach shrinks with the cosine of the latitude, to
-        half at 60 degrees. The width follows the focal cell's latitude; focal cells beyond 85
-        degrees raise an error. Finer levels keep their windows, so at higher latitudes coarser
-        cells start at shorter distances east-west. Ignored on projected rasters, with a notice.
-        Default is False.
+        half at 60 degrees. Finer levels keep their windows, so at higher latitudes coarser
+        cells start at shorter distances east-west. The width follows the focal cell's latitude
+        for the whole window, whose reach therefore differs with direction: a radius of 300 km
+        reaches 295 to 305 km at 60 degrees, 290 to 310 at 75 and 266 to 328 at 85. Focal cells
+        beyond 85 degrees raise an error; the limit bounds the window's width and is not one of
+        accuracy, so use a raster in a suitable projection, such as a polar one, for long
+        distances at high latitudes. Ignored on projected rasters, with a notice. Default is
+        False.
     window_mode : {"circular", "square"}, optional
         Multi-resolution window construction mode. "circular" uses
         source-centered circular annuli with fractional area/count support at
@@ -565,10 +607,14 @@ def beri(
       coordinates are then assumed to be degrees for cells smaller than one unit and metres
       for larger cells; mixed cases are judged from whether the extent fits longitude/latitude
       bounds.
+    - Paths and sums are calculated in double precision since version 3.1. Earlier versions
+      rounded each step of a path to 10 m, so their results differ slightly from these with
+      any settings, and more on cells of tens of metres. Scores are repeatable for any number
+      of threads on the same build and platform.
     - The default NoData crossing changed in version 3.0 from the legacy handling to
       "strict" with a 1 km width and a cost of 4, an intentional change of method: results
-      change wherever NoData lies near land. Pass `nodata_crossing=None` to reproduce
-      results of version 2.x. Under "strict" and "landmass", coarse cells' climate is
+      change wherever NoData lies near land. Pass `nodata_crossing=None` for the handling of
+      version 2.x. Under "strict" and "landmass", coarse cells' climate is
       averaged over their land cells only, so climate values on NoData never change a score.
     - BERI is derived by aggregating scenario results to capture the capacity of the ecosystem to maintain biodiversity.
 
@@ -585,9 +631,12 @@ def beri(
     if future_files is None:
         future_files = []
 
-    # Get only one scale if confused with connectedness function
+    # Only the condition divisor applies to BERI.
     if isinstance(scale, tuple):
+        if len(scale) not in (1, 2):
+            raise ValueError("scale must give a condition divisor")
         scale = scale[0]
+    _check_scale(resistance_scale, "resistance_scale")
 
     levels = _normalise_levels(levels, radius_km)
 
@@ -609,6 +658,8 @@ def beri(
     if pad_size and nodata_crossing is not None:
         gap = _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
         pad_size = (reach[0] + gap, reach[1] + gap)
+    if radius_km is not None or lat_correction:
+        _memory_notice(condition_file, polygon_mask, levels, reach, pad_size or (0, 0), window_size, n_threads)
 
     # Read raster overview as a dictionary; this checks levels as well.
     cond_array, mask_array, affine_dict, _, tile_row0, tile_col0  = read_raster(
@@ -619,6 +670,7 @@ def beri(
         expand_px=pad_size,
         band=cond_band,
     )
+    cond_array = _unit_values(cond_array, "condition_file", "scale")
 
     # Other inputs must cover the condition's window on its grid, as in R; check them all first.
     # Scenarios, current climate first, keep their band axis even with one band.

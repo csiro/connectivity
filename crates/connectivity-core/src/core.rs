@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 // local modules
 use crate::affine;
-use crate::builder::{Context, Scratch};
+use crate::builder::{Context, Scratch, MAX_CELLS};
 use crate::climate::Climate;
 use crate::crossing::{self, Base};
 #[cfg(test)]
@@ -108,7 +108,7 @@ pub fn prepare_cross<'a>(inputs: &Inputs<'a>, config: &Config<'a>, cross: &Cross
         })
     });
     let areas = config.is_geo.then(|| overview::row_areas(&base_tr, cond.nrows()));
-    let mask = config.pa_to_pa.then_some(inputs.mask);
+    let mask = config.pa_to_pa.then_some(config.pa_mask.unwrap_or(inputs.mask));
     let trans = inputs.transgrids.unwrap_or_default();
     let base = Base::new(&cells, cond, trav.unwrap_or(cond), &sorted, config.offsets, areas, mask, trans);
     drop(cells);
@@ -135,6 +135,12 @@ pub fn prepare_cross<'a>(inputs: &Inputs<'a>, config: &Config<'a>, cross: &Cross
 
 fn run(inputs: &Inputs, ctx: Context, start: Instant) -> Result<(Array2<f32>, Stats)> {
     let (cond_base, mask_array) = (inputs.condition, inputs.mask);
+    let cells = ctx.window_cells();
+    ensure!(
+        cells <= MAX_CELLS,
+        "A focal cell's window can hold {cells} cells, more than the {MAX_CELLS} that its graph can index: use more \
+         levels or a smaller window or radius"
+    );
 
     // One scratch per pool thread, sized up front; a row borrows its thread's scratch, so
     // focal cells only allocate if a window outgrows the initial capacity.
@@ -192,7 +198,7 @@ fn run(inputs: &Inputs, ctx: Context, start: Instant) -> Result<(Array2<f32>, St
     Ok((outarray, stats))
 }
 
-/// Shapes, band counts, levels, transforms and window sizes of one call, checked before any
+/// Shapes, band counts, levels, transforms, window sizes and values of one call, checked before any
 /// work so invalid inputs fail with an error rather than a panic or a wrong result.
 pub fn validate(inputs: &Inputs, config: &Config) -> Result<()> {
     let shape = inputs.condition.dim();
@@ -201,6 +207,10 @@ pub fn validate(inputs: &Inputs, config: &Config) -> Result<()> {
     if let Some(traversal) = inputs.traversal {
         let dim = traversal.dim();
         ensure!(dim == shape, "Dimension mismatch for key 1: {dim:?} vs {shape:?}");
+    }
+    if let Some(protected) = config.pa_mask {
+        let dim = protected.dim();
+        ensure!(dim == shape, "Dimension mismatch for pa_mask: {dim:?} vs {shape:?}");
     }
     // Every transgrid has condition's rows and columns and the first one's bands
     let grids = inputs.transgrids.unwrap_or_default();
@@ -230,6 +240,20 @@ pub fn validate(inputs: &Inputs, config: &Config) -> Result<()> {
         ensure!(transforms.contains_key(&(level as i32)), "Missing level in Affine set.");
     }
 
+    // Path weights are at least 1 for these values, so no path is free or shorter than its intact
+    // reference
+    ensure!(
+        config.max_cost.is_finite() && config.max_cost >= 1.0,
+        "max_cost must be a finite number >= 1, got {}",
+        config.max_cost
+    );
+    for &lambda in config.lambdas {
+        ensure!(
+            lambda.is_finite() && lambda > 0.0,
+            "Lambdas must be finite numbers of kilometres > 0, got {lambda}"
+        );
+    }
+
     // Outer windows below window_size use window_size
     let (window, outer) = (config.window_size, config.outer_window);
     ensure!(window > 0, "Window size must be positive");
@@ -238,19 +262,48 @@ pub fn validate(inputs: &Inputs, config: &Config) -> Result<()> {
         config.radius_km.is_some() || outer < window || outer % 2 == 1,
         "Outer window size must be odd-numbered"
     );
+    // Cells of the coarsest level's window are indexed by their base cells in i32
+    let (top, widest) = (levels[levels.len() - 1], if config.radius_km.is_some() { window } else { outer.max(window) });
+    ensure!(
+        top.checked_mul(2 * widest as usize + 2).is_some_and(|span| span <= i32::MAX as usize),
+        "Level {top} is too large for a window of {widest} cells"
+    );
     outer_edge(inputs, config)?;
     if let Some(cross) = &config.crossing {
         check_crossing(cross, &transforms[&1], config.is_geo)?;
+    }
+    check_unit("Condition", inputs.condition)?;
+    if let Some(traversal) = inputs.traversal {
+        check_unit("Traversal", traversal)?;
+    }
+    Ok(())
+}
+
+/// Condition and traversal values are proportions, or NaN where missing.
+fn check_unit(name: &str, values: &Array2<f32>) -> Result<()> {
+    let outside = |v: &f32| !v.is_nan() && !(0.0..=1.0).contains(v);
+    let rows = values.axis_iter(Axis(0)).into_par_iter().enumerate();
+    if let Some((i, j)) = rows.find_map_first(|(i, row)| row.iter().position(outside).map(|j| (i, j))) {
+        bail!(
+            "{name} values must be in [0, 1], with NaN for missing cells, but row {i}, column {j} of the tile holds {}",
+            values[[i, j]]
+        );
     }
     Ok(())
 }
 
 /// Highest latitude of focal cells under latitude correction. Towards the poles the window widens
-/// without limit, and the focal cell's latitude stops being a fair measure of the whole window.
+/// without limit, and the focal cell's latitude stops being a fair measure of the whole window. It
+/// bounds the work, and does not mark where the correction stops being accurate.
 const MAX_LATITUDE: f64 = 85.0;
 
+/// Degrees by which a latitude may pass `MAX_LATITUDE`: far above the rounding of a cell centre, which
+/// differs between a tile's transform and the full raster's, and far below a cell.
+const LATITUDE_SLACK: f64 = 1.0e-9;
+
 /// Relative margin by which `radius_km` must exceed the preceding level's window, so that rounding
-/// in cell sizes never leaves the coarsest level a window of negligible width.
+/// in cell sizes never leaves the coarsest level a window of negligible width. The Python and R
+/// packages ask for twice this margin, so that they never accept a radius that is rejected here.
 const RADIUS_MARGIN: f64 = 1.0e-6;
 
 /// Outer boundary of the coarsest level's window under `Config::radius_km` or
@@ -275,12 +328,31 @@ fn outer_edge(inputs: &Inputs, config: &Config) -> Result<Option<Outer>> {
     // `distances::haversine`)
     let unit = if config.is_geo { 6371.0 * std::f64::consts::PI / 180.0 } else { 1.0e-3 };
     let (dy, dx) = (base.x_skew.hypot(base.y_scale) * unit, base.x_scale.hypot(base.y_skew) * unit);
+    // Latitudes of the focal rows. A cell's width there is `dx` times their cosine
+    let mut focal = Vec::new();
+    if config.is_geo {
+        for (i, row) in inputs.mask.axis_iter(Axis(0)).enumerate() {
+            if row.iter().any(|&masked| !masked) {
+                let latitude = base.xy(i as i32, 0).1;
+                ensure!(
+                    latitude.abs() <= MAX_LATITUDE + LATITUDE_SLACK,
+                    "lat_correction supports focal cells up to {MAX_LATITUDE} degrees latitude, but row {i} is at \
+                     {latitude:.4}: mask those cells or use a raster in a polar projection"
+                );
+                focal.push((i, latitude));
+            }
+        }
+    }
     let window = config.window_size;
     let top = config.levels.iter().max().map_or(1, |&l| l as i32); // the coarsest level
     let rows = match config.radius_km {
         Some(radius) => {
-            // Where the preceding level's window ends, along the longer side of the cells
-            let cell = dy.max(dx);
+            // Where the preceding level's window ends, along the longer side of the widest focal cells
+            let width = match config.is_geo {
+                true => focal.iter().fold(0.0, |widest: f64, (_, lat)| widest.max(dx * lat.to_radians().cos())),
+                false => dx,
+            };
+            let cell = dy.max(width);
             let reached = |edge: f64| radius <= edge * cell * (1.0 + RADIUS_MARGIN);
             let digits = |x: f64| {
                 let scale = 10f64.powi(4 - x.log10().floor() as i32);
@@ -314,18 +386,11 @@ fn outer_edge(inputs: &Inputs, config: &Config) -> Result<Option<Outer>> {
 
     // Per focal row, from the f32 cosines of the area weights: latitudes derived from a tile's
     // transform differ from the full raster's in their last bits
-    let mut stretch = vec![1.0; inputs.mask.nrows()];
-    for ((i, k), cos) in stretch.iter_mut().enumerate().zip(overview::row_areas(base, inputs.mask.nrows())) {
-        if inputs.mask.row(i).iter().any(|&masked| !masked) {
-            let latitude = base.xy(i as i32, 0).1;
-            ensure!(
-                latitude.abs() <= MAX_LATITUDE,
-                "lat_correction supports focal cells up to {MAX_LATITUDE} degrees latitude, but row {i} is at \
-                 {latitude:.4}: mask those cells or use a raster in a polar projection"
-            );
-            let ratio = dy / (dx * cos as f64);
-            *k = if config.radius_km.is_some() { ratio } else { ratio.max(1.0) }; // only ever widened
-        }
+    let cosines = overview::row_areas(base, inputs.mask.nrows());
+    let mut stretch = vec![1.0; cosines.len()];
+    for (i, _) in focal {
+        let ratio = dy / (dx * cosines[i] as f64);
+        stretch[i] = if config.radius_km.is_some() { ratio } else { ratio.max(1.0) }; // only ever widened
     }
     Ok(Some(Outer { rows, stretch }))
 }
@@ -367,14 +432,16 @@ fn check_grid(feature: &str, base: &Affine, is_geo: bool) -> Result<()> {
 /// Overviews and settings for one call without a crossing mode (`Config::crossing` `None`, the
 /// legacy NoData handling), indexed by ascending level.
 pub fn prepare<'a>(inputs: &Inputs<'a>, config: &Config<'a>) -> Result<Context<'a>> {
+    validate(inputs, config)?;
     prepare_with(inputs, config, false, inputs.traversal.map(|t| CowArray::from(t.view())), None)
 }
 
-/// `prepare`; with `land_climate`, coarse cells' transgrid means use their land (finite
-/// condition) cells only, as the crossing modes' parts do, so a cell holding one part gets that
-/// part's climate and land that cannot be reached never changes it. `trav` is the traversal used
-/// for path weights (a crossing mode can confine one to land), replacing `inputs.traversal`, and
-/// `share` the base level of crossable NoData's share of path weights (crossing modes).
+/// `prepare` for inputs that `validate` has accepted; with `land_climate`, coarse cells' transgrid
+/// means use their land (finite condition) cells only, as the crossing modes' parts do, so a cell
+/// holding one part gets that part's climate and land that cannot be reached never changes it.
+/// `trav` is the traversal used for path weights (a crossing mode can confine one to land), replacing
+/// `inputs.traversal`, and `share` the base level of crossable NoData's share of path weights
+/// (crossing modes).
 ///
 /// Ownership: the base level of condition, traversal and transgrids is borrowed from the caller
 /// (a transgrid that is not in standard layout is copied once into it, so each cell's bands are
@@ -387,7 +454,6 @@ fn prepare_with<'a>(
     trav: Option<CowArray<'a, f32, Ix2>>,
     share: Option<Array2<f32>>,
 ) -> Result<Context<'a>> {
-    validate(inputs, config)?;
     let Inputs {
         condition: cond_base,
         mask: mask_array,
@@ -407,6 +473,7 @@ fn prepare_with<'a>(
         offsets,
         window_mode,
         pa_to_pa,
+        pa_mask,
         crossing: _,
     } = *config;
     let (nrows, ncols) = (cond_base.shape()[0], cond_base.shape()[1]);
@@ -431,16 +498,19 @@ fn prepare_with<'a>(
         .chain(overviews(cond_base.view(), weight_method, areas.as_deref()))
         .collect();
 
-    // PARC target-gating: build a PA-membership overview from the mask. Each cell holds the
-    // fraction of its condition-valid sub-cells that fall on a protected area. The base
-    // indicator is NaN where condition is NaN so the average shares the cell-weights valid
-    // set, making `num_cells * pa` equal the protected area at every level. When disabled,
-    // no gating is applied and the output is identical to the original PARC path.
+    // PARC target-gating: build a PA-membership overview from `pa_mask`, or the mask without one.
+    // Each cell holds the fraction of its condition-valid sub-cells that fall on a protected area.
+    // The base indicator is NaN where condition is NaN so the average shares the cell-weights valid
+    // set, making `num_cells * pa` the number of protected cells at every level. On geographic
+    // grids `num_cells` is an area, and the product the protected area up to how much latitude
+    // varies within the cell. When disabled, no gating is applied and the output is identical
+    // to the original PARC path.
     let pa: Option<Vec<Array2<f32>>> = pa_to_pa.then(|| {
+        let unprotected = pa_mask.unwrap_or(mask_array);
         let pa_indicator = Array2::<f32>::from_shape_fn((nrows, ncols), |(i, j)| {
             if cond_base[[i, j]].is_nan() {
                 f32::NAN
-            } else if !mask_array[[i, j]] {
+            } else if !unprotected[[i, j]] {
                 1.0
             } else {
                 0.0
@@ -631,7 +701,9 @@ mod tests {
         let sample_cells = [(0, 1), (3, 5), (6, 8), (12, 13)];
 
         // Frozen CPU outputs from before the dense-array rewrite, including fringe links,
-        // traversal fallback and missing similarities. Allow platform float-math variation.
+        // traversal fallback and missing similarities. Allow platform float-math variation. They
+        // anchor the legacy graphs that the f64 reference (`legacy::canonical`) is built on;
+        // production's values are in `multilevel_values`.
         for (mode, beri, pa_to_pa, expected) in [
             (
                 WindowMode::Circular,
@@ -742,27 +814,27 @@ mod tests {
         }
     }
 
-    // The production path at the frozen sample cells. Validated against the canonical reference
-    // (`legacy::frozen::print_multilevel`), whose values equal the frozen ones exactly there.
+    // The production path at sample cells, with values from the f64 reference
+    // (`legacy::canonical::tests::print_multilevel`)
     #[test]
     fn multilevel_values() {
         let cells = [(0, 1), (3, 5), (6, 8), (12, 13)];
         for (mode, beri, pa_to_pa, expected) in [
-            (WindowMode::Circular, false, false, [0.035036724, 0.060928639, 0.057472181, 0.023413222]),
-            (WindowMode::Circular, false, true, [0.031013189, 0.051940750, 0.050136760, 0.017623197]),
-            (WindowMode::Circular, true, false, [0.287769228, 0.330879152, 0.336351663, 0.270322204]),
-            (WindowMode::Circular, true, true, [0.287769228, 0.330879152, 0.336351663, 0.270322204]),
-            (WindowMode::Square, false, false, [0.036365397, 0.062699854, 0.057887629, 0.023465034]),
-            (WindowMode::Square, false, true, [0.032288730, 0.053552385, 0.050358951, 0.017685590]),
-            (WindowMode::Square, true, false, [0.288273066, 0.334522188, 0.339534730, 0.269480884]),
-            (WindowMode::Square, true, true, [0.288273066, 0.334522188, 0.339534730, 0.269480884]),
+            (WindowMode::Circular, false, false, [0.035048712, 0.060955435, 0.057493471, 0.023422170]),
+            (WindowMode::Circular, false, true, [0.031024139, 0.051964313, 0.050155673, 0.017629460]),
+            (WindowMode::Circular, true, false, [0.287772715, 0.330885977, 0.336357504, 0.270324707]),
+            (WindowMode::Circular, true, true, [0.287772715, 0.330885977, 0.336357504, 0.270324707]),
+            (WindowMode::Square, false, false, [0.036377102, 0.062731005, 0.057909112, 0.023474086]),
+            (WindowMode::Square, false, true, [0.032299470, 0.053579751, 0.050377980, 0.017691970]),
+            (WindowMode::Square, true, false, [0.288276345, 0.334530979, 0.339540899, 0.269483536]),
+            (WindowMode::Square, true, true, [0.288276345, 0.334530979, 0.339540899, 0.269483536]),
         ] {
             let f = crate::testkit::Fixture::multilevel(mode, beri, pa_to_pa);
             let output = conn(&f.inputs(), &f.config()).unwrap();
             for (cell, expected) in cells.iter().zip(expected) {
                 let actual = output[*cell];
                 assert!(
-                    (actual - expected).abs() <= 1.0e-6,
+                    (actual - expected).abs() <= 2.0e-7,
                     "{mode:?}, beri={beri}, pa_to_pa={pa_to_pa}, cell={cell:?}: {actual} != {expected}"
                 );
             }

@@ -1,16 +1,16 @@
 use crate::affine::Affine;
 use crate::climate::{part_sims, Climate};
-use crate::crossing::{mixed_weight, reference_weight, Part};
+use crate::crossing::{land_weight, mixed_weight, reference_weight, Part};
 use crate::distances;
 use crate::gate::{Gate, MIXED};
 use crate::strict::{Strict, MULTI};
-use crate::graph::{geo_cost, Csr, Edge, Nodes, COLS, NONE, ROWS};
+use crate::graph::{Csr, Edge, Nodes, COLS, NONE, ROWS};
 use crate::metrics;
 use crate::routing::Router;
 use crate::tables::{Row, Tables, BOUNDED, STATUSES, SYNTHETIC};
 use crate::template::{Geom, Outer, RowShape, Shape, Templates};
 use crate::window::WindowMode;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use ndarray::{Array2, CowArray, Ix2};
 
 /// NoData crossing mode of a call, fixed per call so the default path stays as it was.
@@ -51,6 +51,12 @@ pub struct Context<'a> {
 impl Context<'_> {
     pub fn n_scen(&self) -> usize {
         self.climate.as_ref().map_or(0, Climate::scenarios)
+    }
+
+    /// Most cells that one focal cell's window can hold: at each level, those of its search box inside
+    /// the tile's level grid.
+    pub fn window_cells(&self) -> usize {
+        self.cond.iter().zip(&self.templates.shapes).map(|(cond, shape)| shape.len().min(cond.len())).sum()
     }
 
     /// Whether the tile's base cell (i, j) is land or crossable NoData (crossing modes).
@@ -145,26 +151,22 @@ impl Grid {
     }
 }
 
-/// Table entries of the eight same-level slots for one source row (`Tables::row`), with each
-/// hit's distance cost (the intact cost into a node of reference weight 1), read once for every
-/// node of that row.
+/// Table entries of the eight same-level slots for one source row (`Tables::row`), read once for
+/// every node of that row.
 struct Slots<'t> {
     row: Row<'t>,     // every slot, links included
     key: i32,         // source row on geographic grids, 0 on projected ones
     dist: [f32; 8],   // same-level slots
     status: [u8; 8],
-    geo: [u32; 8],    // geo_cost of each hit's distance
 }
 
 impl<'t> Slots<'t> {
     fn new(ctx: &'t Context, l: usize, i: i32) -> Self {
         let key = if ctx.is_geo { i } else { 0 };
         let row = ctx.tables.row(l, key);
-        let mut slots = Self { row, key, dist: [0.0; 8], status: [0; 8], geo: [0; 8] };
+        let mut slots = Self { row, key, dist: [0.0; 8], status: [0; 8] };
         for k in 0..8 {
-            let (d, status) = row.get(k);
-            (slots.dist[k], slots.status[k]) = (d, status);
-            slots.geo[k] = if status <= BOUNDED { geo_cost(d) } else { 0 };
+            (slots.dist[k], slots.status[k]) = row.get(k);
         }
         slots
     }
@@ -192,7 +194,7 @@ pub struct Scratch {
     first: Vec<(i32, i32)>,    // local cell of each level's first box candidate
     src: Vec<(i32, i32)>,      // local cell of the source at each level
     parity: Vec<usize>,        // parent-grid parity of the source's cell, per level
-    numerator: Vec<f32>,       // BERI scenario accumulator
+    numerator: Vec<f64>,       // BERI scenario accumulator
     pub counts: [u64; STATUSES], // edges by distance-table status
     pub source: u32,           // NONE when the focal cell is not in its own window
     pub isolated: bool,
@@ -204,21 +206,24 @@ pub struct Scratch {
     window: RowShape,     // coarsest level's window where it depends on the focal row
 }
 
+/// Edges per node that `Scratch` has room for: eight neighbours and four links to the next level
+const NODE_EDGES: usize = 12;
+
+/// Most cells of one focal cell's window whose edges `Csr` can index in u32
+pub const MAX_CELLS: usize = u32::MAX as usize / NODE_EDGES;
+
 impl Scratch {
     /// Scratch sized for this call's largest windows inside the tile, so cells never allocate.
     pub fn new(ctx: &Context) -> Self {
         let mut scratch = Self::default();
         let n_levels = ctx.levels.len();
-        let mut nodes = 0;
+        let nodes = ctx.window_cells();
         for l in 0..n_levels {
-            // A level admits at most the search box's cells inside the tile's level grid
             let (height, width) = ctx.cond[l].dim();
             let side = ctx.templates.shapes[l].side;
-            let cells = ctx.templates.shapes[l].len().min(height * width);
             let mut grid = Grid::default();
             grid.index.reserve(Grid::padded((height.min(side.0 as usize), width.min(side.1 as usize))));
             scratch.grids.push(grid);
-            nodes += cells;
         }
         scratch.first = vec![(0, 0); n_levels];
         scratch.src = vec![(0, 0); n_levels];
@@ -241,8 +246,8 @@ impl Scratch {
         }
         n.sims.reserve((nodes + 1) * ctx.n_scen());
         scratch.csr.offsets.reserve(nodes + 2);
-        scratch.csr.edges.reserve(12 * nodes);
-        scratch.router.reserve(nodes + 1, 12 * nodes);
+        scratch.csr.edges.reserve(NODE_EDGES * nodes);
+        scratch.router.reserve(nodes + 1, NODE_EDGES * nodes);
         scratch.ranges.reserve(n_levels);
         scratch.bounds.reserve(n_levels);
         scratch.numerator.reserve(ctx.n_scen());
@@ -263,7 +268,7 @@ impl Scratch {
             + self.grids.capacity() * std::mem::size_of::<Grid>()
             + (self.first.capacity() + self.src.capacity()) * 8
             + self.parity.capacity() * 8
-            + self.numerator.capacity() * 4
+            + self.numerator.capacity() * 8
             + std::mem::size_of_val(&self.counts)
             + (self.piece.capacity() + self.pieces.capacity()) * 2
             + self.multi.capacity() * 4
@@ -271,11 +276,11 @@ impl Scratch {
             + self.window.bytes()
     }
 
-    /// Indicator value of focal cell ij; fails on a path-cost overflow.
+    /// Indicator value of focal cell ij; fails when a path length or the score has no f32 value.
     pub fn eval(&mut self, ctx: &Context, i: usize, j: usize) -> Result<f32> {
         self.build(ctx, i, j);
         self.route(ctx)?;
-        Ok(self.score(ctx))
+        self.score(ctx)
     }
 
     /// Nodes and edges of focal cell ij. `eval`'s steps are separate functions so diagnostics
@@ -521,7 +526,7 @@ impl Scratch {
         n.frac.push(fraction);
         n.cond.push(condition);
         n.trav.push(t);
-        n.weight.push((1.0 - ctx.factor) * t + ctx.factor);
+        n.weight.push(land_weight(t, ctx.factor));
         n.reference.push(1.0);
         n.count.push(weight * fraction);
         n.pa.push(pa_value);
@@ -661,18 +666,17 @@ impl Scratch {
                     }
                     let multi_v = st.body(l, self.multi[v0 as usize]);
                     let status = slots.status[k];
-                    let (dist, geo) = if status <= BOUNDED {
-                        (slots.dist[k], slots.geo[k])
+                    let dist = if status <= BOUNDED {
+                        slots.dist[k]
                     } else {
-                        let d = far(&transform, (i, j), &transform, self.nodes.cell[v0 as usize], ctx.is_geo);
-                        (d, geo_cost(d))
+                        far(&transform, (i, j), &transform, self.nodes.cell[v0 as usize], ctx.is_geo)
                     };
                     if multi_u.is_none() && multi_v.is_none() {
                         // Two single pieces: their touch bit, else the precomputed relaxed bit
                         if touching || relaxed & (1 << k) != 0 {
                             self.counts[status as usize] += 1;
                             let (w, r) = (self.nodes.weight[v0 as usize], self.nodes.reference[v0 as usize]);
-                            self.csr.edges.push(Edge::with_ref(v0, w, r, dist, geo));
+                            self.csr.edges.push(Edge::new(v0, w, r, dist));
                         }
                         continue;
                     }
@@ -690,7 +694,7 @@ impl Scratch {
                         self.counts[status as usize] += 1;
                         let v = v0 + b as u32;
                         let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
-                        self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo));
+                        self.csr.edges.push(Edge::new(v, w, r, dist));
                     }
                     self.linked = linked;
                 }
@@ -757,7 +761,7 @@ impl Scratch {
     fn edge(&mut self, v: u32, dist: f32, status: u8) {
         self.counts[status as usize] += 1;
         let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
-        self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo_cost(dist)));
+        self.csr.edges.push(Edge::new(v, w, r, dist));
     }
 
     /// Edges of every node in node order: same-level queen neighbours in COLS/ROWS order, then
@@ -792,12 +796,12 @@ impl Scratch {
                     let status = slots.status[k];
                     self.counts[status as usize] += 1;
                     let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
-                    self.csr.edges.push(if status <= BOUNDED {
-                        Edge::with_ref(v, w, r, slots.dist[k], slots.geo[k])
+                    let dist = if status <= BOUNDED {
+                        slots.dist[k]
                     } else {
-                        let d = far(&transform, (i, j), &transform, self.nodes.cell[v as usize], ctx.is_geo);
-                        Edge::with_ref(v, w, r, d, geo_cost(d))
-                    });
+                        far(&transform, (i, j), &transform, self.nodes.cell[v as usize], ctx.is_geo)
+                    };
+                    self.csr.edges.push(Edge::new(v, w, r, dist));
                 }
 
                 let eligible = match ctx.mode {
@@ -819,7 +823,7 @@ impl Scratch {
                                 far(&transform, (i, j), &upper, self.nodes.cell[v as usize], ctx.is_geo)
                             };
                             let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
-                            self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo_cost(dist)));
+                            self.csr.edges.push(Edge::new(v, w, r, dist));
                         }
                     }
                 }
@@ -852,32 +856,33 @@ impl Scratch {
         for u in 0..self.nodes.len() {
             if u == s {
                 let (w, r) = (self.nodes.weight[s], self.nodes.reference[s]);
-                self.csr.edges.push(Edge::with_ref(fake, w, r, dist, geo_cost(dist)));
+                self.csr.edges.push(Edge::new(fake, w, r, dist));
             }
             self.csr.close();
         }
     }
 
-    /// BERI or connectedness of the routed destinations, averaged over lambdas.
-    pub(crate) fn score(&mut self, ctx: &Context) -> f32 {
+    /// BERI or connectedness of the routed destinations, averaged over lambdas; fails when it is too
+    /// large for an f32 (`metrics::beri_score`).
+    pub(crate) fn score(&mut self, ctx: &Context) -> Result<f32> {
         if ctx.lambdas.is_empty() {
-            0.0
-        } else {
-            let (paths, nodes, numerator) = (&self.router.paths, &self.nodes, &mut self.numerator);
-            let sum: f32 = ctx
-                .lambdas
-                .iter()
-                .map(|&lambda| {
-                    if ctx.climate.is_some() {
-                        metrics::beri_score(paths, nodes, ctx.n_scen(), lambda, numerator)
-                    } else {
-                        metrics::connectedness(paths, nodes, lambda)
-                    }
-                })
-                .sum();
-
-            sum / ctx.lambdas.len() as f32
+            return Ok(0.0);
         }
+        let (paths, nodes, numerator) = (&self.router.paths, &self.nodes, &mut self.numerator);
+        let sum: f64 = ctx
+            .lambdas
+            .iter()
+            .map(|&lambda| {
+                if ctx.climate.is_some() {
+                    metrics::beri_score(paths, nodes, ctx.n_scen(), lambda, numerator)
+                } else {
+                    metrics::connectedness(paths, nodes, lambda)
+                }
+            })
+            .sum();
+        let score = (sum / ctx.lambdas.len() as f64) as f32;
+        ensure!(score.is_finite(), metrics::OVERFLOW);
+        Ok(score)
     }
 }
 
@@ -899,7 +904,7 @@ pub mod tests {
     use crate::core::prepare;
     use crate::template::link_slot;
     use rayon::prelude::*;
-    use crate::legacy::canonical::{edge_order, encode};
+    use crate::legacy::canonical::{self, edge_order, encode};
     use crate::legacy::Prepared;
     use crate::testkit::Fixture;
 
@@ -930,7 +935,7 @@ pub mod tests {
         pub status: [u64; STATUSES], // table hits, then fallback reasons
         pub ulp1: u64,               // distances one f32 ulp from the legacy value
         pub ulp_more: u64,           // distances further away
-        pub cost_mismatch: u64,      // adjusted or intact integer costs that differ
+        pub error: f64,              // largest difference of a score from the f64 reference
     }
 
     impl Tally {
@@ -939,7 +944,7 @@ pub mod tests {
             self.status.iter_mut().zip(other.status).for_each(|(a, b)| *a += b);
             self.ulp1 += other.ulp1;
             self.ulp_more += other.ulp_more;
-            self.cost_mismatch += other.cost_mismatch;
+            self.error = self.error.max(other.error);
         }
     }
 
@@ -966,7 +971,10 @@ pub mod tests {
         compare_tally(ctx, prepared, s, i, j, &mut tally)
     }
 
-    /// `compare_cell`, also counting table hits, fallbacks and distance differences.
+    /// Largest difference allowed between a score and the f64 reference: f32 rounding of the kernels.
+    pub const SCORE_TOL: f64 = 2.0e-7;
+
+    /// `compare_cell`, also counting table hits, fallbacks and distance and score differences.
     pub fn compare_tally(
         ctx: &Context,
         prepared: &Prepared,
@@ -1000,8 +1008,8 @@ pub mod tests {
         let real_nodes = u;
         assert!(s.nodes.len() == real_nodes || (s.isolated && s.nodes.len() == real_nodes + 1));
 
-        // Directed edges in canonical order, with distances and both integer costs
-        let graph = prepared.graph(i, j, &windows);
+        // Directed edges in canonical order, with their adjusted and intact lengths
+        let graph = canonical::graph(prepared, i, j, &windows, None);
         let keys = edge_order(&graph, ctx.offsets);
         let mut ordered = Vec::new();
         if s.source != NONE && !(s.isolated && ctx.pa_to_pa) {
@@ -1014,19 +1022,14 @@ pub mod tests {
                     let slot = edge_slot(ctx, s, u, edge.to as usize);
                     tally.status[ctx.tables.get(level, s.nodes.cell[u].0, slot).1 as usize] += 1;
                     tally.edges += 1;
-                    let ulps = (edge.dist.to_bits() as i64 - legacy.geo_dist.to_bits() as i64).abs();
+                    let ulps = (edge.geo.to_bits() as i64 - legacy.geo_dist.to_bits() as i64).abs();
                     tally.ulp1 += (ulps == 1) as u64;
                     tally.ulp_more += (ulps > 1) as u64;
-                    let adj_cost = (legacy.adj_dist * 100.0).round() as u32;
-                    let geo_cost = (legacy.geo_dist * 100.0).round() as u32;
-                    tally.cost_mismatch += (edge.adj_cost != adj_cost || edge.ref_cost != geo_cost) as u64;
                     assert_eq!(
-                        [edge.adj, edge.dist].map(f32::to_bits),
+                        [edge.adj, edge.geo].map(f32::to_bits),
                         [legacy.adj_dist, legacy.geo_dist].map(f32::to_bits),
                         "{at}, edge {key:?}"
                     );
-                    assert_eq!(edge.adj_cost, (legacy.adj_dist * 100.0).round() as u32);
-                    assert_eq!(edge.ref_cost, (legacy.geo_dist * 100.0).round() as u32);
                     ordered.push(key);
                 }
             }
@@ -1038,35 +1041,30 @@ pub mod tests {
             assert!(graph.data.is_empty(), "{at}");
         }
 
-        // Both trees, path sums and the final value
-        let routed = graph.route(graph.to_adjacency_in(&keys));
-        let ids = &routed.adjacency.nodes;
-        if !ordered.is_empty() {
-            for (tree, legacy) in [(&s.router.altered, &routed.altered), (&s.router.intact, &routed.intact)] {
-                let order: Vec<u64> = tree.order.iter().map(|&v| node_id(ctx, s, v as usize)).collect();
-                let expected: Vec<u64> = legacy.order.iter().map(|&v| ids[v]).collect();
-                assert_eq!(order, expected, "{at}: settlement order");
-                for (&v, &lv) in tree.order.iter().zip(&legacy.order).skip(1) {
-                    let parent = node_id(ctx, s, tree.parent[v as usize] as usize);
-                    assert_eq!(parent, ids[legacy.parent[lv]], "{at}: parent");
-                    assert_eq!(tree.cost[v as usize], legacy.cost[lv], "{at}: path cost");
-                }
-            }
-        }
+        // Destinations, both path lengths and the final value. The lengths are the same sums whatever
+        // the search, so they are equal; settlement is in order of adjusted length
+        let reached = canonical::reach(&graph);
         let paths = &s.router.paths;
-        assert_eq!(paths.len(), routed.paths.len(), "{at}: destinations");
-        for (k, legacy) in routed.paths.iter().enumerate() {
+        assert_eq!(paths.len(), reached.paths.len(), "{at}: destinations");
+        for k in 0..paths.len() {
             let v = paths.node[k] as usize;
+            let (adj, geo, edge) = reached.paths[&node_id(ctx, s, v)];
+            assert_eq!([s.router.altered.cost[v], s.router.intact.cost[v]], [adj, geo], "{at}: path lengths");
+            assert_eq!([paths.adj[k], paths.geo[k]], [adj as f32, geo as f32], "{at}: path lengths");
+            assert!(paths.adj[k] >= paths.geo[k], "{at}: adjusted path shorter than the intact one");
+            assert!(k == 0 || paths.adj[k] >= paths.adj[k - 1], "{at}: settlement order");
             assert_eq!(
-                [paths.adj[k], paths.geo[k], s.nodes.cond[v], s.nodes.pa[v], s.nodes.count[v]].map(f32::to_bits),
-                [legacy.adj_dist, legacy.geo_dist, legacy.condition, legacy.pa, legacy.num_cells].map(f32::to_bits),
+                [s.nodes.cond[v], s.nodes.pa[v], s.nodes.count[v]].map(f32::to_bits),
+                [edge.condition, edge.pa, edge.num_cells].map(f32::to_bits),
                 "{at}: destination {k}"
             );
             for scen in 0..n_scen {
-                assert_eq!(bits(legacy.similarities[scen]), s.nodes.sims[v * n_scen + scen].to_bits());
+                assert_eq!(bits(edge.similarities[scen]), s.nodes.sims[v * n_scen + scen].to_bits());
             }
         }
-        assert_eq!(value.to_bits(), prepared.score(&routed.paths).to_bits(), "{at}: value");
+        let error = (value as f64 - reached.score(prepared)).abs();
+        assert!(error <= SCORE_TOL, "{at}: value {value}, off by {error}");
+        tally.error = tally.error.max(error);
         ordered.len()
     }
 
@@ -1115,17 +1113,21 @@ pub mod tests {
         }
     }
 
-    // Identical output for 1, 2 and all available threads, equal to the canonical reference
+    // Identical output for 1, 2 and all available threads, and equal to the f64 reference within
+    // rounding
     #[test]
     fn thread_counts() {
         for seed in [3, 8, 21, 42, 77] {
             let f = Fixture::random(seed);
-            let canonical = f.canonical(None);
+            let mut first = None;
             for threads in [1, 2, num_cpus::get().max(3)] {
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
                 let out = pool.install(|| crate::core::conn(&f.inputs(), &f.config()).unwrap());
-                assert!(crate::testkit::same_bits(&out, &canonical), "seed {seed}, {threads} threads");
+                let first = first.get_or_insert_with(|| out.clone());
+                assert!(crate::testkit::same_bits(&out, first), "seed {seed}, {threads} threads");
             }
+            let d = crate::testkit::diff(&first.unwrap(), &f.canonical(None));
+            assert!(d.mask_mismatch == 0 && d.max_abs <= SCORE_TOL, "seed {seed}: {d:?}");
         }
     }
 
@@ -1453,13 +1455,13 @@ pub mod tests {
         total
     }
 
-    // Table hits, fallbacks, one-ulp distance changes and integer-cost mismatches on fixtures
+    // Table hits, fallbacks, one-ulp distance changes and score errors on fixtures
     #[test]
     fn table_tally() {
         let fixtures = (0..300).map(Fixture::random).chain((0..20).flat_map(Fixture::focused));
         let tally = tally_fixtures(fixtures.chain((0..40).map(Fixture::thresholds)));
         println!("{tally:?}");
-        assert_eq!((tally.ulp1, tally.ulp_more, tally.cost_mismatch), (0, 0, 0));
+        assert_eq!((tally.ulp1, tally.ulp_more), (0, 0));
         assert!(tally.status[crate::tables::EXACT as usize] > 0);
         assert!(tally.status[crate::tables::BOUNDED as usize] > 0);
         let skew = tally_fixtures((0..20).map(Fixture::skewed));
@@ -1467,8 +1469,8 @@ pub mod tests {
         assert_eq!(skew.status[crate::tables::SKEW as usize], skew.edges);
     }
 
-    // Canonical with table distances injected after its edge set is built equals Optimized, and
-    // passes the predeclared distance-only criterion against canonical with legacy distances
+    // Table distances injected into the f64 reference after its edge set is built change its scores by
+    // rounding alone, and production equals the reference on them
     #[test]
     fn injected_canonical() {
         let fixtures = (0..80).map(Fixture::random).chain((0..20).map(Fixture::thresholds));
@@ -1477,13 +1479,9 @@ pub mod tests {
             let inject = table_inject(&ctx);
             let injected = f.canonical(Some(&inject));
             let optimized = crate::core::conn(&f.inputs(), &f.config()).unwrap();
-            assert!(crate::testkit::same_bits(&optimized, &injected), "fixture {n}");
-            let reference = f.canonical(None);
-            for (&a, &b) in injected.iter().zip(&reference) {
-                assert_eq!(a.is_finite(), b.is_finite());
-                if b.is_finite() {
-                    assert!((a - b).abs() <= 1.0e-7 + 1.0e-6 * b.abs(), "fixture {n}: {a} vs {b}");
-                }
+            for other in [optimized, f.canonical(None)] {
+                let d = crate::testkit::diff(&other, &injected);
+                assert!(d.mask_mismatch == 0 && d.max_abs <= SCORE_TOL, "fixture {n}: {d:?}");
             }
         }
     }

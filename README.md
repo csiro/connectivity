@@ -24,18 +24,20 @@ This repository implements an efficient multi-resolution least-cost algorithm fo
 > | Rust engine, [`connectivity-core`](crates/connectivity-core/README.md) | 0.3.0 | 0.4.0 |
 > | [Eco-Connectivity Studio](studio/README.md) | 0.2.0 | 0.3.0 |
 >
-> **Reassess potentially affected results with a corrected version.**
+> **Please update to the corrected version once available and reassess any potentially affected results.**
 
 ## Packages
 
 Each package has its own installation instructions, documentation and changelog:
 
-| Package | Directory | Install |
-|---|---|---|
-| Python, [`eco-connectivity`](https://pypi.org/project/eco-connectivity/) (imported as `connectivity`) | [`python/`](python/) | `pip install eco-connectivity` |
-| R, [`connectivity`](https://CRAN.R-project.org/package=connectivity) | [`r/connectivity/`](r/connectivity/) | `install.packages("connectivity")` |
-| Rust, [`connectivity-core`](https://crates.io/crates/connectivity-core) | [`crates/connectivity-core/`](crates/connectivity-core/) | `connectivity-core = "0.3"` in `Cargo.toml` |
-| Desktop app and CLI, [Eco-Connectivity Studio](studio/README.md) for Windows, macOS and Linux | [`studio/`](studio/) | Installers from the [Studio release](https://github.com/csiro/connectivity/releases/tag/studio-v0.2.0) |
+| Package | Engine | Directory | Install |
+|---|---|---|---|
+| Python, [`eco-connectivity`](https://pypi.org/project/eco-connectivity/) (imported as `connectivity`) | `0.3.0` | [`python/`](python/) | `pip install eco-connectivity` |
+| R, [`connectivity`](https://CRAN.R-project.org/package=connectivity) | `0.3.0` | [`r/connectivity/`](r/connectivity/) | `install.packages("connectivity")` |
+| Rust, [`connectivity-core`](https://crates.io/crates/connectivity-core) | — | [`crates/connectivity-core/`](crates/connectivity-core/) | `connectivity-core = "0.3"` in `Cargo.toml` |
+| Desktop app and CLI, [Eco-Connectivity Studio](studio/README.md) for Windows, macOS and Linux | `0.3.0` | [`studio/`](studio/) | Installers from the [Studio release](https://github.com/csiro/connectivity/releases/tag/studio-v0.2.0) |
+
+Engine versions refer to the latest published release of each interface. The engine version used for an individual analysis is recorded in its run log.
 
 ## Development
 

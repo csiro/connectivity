@@ -1,9 +1,8 @@
 """Regression tests for the Python workflows on the bundled Tasmania example data.
 
 Exact checks (NaN placement, identical repeats, seamless tiles, Connected Habitat
-post-processing) are platform independent; the frozen means come from the 2.5.0 build, run with
-the legacy NoData handling (`nodata_crossing=None`) that 2.5.0 had, and allow for floating-point
-differences between platforms.
+post-processing) are platform independent; the frozen means allow for floating-point differences
+between platforms.
 """
 
 import warnings
@@ -16,6 +15,7 @@ from affine import Affine
 import connectivity as cn
 import rust_conn
 from connectivity import example_data_path
+from connectivity import rastio
 from connectivity.rastio import _auto_levels, read_raster
 from connectivity.utils import _crop_array
 
@@ -27,18 +27,19 @@ THREADS = 4
 SHAPE = (516, 588)
 RTOL = 1e-5
 SHORT = dict(levels=[2, 4], outer_window=3, window_size=3, n_threads=THREADS)
-LEGACY = dict(nodata_crossing=None)  # the NoData handling of 2.x, which FROZEN comes from
+LEGACY = dict(nodata_crossing=None)  # the NoData handling of 2.x, which FROZEN uses
 
-# Frozen from the 2.5.0 build (default parameters unless noted, window_size 5), reproduced with
-# LEGACY; the R package 0.1.0 gives the same means to within 1e-7 relative
+# Means of the f64 engine (default parameters unless noted, window_size 5). Every cell agrees with
+# an f64 calculation on the same graphs to 1e-7; 2.5.0's rounded path costs gave means that differ
+# by up to 6e-4 relative
 FROZEN = {
-    "connectedness": 0.36226272030321477,
-    "parc": 0.6971164168245471,
-    "parc_pa_to_pa": 0.5655157079463478,
-    "beri": 0.4077840752430562,
-    "beri_current": 0.46763685714287495,
-    "resistance": 0.31148093179243047,
-    "square_short": 0.4180251384944627,  # square windows, levels [2, 4, 8], outer_window 5
+    "connectedness": 0.3621067514355213,
+    "parc": 0.6967334219290383,
+    "parc_pa_to_pa": 0.5651665813581837,
+    "beri": 0.407775222607516,
+    "beri_current": 0.4676257216275008,
+    "resistance": 0.31136921942014933,
+    "square_short": 0.4178707299667484,  # square windows, levels [2, 4, 8], outer_window 5
 }
 
 
@@ -529,8 +530,7 @@ def test_crossing_indicators():
         assert not np.array_equal(bits(beri), bits(plain)) and np.nanmax(beri) <= 1
         gated = cn.connectedness(condition_file=COND, pa_file=PA, pa_to_pa=True, **settings)
         np.testing.assert_array_equal(np.isfinite(gated), np.isfinite(parc))
-        # Routing's 10 m rounding of path lengths can lift a score just above 1, as without a crossing
-        assert np.nanmin(gated) >= 0 and np.nanmax(gated) <= 1.002
+        assert np.nanmin(gated) >= 0 and np.nanmax(gated) <= 1
 
 
 def test_crossing_settings(capsys):
@@ -625,12 +625,11 @@ def test_signatures():
                                   bits(cn.beri(condition_file=COND, current_file=CURRENT, **SHORT)))
 
 
-# Frozen from the 3.0.1-dev0 build with the default strict crossing at 1 km (regression values,
-# not independent ones), whose intact reference path pays the crossing cost; the legacy values
-# are FROZEN
+# As FROZEN, with the default strict crossing at 1 km, whose intact reference path pays the
+# crossing cost
 FROZEN_STRICT = {
-    "connectedness": 0.36719697439514853,
-    "beri": 0.4099616733146276,
+    "connectedness": 0.3670375717927865,
+    "beri": 0.40995145032115926,
 }
 
 
@@ -654,7 +653,7 @@ def test_default_crossing(connectedness):
     assert nanmean(beri) == pytest.approx(FROZEN_STRICT["beri"], rel=RTOL)
 
 
-def write_river(path, river=(20, 21), condition=1.0, climate=None):
+def write_river(path, river=(20, 21), condition=1.0, climate=None, nodata=np.nan):
     """A 30 x 40 raster of 1 km cells (EPSG:3577): land of `condition`, and NoData in the
     columns `river`, a river as wide as their count. With `climate`, a (bands, 30, 40) array,
     it is written instead, with NoData where the condition is."""
@@ -665,7 +664,7 @@ def write_river(path, river=(20, 21), condition=1.0, climate=None):
         values = climate.astype(np.float32)
     values = values.reshape((-1, 30, 40))
     profile = dict(driver="GTiff", width=40, height=30, count=values.shape[0], dtype="float32", crs="EPSG:3577",
-                   transform=transform, nodata=np.nan)
+                   transform=transform, nodata=nodata)
     with rasterio.open(path, "w", **profile) as dst:
         dst.write(values)
     return str(path)
@@ -677,10 +676,9 @@ RIVER = dict(levels=[2, 4, 8], window_size=3, outer_window=5, option=1, n_thread
 # The crossing cost is a movement cost per kilometre relative to intact land, independent of
 # max_cost, paid by the adjusted and the intact reference path alike. On intact land (condition 1)
 # every land cell costs 1 whatever max_cost is, so results do not depend on max_cost, and adjusted
-# paths equal intact ones up to routing's 10 m rounding of path lengths, so the river does not
-# lower scores at any crossing cost. Water still shapes movement: with habitat in good condition
-# on one bank and poor on the other, a dearer crossing makes the far bank count for less, which
-# raises scores on the good bank and lowers them on the poor one
+# paths equal intact ones, so every score is 1 at any crossing cost. Water still shapes movement:
+# with habitat in good condition on one bank and poor on the other, a dearer crossing makes the far
+# bank count for less, which raises scores on the good bank and lowers them on the poor one
 def test_crossing_cost(tmp_path):
     intact = write_river(tmp_path / "intact.tif")
     cross = dict(nodata_crossing="strict", crossing_width=1.5)
@@ -688,7 +686,7 @@ def test_crossing_cost(tmp_path):
             for m in (1.0, 2.0, 20.0) for c in (1, 4, 30)}
     for (m, c), out in runs.items():
         np.testing.assert_array_equal(bits(out), bits(runs[1.0, c]), err_msg=f"max_cost {m} cost {c}")
-        assert np.nanmin(out) > 0.998 and np.nanmax(out) < 1.002, (m, c)
+        assert np.nanmin(out) == np.nanmax(out) == 1, (m, c)
     # Good land in columns 0-19, the river in column 20 and poor land in columns 21-39; costs
     # below, above and far above max_cost
     river = write_river(tmp_path / "river.tif", condition=np.where(np.arange(40) < 20, 1.0, 0.2))
@@ -861,7 +859,7 @@ def test_resolution_info(tmp_path, capsys):
         return text, {int(line.split()[0]): line.split() for line in table}
 
     text, table = rows(outer_window=9)
-    assert "Outer window: 9\n" in text and table[32][-2:] == ["267.2", "km"] and "Band cells" not in text
+    assert "Outer window: 9\n" in text and table[32][-2:] == ["266.9", "km"] and "Band cells" not in text
     # Level 32 from the window of level 16, 80 cells, to the radius; its cells at the highest latitude
     text, table = rows(radius_km=140, lat_correction=True)
     cell = 6371 * np.pi / 180 / 120
@@ -883,3 +881,253 @@ def test_resolution_info(tmp_path, capsys):
                          (dict(levels="auto"), "levels='auto' needs radius_km")):
         with pytest.raises(ValueError, match=message):
             cn.resolution_info(COND, **bad)
+
+
+def write_cells(path, values, west, north, dx, dy=None, nodata=np.nan):
+    """`values` on a longitude/latitude grid of `dx` x `dy` degree cells from its north-west corner."""
+    values = np.asarray(values, dtype=np.float32)
+    profile = dict(driver="GTiff", width=values.shape[1], height=values.shape[0], count=1, dtype="float32",
+                   crs="EPSG:4326", transform=Affine(dx, 0, west, 0, -(dy or dx), north), nodata=nodata)
+    with rasterio.open(path, "w", **profile) as dst:
+        dst.write(values, 1)
+    return str(path)
+
+
+def cell_box(path, row0, row1, col0, col1):
+    """A polygon over rows and columns [row0, row1) x [col0, col1), just inside their edges."""
+    import geopandas as gpd
+    from shapely.geometry import box
+
+    with rasterio.open(path) as src:
+        (x0, y1), (x1, y0) = src.transform * (col0 + 0.1, row0 + 0.1), src.transform * (col1 - 0.1, row1 - 0.1)
+        return gpd.GeoDataFrame(geometry=[box(x0, y0, x1, y1)], crs=src.crs)
+
+
+def same_tile(tile, whole, path, polygon):
+    """Whether `tile` is the part of `whole` that `polygon` touches, with NaN elsewhere."""
+    with rasterio.open(path) as src:
+        expected, _ = _crop_array(whole, src.transform, polygon)
+    np.testing.assert_array_equal(np.isfinite(tile), np.isfinite(expected))
+    np.testing.assert_array_equal(tile, expected)
+
+
+# The limit of 85 degrees is one of the focal cells: rows read around a polygon, and rows without
+# focal cells, may lie beyond it. Row 40 is centred at 85 degrees
+def test_latitude_limit(tmp_path):
+    rng = np.random.default_rng(3)
+    cond = write_cells(tmp_path / "cond.tif", 0.1 + 0.09 * rng.integers(0, 10, (90, 160)), 20, 85.405, 0.01)
+    protected = np.where(np.arange(90)[:, None] >= 40, 0.05, 0) * np.ones((1, 160))
+    pa = write_cells(tmp_path / "pa.tif", protected, 20, 85.405, 0.01)
+    everywhere = write_cells(tmp_path / "everywhere.tif", np.full((90, 160), 0.05), 20, 85.405, 0.01)
+    settings = dict(option=1, levels=[2, 4], window_size=3, lat_correction=True, n_threads=THREADS)
+    inside, beyond = cell_box(cond, 40, 60, 50, 90), cell_box(cond, 39, 60, 50, 90)
+    for extra in (dict(), dict(radius_km=30)):
+        assert np.isfinite(cn.connectedness(cond, polygon_mask=inside, **extra, **settings)).all()
+        for polygon in (beyond, None):
+            with pytest.raises(RuntimeError, match="lat_correction supports focal cells up to 85 degrees latitude"):
+                cn.connectedness(cond, polygon_mask=polygon, **extra, **settings)
+        for pa_to_pa in (False, True):
+            whole = cn.connectedness(cond, pa_file=pa, pa_to_pa=pa_to_pa, **extra, **settings)
+            assert np.isfinite(whole[40:]).all() and np.isnan(whole[:40]).all()
+            tile = cn.connectedness(cond, pa_file=pa, pa_to_pa=pa_to_pa, polygon_mask=inside, **extra, **settings)
+            same_tile(tile, whole, cond, inside)
+        # Protected cells beyond the limit are destinations of the polygon's cells, not focal cells
+        gated, parc = (cn.connectedness(cond, pa_file=everywhere, pa_to_pa=k, polygon_mask=inside, **extra, **settings)
+                       for k in (True, False))
+        assert np.isfinite(gated).all()
+        np.testing.assert_array_equal(bits(gated), bits(parc))
+        with pytest.raises(RuntimeError, match="lat_correction supports focal cells up to 85 degrees latitude"):
+            cn.connectedness(cond, pa_file=everywhere, polygon_mask=beyond, **extra, **settings)
+
+
+# PARC of a polygon is the whole raster's within it, with destinations in protected areas beyond it
+@pytest.mark.parametrize("settings", [SHORT, SHORT | LEGACY, SHORT | dict(lat_correction=True, radius_km=12)])
+def test_parc_polygon(settings):
+    import geopandas as gpd
+    from shapely.geometry import Point
+
+    with rasterio.open(COND) as src:
+        centre, crs, radius = src.transform * (300.5, 250.5), src.crs, 60 * src.transform.a
+    polygon = gpd.GeoDataFrame(geometry=[Point(centre).buffer(radius)], crs=crs)
+    for pa_to_pa in (False, True):
+        whole = cn.connectedness(COND, pa_file=PA, pa_to_pa=pa_to_pa, **settings)
+        tile = cn.connectedness(COND, pa_file=PA, pa_to_pa=pa_to_pa, polygon_mask=polygon, **settings)
+        same_tile(tile, whole, COND, polygon)
+
+
+# Cells twice as many degrees wide as high, which are as wide as high at 60 degrees and up to twice
+# as wide nearer the equator: levels="auto" follows the raster, and given levels the focal cells
+def test_rect_cells(tmp_path, capsys):
+    rng = np.random.default_rng(5)
+    km = 6371 * np.pi / 180
+    grid = write_cells(tmp_path / "rect.tif", 0.1 + 0.09 * rng.integers(0, 10, (160, 120)), 10, 66, 0.2, 0.1)
+    settings = dict(option=1, window_size=3, lat_correction=True, n_threads=THREADS)
+    widest = 0.2 * km * np.cos(np.radians(50))
+    radius = 3 * widest * 2 * 0.999  # just within the window of level 2 at 50 degrees
+    whole = cn.connectedness(grid, levels="auto", radius_km=radius, **settings)
+    assert "uses levels up to 2 for" in capsys.readouterr().out
+    np.testing.assert_array_equal(bits(whole), bits(cn.connectedness(grid, levels=[2], radius_km=radius, **settings)))
+    north = cell_box(grid, 0, 30, 20, 60)
+    same_tile(cn.connectedness(grid, levels="auto", radius_km=radius, polygon_mask=north, **settings), whole, grid, north)
+    assert "uses levels up to 2 for" in capsys.readouterr().out
+    # Level 4 has cells within the radius of the northern rows, but not of the southern ones
+    assert np.isfinite(cn.connectedness(grid, levels=[2, 4], radius_km=radius, polygon_mask=north, **settings)).all()
+    for polygon in (None, cell_box(grid, 130, 160, 20, 60)):
+        with pytest.raises(ValueError, match="leaves level 4 without cells, since the window of level 2 already"):
+            cn.connectedness(grid, levels=[2, 4], radius_km=radius, polygon_mask=polygon, **settings)
+    cn.resolution_info(grid, levels=[1, 2, 4], window_size=3, radius_km=radius, lat_correction=True)
+    text = capsys.readouterr().out
+    assert "coarsest of levels='auto'" in text and "too coarse for the radius" in text
+
+
+# Automatic levels stop once a window spans the raster, however large the radius, with the output of
+# any longer hierarchy, and a radius must reach beyond the focal cell
+def test_auto_bounds(tmp_path, capsys):
+    river = write_river(tmp_path / "river.tif", condition=np.where(np.arange(40) < 20, 1.0, 0.2))
+    settings = dict(option=1, window_size=3, n_threads=THREADS)
+    for radius in (500, 1e6, 1e300):
+        auto = cn.connectedness(river, levels="auto", radius_km=radius, **settings)
+        assert "uses levels up to 32 for" in capsys.readouterr().out
+    longer = cn.connectedness(river, levels=[2, 4, 8, 16, 32, 64, 128], radius_km=500, **settings)
+    np.testing.assert_array_equal(bits(auto), bits(longer))
+    for levels in ("auto", [1]):
+        for function in (cn.connectedness, cn.resolution_info):
+            with pytest.raises(ValueError, match="radius_km = 0.5 does not reach beyond the focal cell"):
+                function(river, levels=levels, radius_km=0.5)
+        assert np.isfinite(cn.connectedness(river, levels=levels, radius_km=0.51, **settings)).any()
+
+
+def test_correction_type(tmp_path):
+    river = write_river(tmp_path / "river.tif")
+    for value in ("False", "True", 0, 1, None):
+        for run in (lambda: cn.connectedness(river, lat_correction=value, **RIVER),
+                    lambda: cn.beri(river, current_file=river, lat_correction=value, n_threads=THREADS),
+                    lambda: cn.resolution_info(river, lat_correction=value)):
+            with pytest.raises(TypeError, match="lat_correction must be True or False, got"):
+                run()
+    np.testing.assert_array_equal(bits(cn.connectedness(COND, lat_correction=np.True_, **SHORT)),
+                                  bits(cn.connectedness(COND, lat_correction=True, **SHORT)))
+
+
+# Condition and PA must lie in [0, 1]; rounding beyond it is clipped, and larger values are an error
+def test_input_ranges(tmp_path):
+    column = np.arange(40)
+
+    def grid(name, cell, value, other):  # `value` in one column, `other` elsewhere
+        values = np.where(column == cell, value, other) * np.ones((30, 1))
+        return write_river(tmp_path / f"{name}.tif", climate=values)
+
+    def same(a, b):
+        np.testing.assert_array_equal(bits(a), bits(b))
+
+    run = lambda condition, **settings: cn.connectedness(condition, **settings, **RIVER)
+    half, one = grid("half", 0, 0.5, 0.5), grid("one", 7, 1.0, 0.5)
+    same(run(grid("over", 7, 1 + 5e-7, 0.5)), run(one))
+    percent, below = grid("percent", 0, 50, 50), grid("below", 7, -0.2, 0.5)
+    for bad, found in ((percent, "50 to 50"), (below, "-0.2 to 0.5")):
+        message = f"values must be in \\[0, 1\\] once divided by .*, but they range from {found}$"
+        with pytest.raises(ValueError, match=f"^condition_file {message}"):
+            run(bad)
+        with pytest.raises(ValueError, match=f"^pa_file {message}"):
+            run(one, pa_file=bad)
+        with pytest.raises(ValueError, match=f"^condition_file {message}"):
+            cn.beri(bad, current_file=one, n_threads=THREADS)
+    same(run(percent, scale=100), run(half))
+    # Resistance: infinite is the highest, finite values above 1 also but with a warning, and
+    # negative ones an error; cells without condition are not judged
+    gap = grid("gap", 20, np.nan, 0.5)
+    expected = run(gap, resistance_file=grid("top", 9, 1.0, 0.3))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        same(run(gap, resistance_file=grid("infinite", 9, np.inf, 0.3)), expected)
+        plain = run(gap, resistance_file=grid("plain", 0, 0.3, 0.3))
+        for value in (-0.5, 7.0):
+            same(run(gap, resistance_file=grid("water", 20, value, 0.3)), plain)
+    with pytest.warns(UserWarning, match=r"^30 cell\(s\) have resistance above 1, which costs as much as 1"):
+        same(run(gap, resistance_file=grid("high", 9, 7.0, 0.3)), expected)
+    with pytest.raises(ValueError, match="^resistance_file values must not be negative, but they go down to -0.5"):
+        run(gap, resistance_file=grid("low", 9, -0.5, 0.3))
+
+
+def test_resistance_pair(tmp_path):
+    # Two intact neighbours, 1 km apart. Only the destination's resistance enters the cost.
+    land = np.full((30, 40), np.nan, dtype="f")
+    land[1, 1:3] = 1
+    condition = write_river(tmp_path / "pair.tif", climate=land)
+
+    def score(value, nodata=np.nan, scale=None):
+        surface = np.full_like(land, -2)  # ignored outside habitat
+        surface[1, 1:3] = [0, value]
+        path = write_river(tmp_path / "resistance.tif", climate=surface, nodata=nodata)
+        return cn.connectedness(condition, resistance_file=path, resistance_scale=scale, option=1,
+                                lambdas=[1], max_cost=5, levels=[1], n_threads=1, **LEGACY)[1, 1]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assert score(1) == score(np.inf) == pytest.approx(np.exp(-4))
+        assert score(50, scale=100) == pytest.approx(np.exp(-2))
+        assert score(1 + 5e-7) == score(1)
+        assert score(-5e-7) == 1
+    with pytest.warns(UserWarning, match=r"^1 cell\(s\) have resistance above 1"):
+        assert score(2) == score(1)
+    for value in (-0.25, -np.inf):
+        with pytest.raises(ValueError, match="resistance_file values must not be negative"):
+            score(value)
+    for sentinel in (np.nan, -9999, 999, np.inf):
+        with pytest.warns(UserWarning, match=r"^1 cell\(s\) have valid condition but missing resistance"):
+            assert score(sentinel, nodata=sentinel) == 1
+
+
+def test_untagged_nan_mask(tmp_path):
+    land = np.ones((30, 40), dtype="f")
+    land[5, 5] = np.nan
+    whole = write_river(tmp_path / "whole.tif", climate=land, nodata=None)
+    tagged = write_river(tmp_path / "tagged.tif", climate=land)
+    np.testing.assert_array_equal(read_raster(whole)[1], np.isnan(land))
+    tiles = cn.make_tiles(whole, 2, 2)
+    for run, kwargs in ((cn.connectedness, dict(option=1)), (cn.beri, dict(current_file=tagged))):
+        settings = dict(**kwargs, levels="auto", radius_km=3, n_threads=1)
+        result = run(whole, **settings)
+        np.testing.assert_array_equal(np.isnan(result), np.isnan(land))
+        np.testing.assert_array_equal(result, run(tagged, **settings))
+        for i in range(len(tiles)):
+            tile = tiles.iloc[[i]]
+            same_tile(run(whole, polygon_mask=tile, **settings), result, whole, tile)
+
+    # All the rows beyond 85 degrees are missing, even without a NoData tag.
+    land[:10] = np.nan
+    polar = write_cells(tmp_path / "polar.tif", land, 0, 85.1, 0.01, nodata=None)
+    scores = cn.connectedness(polar, option=1, levels="auto", radius_km=5, lat_correction=True, n_threads=1)
+    np.testing.assert_array_equal(scores, land)
+
+
+def test_scale_validation(tmp_path):
+    path = write_river(tmp_path / "input.tif", condition=0.5)
+    for bad in (np.nan, np.inf, -np.inf, -1, True, "1"):
+        with pytest.raises(ValueError, match="scale must be"):
+            read_raster(path, scale=bad)
+        with pytest.raises(ValueError, match="second value of scale"):
+            cn.connectedness(path, pa_file=path, scale=(1, bad))
+        for run, kwargs in ((cn.connectedness, {}), (cn.beri, dict(current_file=path))):
+            with pytest.raises(ValueError, match="scale must be"):
+                run(path, scale=bad, **kwargs)
+            with pytest.raises(ValueError, match="resistance_scale must be"):
+                run(path, resistance_file=path, resistance_scale=bad, **kwargs)
+    expected = cn.connectedness(path, pa_file=path, resistance_file=path, **SHORT)
+    for scale in (None, 0, 1, np.float32(1)):
+        actual = cn.connectedness(path, pa_file=path, resistance_file=path,
+                                  scale=(scale, scale), resistance_scale=scale, **SHORT)
+        np.testing.assert_array_equal(actual, expected)
+
+
+# A run whose reach needs much memory says so before it reads anything
+def test_memory_notice(tmp_path, capsys, monkeypatch):
+    river = write_river(tmp_path / "river.tif")
+    settings = dict(option=1, window_size=3, n_threads=2, levels="auto", radius_km=20)
+    quiet = cn.connectedness(river, **settings)
+    assert "GB" not in capsys.readouterr().out
+    monkeypatch.setattr(rastio, "_MEMORY_GB", 0.0)
+    np.testing.assert_array_equal(bits(cn.connectedness(river, **settings)), bits(quiet))
+    assert "graphs of 2 threads, up to" in capsys.readouterr().out
+    cn.connectedness(river, **RIVER)
+    assert "GB" not in capsys.readouterr().out

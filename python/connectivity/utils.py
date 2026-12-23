@@ -24,6 +24,12 @@ def _is_number(value) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float, np.integer, np.floating))
 
 
+def _check_scale(value, name="scale") -> None:
+    """None, 0 and 1 leave the raster unchanged. Other divisors must be finite and positive."""
+    if value is not None and (not _is_number(value) or not math.isfinite(value) or value < 0):
+        raise ValueError(f"{name} must be None or a finite number >= 0, got {value!r}")
+
+
 def _normalise_crossing(nodata_crossing, crossing_width, crossing_cost):
     """The NoData crossing mode, "strict", "landmass" or None (legacy), after checking the
     width (km) and cost. Under None both are ignored, with a notice when they are changed."""
@@ -45,6 +51,27 @@ def _normalise_crossing(nodata_crossing, crossing_width, crossing_cost):
 
 # Default outer_window of connectedness() and beri()
 OUTER_WINDOW = 9
+
+
+def _check_correction(lat_correction) -> None:
+    """Checks `lat_correction`: a string such as "False" would otherwise turn it on."""
+    if not isinstance(lat_correction, (bool, np.bool_)):
+        raise TypeError(f"lat_correction must be True or False, got {lat_correction!r}")
+
+
+# How far a value may lie outside [0, 1] and still be taken as rounding, e.g. of a resampled raster
+_ROUNDING = 1e-6
+
+
+def _unit_values(array, name, scale):
+    """`array`, the values of raster `name`, within [0, 1] or NaN as the engine requires them."""
+    # fmin and fmax skip NaN, and give NaN without other values
+    low, high = np.fmin.reduce(array, axis=None), np.fmax.reduce(array, axis=None)
+    if low < -_ROUNDING or high > 1.0 + _ROUNDING:
+        raise ValueError(
+            f"{name} values must be in [0, 1] once divided by {scale}, but they range from {low:g} to {high:g}"
+        )
+    return np.clip(array, 0.0, 1.0) if low < 0.0 or high > 1.0 else array
 
 
 def _check_radius(radius_km, window_size) -> None:
@@ -209,6 +236,10 @@ def _make_traversal(cond_array: np.ndarray, res_array: np.ndarray | None) -> np.
 
     Notes
     -----
+    Values above 1, infinite ones included, cost as much as 1, the highest resistance; finite ones
+    raise a ``UserWarning``, since they may mean a missing ``resistance_scale``. Negative values
+    are an error. Only cells with valid condition are judged.
+
     Cells that are valid in condition but have no resistance value fall back to condition for
     traversal and raise a ``UserWarning`` reporting the count; their result is unchanged from a
     resistance-free run (no cell is dropped, so the valid domain never changes silently).
@@ -217,11 +248,24 @@ def _make_traversal(cond_array: np.ndarray, res_array: np.ndarray | None) -> np.
         return None
 
     res_nan = np.isnan(res_array)
+    used = ~np.isnan(cond_array)
+    if np.any(res_array[used] < -_ROUNDING):
+        raise ValueError(
+            "resistance_file values must not be negative, but they go down to "
+            f"{np.fmin.reduce(res_array[used]):g}. 0 costs as much as intact land and 1 the maximum."
+        )
+    n_high = int(np.count_nonzero(used & np.isfinite(res_array) & (res_array > 1.0 + _ROUNDING)))
+    if n_high:
+        warnings.warn(
+            f"{n_high} cell(s) have resistance above 1, which costs as much as 1. Check resistance_scale.",
+            UserWarning,
+            stacklevel=3,
+        )
     # Inverted resistance in [0, 1]: high resistance -> low traversal value -> high weight.
     tval = np.clip(1.0 - res_array, 0.0, 1.0)
 
     # Only the condition-valid ∩ resistance-NaN direction changes anything; warn on its count.
-    gap = res_nan & ~np.isnan(cond_array)
+    gap = res_nan & used
     n_gap = int(np.count_nonzero(gap))
     if n_gap:
         warnings.warn(
@@ -233,6 +277,6 @@ def _make_traversal(cond_array: np.ndarray, res_array: np.ndarray | None) -> np.
         tval = np.where(res_nan, cond_array, tval)
 
     # Confine traversal to the condition domain: non-condition cells are not graph nodes.
-    tval = np.where(np.isnan(cond_array), np.nan, tval)
+    tval = np.where(used, tval, np.nan)
     return tval.astype(np.float32, copy=False)
 

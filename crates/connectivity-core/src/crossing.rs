@@ -47,14 +47,19 @@ impl Part {
     }
 }
 
-/// Path weight of a node whose cells with a path weight are a share `cross` of crossable NoData,
-/// each costing `cost` per unit distance, and otherwise land at mean traversal value `t`, weighted
-/// `(1 - factor) * t + factor`: the mean of their weights. A share of 0, or NaN for a node without
-/// such cells, gives a weight identical to land's without crossable cells; a share of 1 gives
-/// `cost` whatever `t`, condition, resistance and `max_cost` (`factor`) are.
+/// Path weight of land at traversal value `t` in [0, 1]: 1 at `t = 1` and `max_cost` at `t = 0`. In
+/// this form it is exactly 1 on intact land and never below 1, whatever `max_cost`;
+/// `(1 - max_cost) * t + max_cost` loses digits to cancellation as `max_cost` grows.
 #[inline(always)]
-pub fn mixed_weight(t: f32, cross: f32, factor: f32, cost: f32) -> f32 {
-    let land = (1.0 - factor) * t + factor;
+pub fn land_weight(t: f32, max_cost: f32) -> f32 {
+    1.0 + (max_cost - 1.0) * (1.0 - t)
+}
+
+/// Mean of a node's path weights: a share `cross` of its cells with a path weight are crossable
+/// NoData at `cost` per unit distance, the others land at a mean weight of `land`. A share of 0, or
+/// NaN for a node without such cells, gives `land`; a share of 1 gives `cost`.
+#[inline(always)]
+fn share_weight(land: f32, cross: f32, cost: f32) -> f32 {
     if cross > 0.0 {
         if cross >= 1.0 {
             cost
@@ -66,35 +71,35 @@ pub fn mixed_weight(t: f32, cross: f32, factor: f32, cost: f32) -> f32 {
     }
 }
 
+/// Path weight of a node with crossable NoData in a share `cross` of its cells (`share_weight`) and
+/// land at mean traversal value `t`. A share of 0 gives a weight identical to land's without
+/// crossable cells; a share of 1 gives `cost` whatever `t`, condition, resistance and `max_cost` are.
+#[inline(always)]
+pub fn mixed_weight(t: f32, cross: f32, max_cost: f32, cost: f32) -> f32 {
+    share_weight(land_weight(t, max_cost), cross, cost)
+}
+
 /// Intact reference path weight of the same node: `mixed_weight` with its land intact (weight 1)
 /// and its crossable NoData still at `cost`, since lakes and rivers are part of the intact
 /// landscape. Exactly 1 for a node without crossable NoData (share 0 or NaN), so the reference
-/// path then costs its distance, as without a crossing mode.
+/// path then costs its distance, as without a crossing mode. Never above `mixed_weight`.
 #[inline(always)]
 pub fn reference_weight(cross: f32, cost: f32) -> f32 {
-    if cross > 0.0 {
-        if cross >= 1.0 {
-            cost
-        } else {
-            (1.0 - cross) + cross * cost
-        }
-    } else {
-        1.0
-    }
+    share_weight(1.0, cross, cost)
 }
 
-/// Running sums of one part, accumulated in f32 in row-major order as `overview` does, so a part
-/// gets the values the overviews would give its cell if it held only that part.
+/// Running sums of one part, accumulated in f64 as `overview` does, so a part gets the values the
+/// overviews would give its cell if it held only that part.
 #[derive(Clone, Default)]
 pub struct Acc {
-    cond: f32,
-    land: f32,
-    area: f32,
-    trav: f32,
-    cells: f32, // land cells with a finite traversal value
-    cross: f32, // crossable NoData cells
-    pa: f32,
-    bands: Vec<(f32, f32)>, // sum and finite count per scenario band
+    cond: f64,
+    land: f64,
+    area: f64,
+    trav: f64,
+    cells: f64, // land cells with a finite traversal value
+    cross: f64, // crossable NoData cells
+    pa: f64,
+    bands: Vec<(f64, f64)>, // sum and finite count per scenario band
 }
 
 /// Base-resolution data of one call under a crossing mode, in frame coordinates.
@@ -175,12 +180,12 @@ impl<'a> Base<'a> {
         let ij = (r - self.pad.0, c - self.pad.1);
         let t = self.trav[ij];
         if t.is_finite() {
-            acc.trav += t;
+            acc.trav += t as f64;
             acc.cells += 1.0;
         }
-        acc.cond += self.cond[ij];
+        acc.cond += self.cond[ij] as f64;
         acc.land += 1.0;
-        acc.area += self.areas.as_ref().map_or(1.0, |a| a[ij.0]);
+        acc.area += self.areas.as_ref().map_or(1.0, |a| a[ij.0] as f64);
         if let Some(mask) = self.mask {
             acc.pa += if mask[ij] { 0.0 } else { 1.0 };
         }
@@ -194,7 +199,7 @@ impl<'a> Base<'a> {
                     let v = grid[[ij.0, ij.1, b]];
                     if v.is_finite() {
                         let slot = &mut acc.bands[s * n + b];
-                        slot.0 += v;
+                        slot.0 += v as f64;
                         slot.1 += 1.0;
                     }
                 }
@@ -207,19 +212,19 @@ impl<'a> Base<'a> {
         let mut bands = vec![f32::NAN; if land { self.bands() } else { 0 }];
         for (out, &(sum, n)) in bands.iter_mut().zip(&acc.bands) {
             if n > 0.0 {
-                *out = sum / n;
+                *out = (sum / n) as f32;
             }
         }
         let weighted = acc.cells + acc.cross;
         Part {
-            cond: if land { acc.cond / acc.land } else { f32::NAN },
-            count: acc.area,
+            cond: (acc.cond / acc.land) as f32, // NaN without land
+            count: acc.area as f32,
             // Mean of the finite traversal values of land, else condition
-            trav: if acc.cells > 0.0 { acc.trav / acc.cells } else { acc.cond / acc.land },
+            trav: (if acc.cells > 0.0 { acc.trav / acc.cells } else { acc.cond / acc.land }) as f32,
             // As the `cross` overview averages it: crossable 1, land with a traversal value 0
-            cross: if weighted > 0.0 { acc.cross / weighted } else { f32::NAN },
+            cross: (acc.cross / weighted) as f32, // NaN without either
             pa: match self.mask {
-                Some(_) if land => acc.pa / acc.land,
+                Some(_) if land => (acc.pa / acc.land) as f32,
                 Some(_) => 0.0,
                 None => 1.0,
             },
@@ -253,7 +258,17 @@ pub fn cell_km(base: &Affine, rows: usize, is_geo: bool) -> (f64, Vec<f64>) {
 /// side one cell), for `oy` and `ox` 0 or 1. Exact separable transform: a column pass, then the
 /// lower envelope of parabolas along each row; a square is a parabola with a flat bottom, which
 /// three parabolas (its centre and edges) represent exactly at half-cell query points.
-fn edt_sq(sites: &Array2<bool>, dy: f64, dx: &[f64], oy: i32, ox: i32, squares: bool) -> Array2<f32> {
+///
+/// Returns `of` each squared distance, so that a caller comparing f64 distances with a threshold
+/// keeps only the outcomes.
+fn edt_sq<T: Clone + Default + Send>(
+    sites: &Array2<bool>,
+    dy: f64,
+    dx: &[f64],
+    (oy, ox): (i32, i32),
+    squares: bool,
+    of: impl Fn(f64) -> T + Sync,
+) -> Array2<T> {
     let (h, w) = sites.dim();
     let sites = sites.as_standard_layout();
     let sites = sites.as_slice().unwrap();
@@ -295,7 +310,7 @@ fn edt_sq(sites: &Array2<bool>, dy: f64, dx: &[f64], oy: i32, ox: i32, squares: 
         }
         std::mem::swap(&mut below, &mut down);
     }
-    let mut out = Array2::<f32>::zeros((h, w));
+    let mut out = Array2::<T>::default((h, w));
     let out_rows = out.as_slice_mut().unwrap().par_chunks_mut(w.max(1));
     out_rows.zip(g.par_chunks(w.max(1))).enumerate().for_each(|(i, (row, grow))| {
         let s = dx[i];
@@ -345,7 +360,7 @@ fn edt_sq(sites: &Array2<bool>, dy: f64, dx: &[f64], oy: i32, ox: i32, squares: 
                 k += 1;
             }
             let p = v[k];
-            *out = ((at - pos[p]).powi(2) + f[p]) as f32;
+            *out = of((at - pos[p]).powi(2) + f[p]);
         }
     });
     out
@@ -368,18 +383,21 @@ fn edt_sq(sites: &Array2<bool>, dy: f64, dx: &[f64], oy: i32, ox: i32, squares: 
 /// whatever the width. A border that would make the gap test's grid larger than `MAX_FRAME`
 /// cells and 16 times the tile, as for a width of kilometres on a small tile of sub-metre cells,
 /// is an error.
+///
+/// A gap as wide as `width` is crossed: distances are compared with `width / 2` plus one part in a
+/// million (1 mm per km). That allows for a width rounded to f32 (at most 6e-8 of it) and for
+/// rounding in the cell sizes, and it depends on neither the cell size nor the tile.
 pub fn crossable(land: &Array2<bool>, width: f64, dy: f64, dx: &[f64]) -> anyhow::Result<Array2<bool>> {
     let dim = land.dim();
     // Without NoData, or without land, no cell is crossable
     if width <= 0.0 || land.is_empty() || land.iter().all(|&l| l) || !land.iter().any(|&l| l) {
         return Ok(Array2::from_elem(dim, false));
     }
-    // A tolerance of 0.001 squared cells keeps channels exactly `width` wide crossable
-    let unit = dx.iter().copied().fold(dy, f64::min);
-    let r2 = ((width * 0.5).powi(2) + 1.0e-3 * unit * unit) as f32;
+    let r2 = (0.5 * width * (1.0 + WIDTH_MARGIN)).powi(2);
     // NoData around the tile, more than half the width deep so that every disc that reaches
     // the tile can be centred in it; its rows take the nearest tile row's cell width
     let (h, w) = dim;
+    let unit = dx.iter().copied().fold(dy, f64::min); // smallest cell size
     let depth = |cell: f64| (0.5 * width / cell).ceil() + 1.0;
     let (rows, cols) = (h as f64 + 2.0 * depth(dy), w as f64 + 2.0 * depth(unit));
     anyhow::ensure!(
@@ -396,13 +414,17 @@ pub fn crossable(land: &Array2<bool>, width: f64, dy: f64, dx: &[f64]) -> anyhow
     let fdx: Vec<f64> = (0..h + 2 * pr).map(|i| dx[i.clamp(pr, pr + h - 1) - pr]).collect();
     let mut covered = Array2::from_elem(frame.dim(), false);
     for (qy, qx) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-        let open = edt_sq(&frame, dy, &fdx, qy, qx, true).mapv(|d| d > r2);
+        let open = edt_sq(&frame, dy, &fdx, (qy, qx), true, |d| d > r2);
         if open.iter().any(|&o| o) {
-            covered.zip_mut_with(&edt_sq(&open, dy, &fdx, -qy, -qx, false), |c, &d| *c |= d <= r2);
+            let reached = edt_sq(&open, dy, &fdx, (-qy, -qx), false, |d| d <= r2);
+            covered.zip_mut_with(&reached, |c, &r| *c |= r);
         }
     }
     Ok(Array2::from_shape_fn(dim, |(i, j)| !land[[i, j]] && !covered[[i + pr, j + pc]]))
 }
+
+/// Relative margin of the gap test (`crossable`).
+const WIDTH_MARGIN: f64 = 1.0e-6;
 
 /// Cells the gap test's grid (the tile and its NoData border) may hold whatever the tile's size;
 /// larger grids are allowed up to 16 times the tile.
@@ -491,7 +513,7 @@ mod tests {
         for density in [0.02, 0.2] {
             let sites = Array2::from_shape_fn((h, w), |_| rng.chance(density));
             for (oy, ox, squares) in [(0, 0, true), (1, 0, true), (0, 1, true), (1, 1, true), (-1, 0, false), (0, -1, false), (1, 1, false), (0, 0, false)] {
-                let fast = edt_sq(&sites, dy, &dx, oy, ox, squares);
+                let fast = edt_sq(&sites, dy, &dx, (oy, ox), squares, |d| d);
                 for ((i, j), &d) in fast.indexed_iter() {
                     let (y, x) = (i as f64 + 0.5 * oy as f64, j as f64 + 0.5 * ox as f64);
                     let mut best = f64::INFINITY;
@@ -502,7 +524,7 @@ mod tests {
                         }
                     }
                     if best.is_finite() {
-                        assert!((d as f64 - best).abs() <= 1.0e-5 * best.max(1.0), "{oy} {ox} {squares} ({i}, {j}): {d} vs {best}");
+                        assert!((d - best).abs() <= 1.0e-12 * best.max(1.0), "{oy} {ox} {squares} ({i}, {j}): {d} vs {best}");
                     }
                 }
             }

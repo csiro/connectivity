@@ -49,10 +49,11 @@ without reading raster values.
 Dimensions round up after division by each candidate level. Search
 reach is \code{outer_window * level * max(x_resolution, y_resolution)} using base
 resolutions. It is an approximate planning span, not a dispersal bandwidth.
-Geographic distances use 111.32 km per degree of latitude and its cosine
-adjustment at the raster's centre latitude for longitude. Projected units
-are converted using the CRS conversion factor. Small grids are labelled
-when either dimension is strictly below \code{min_dimension}.
+Geographic distances are those of the calculation, on a sphere of 6371 km
+radius, with the cosine adjustment for longitude at the raster's centre
+latitude. Projected units are converted using the CRS conversion factor.
+Small grids are labelled when either dimension is strictly below
+\code{min_dimension}.
 
 With \code{radius_km} or \code{lat_correction}, each level is shown as the coarsest
 of a run. Its band of the window starts where the finer levels end,
@@ -60,8 +61,9 @@ of a run. Its band of the window starts where the finer levels end,
 \code{reach_km} and \code{reach_ew_km}. \code{band_cells} is about how many cells of the
 level that takes for each focal cell, with a circular window. East-west
 distances and cells are those at the raster's latitude nearest a pole, where
-windows are widest. They are \code{NA} for levels too coarse for the radius, and
-\code{note} marks the coarsest level of \code{levels = "auto"}.
+windows are widest. They are \code{NA} for levels too coarse for a run over the
+whole raster with that radius, and \code{note} marks the coarsest level of
+\code{levels = "auto"}. Settings that such a run refuses are errors here too.
 }
 \examples{
 grid <- terra::rast(nrows = 65, ncols = 129, xmin = 0, xmax = 12900,

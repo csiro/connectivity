@@ -2,16 +2,17 @@
 //!
 //! `CONN_INPUTS=<dir> CONN_OUT=<dir> cargo test --release -p connectivity-core verify -- --ignored --nocapture`
 //! reads every `<dir>/<workload>/rust.txt` (or the names in `CONN_WORKLOADS`) and, per workload:
-//! checks that Optimized is identical to the Canonical reference, runs the structural comparison
-//! on every unmasked cell, and writes the Optimized, Canonical and Legacy outputs as raw f32.
+//! checks that Optimized equals the f64 Canonical reference within rounding, runs the structural
+//! comparison on every unmasked cell, and writes the Optimized, Canonical and Legacy outputs as raw
+//! f32.
 //! The references have no NoData crossing modes: a crossing workload is checked for identical
 //! output on 1, 2 and 12 threads and its output written, for comparison with a recorded baseline
 //! (`tools/core_split/perf.py` compares whole-call outputs of two builds).
-use crate::builder::tests::{compare_tally, context, table_inject, Tally};
+use crate::builder::tests::{compare_tally, context, table_inject, Tally, SCORE_TOL};
 use crate::builder::Scratch;
 use crate::core;
 use crate::tables::STATUS_NAMES;
-use crate::testkit::{load_workload, npy, same_bits, Fixture};
+use crate::testkit::{diff, load_workload, npy, same_bits, Fixture};
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -101,12 +102,12 @@ fn verify_workloads() {
 
         let t = Instant::now();
         let can = f.canonical(None);
-        let equal = same_bits(&opt, &can);
-        writeln!(report, "  canonical {:.2}s, optimized == canonical: {equal}", t.elapsed().as_secs_f64()).unwrap();
+        let error = diff(&opt, &can);
+        writeln!(report, "  canonical {:.2}s, optimized against it: {error:?}", t.elapsed().as_secs_f64()).unwrap();
 
         let t = Instant::now();
         let leg = f.legacy();
-        writeln!(report, "  legacy {:.2}s", t.elapsed().as_secs_f64()).unwrap();
+        writeln!(report, "  legacy {:.2}s, optimized against it: {:?}", t.elapsed().as_secs_f64(), diff(&opt, &leg)).unwrap();
 
         writeln!(report, "  optimized edges by table status: {}", named(&stats.edges)).unwrap();
 
@@ -114,21 +115,21 @@ fn verify_workloads() {
         let ctx = context(&f);
         let inject = table_inject(&ctx);
         let injected = f.canonical(Some(&inject));
-        let inj_equal = same_bits(&opt, &injected);
-        writeln!(report, "  canonical+tables {:.2}s, optimized == injected: {inj_equal}", t.elapsed().as_secs_f64())
+        let inj_error = diff(&opt, &injected);
+        writeln!(report, "  canonical+tables {:.2}s, optimized against it: {inj_error:?}", t.elapsed().as_secs_f64())
             .unwrap();
 
         let t = Instant::now();
         let (cells, tally) = structure(&f);
         writeln!(
             report,
-            "  structure: {cells} cells, {} edges equal ({:.2}s); tables: {}; one-ulp {}, further {}, cost mismatches {}",
+            "  structure: {cells} cells, {} edges equal ({:.2}s); tables: {}; one-ulp {}, further {}, largest score error {:.1e}",
             tally.edges,
             t.elapsed().as_secs_f64(),
             named(&tally.status),
             tally.ulp1,
             tally.ulp_more,
-            tally.cost_mismatch
+            tally.error
         )
         .unwrap();
 
@@ -137,9 +138,10 @@ fn verify_workloads() {
         npy::write_f32(&out.join(format!("{name}.injected.f32")), &injected);
         std::fs::write(out.join(format!("{name}.verify.txt")), &report).unwrap();
         print!("{report}");
-        assert!(equal, "{name}: optimized differs from canonical");
-        assert!(inj_equal, "{name}: optimized differs from canonical with table distances");
-        assert_eq!((tally.ulp1, tally.ulp_more, tally.cost_mismatch), (0, 0, 0), "{name}");
+        for d in [error, inj_error] {
+            assert!(d.mask_mismatch == 0 && d.max_abs <= SCORE_TOL, "{name}: {d:?}");
+        }
+        assert_eq!((tally.ulp1, tally.ulp_more), (0, 0), "{name}");
     }
 }
 
@@ -176,7 +178,7 @@ fn profile_phases() {
                 let t3 = Instant::now();
                 s.route(&ctx).unwrap();
                 let t4 = Instant::now();
-                sum += s.score(&ctx) as f64;
+                sum += s.score(&ctx).unwrap() as f64;
                 let t5 = Instant::now();
                 for (k, (a, b)) in [(t0, t1), (t1, t2), (t2, t3), (t3, t4), (t4, t5)].into_iter().enumerate() {
                     time[k] += (b - a).as_secs_f64();
