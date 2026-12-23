@@ -626,10 +626,10 @@ def test_signatures():
 
 
 # As FROZEN, with the default strict crossing at 1 km, whose intact reference path pays the
-# crossing cost
+# crossing cost, and gaps measured from shore to shore
 FROZEN_STRICT = {
-    "connectedness": 0.3670375717927865,
-    "beri": 0.40995145032115926,
+    "connectedness": 0.36559692953209955,
+    "beri": 0.40939891324889055,
 }
 
 

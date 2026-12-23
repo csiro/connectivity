@@ -119,13 +119,16 @@
 #' @param crossing_width Widest NoData gap crossed, in kilometres (finite,
 #'   at least 0; default 1). A hard limit: wider gaps are never crossed,
 #'   whatever their cost. Set it to 0 when NoData marks areas that should not
-#'   be traversed. A gap's width is measured once at base resolution, as the
-#'   widest disc that fits between the land cells, and may pass the limit by a
-#'   millionth of it, for rounding; on geographic grids cells are narrower
-#'   towards the poles. Land across a gap within the limit can still stay
-#'   unlinked where no two cells of the graph face each other across it. This also makes NoData in concave corners
-#'   of a coastline crossable, within about a fifth of the width of the corner.
-#'   With an open-border `polygon_mask`, the read window grows by this width.
+#'   be traversed. A gap is the straight distance between two shores, from cell
+#'   edge to cell edge at base resolution, and may pass the limit by a millionth
+#'   of it, for rounding. Land on both sides of a gap within the limit is
+#'   linked, also through islands in between: the limit is on each gap, not on
+#'   all the water a path crosses. Geographic rasters use the cell width at the
+#'   latitude of the gap, which agrees with distances on the sphere within 0.1%
+#'   up to 70 degrees with cells of 1/120 degree or smaller. Nearer the poles or
+#'   with coarser cells, use a projected raster if gaps close to the limit
+#'   matter. With an open-border `polygon_mask`, the read window grows by this
+#'   width.
 #'   Ignored when `nodata_crossing` is `NULL`, with a message when changed.
 #' @param crossing_cost Movement cost of crossed NoData per unit distance,
 #'   relative to intact land (finite, at least 1; default 4): a penalty on

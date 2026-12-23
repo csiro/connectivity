@@ -67,6 +67,8 @@ test_that("custom widths and costs are ignored under NULL, with a message", {
 test_that("crossing modes change results only near NoData", {
     fixture <- raster_fixture(31L, 33L)
     condition <- fixture$condition
+    # Channels 1 and 3 km wide; land goes around the fixture's single NoData cells
+    condition[, c(9, 20:22)] <- NA
     run <- function(raster, ...) {
         return(values_of(run_crossing(connectedness, condition_file = raster, option = 1, ...)))
     }

@@ -1929,16 +1929,17 @@ fn components(cells: &[(usize, usize)]) -> Vec<usize> {
 fn check_weights() {
     use crate::crossing::crossable;
     let (h, w) = (24, 28);
-    // A river two cells wide (columns 9 and 10), wider than the 1.5 km crossing width, with a
-    // one-cell bay in its west bank at (5, 8) and a one-cell pond in the east bank at (13, 13)
+    // A river two cells wide (columns 9 and 10), wider than the 1.5 km crossing width, with a side
+    // channel one cell wide in its west bank (row 5) and a pond as narrow in the east bank (row 13)
     let mut cond = Array2::from_shape_fn((h, w), |(i, j)| 0.2 + ((i * 7 + j * 13) % 10) as f32 * 0.08);
     fill(&mut cond, 0..h, 9..11, f32::NAN);
-    cond[[5, 8]] = f32::NAN;
-    cond[[13, 13]] = f32::NAN;
+    fill(&mut cond, 5..6, 5..9, f32::NAN);
+    fill(&mut cond, 13..14, 13..17, f32::NAN);
     // Traversal values differ from condition, and are finite on NoData, where they must not count
     let trav = Array2::from_shape_fn((h, w), |(i, j)| ((i * 5 + j * 3) % 11) as f32 / 10.0);
     let cells = crossable(&cond.mapv(f32::is_finite), 1.5, 1.0, &[1.0; 24]).unwrap();
-    assert!(cells[[5, 8]] && cells[[13, 13]], "bay and pond are crossable");
+    assert!(cells[[5, 6]] && cells[[5, 8]] && cells[[13, 14]], "channel and pond are crossable");
+    assert!(!cells[[5, 5]] && !cells[[13, 13]], "their closed ends, with land on three sides, are not");
     assert!((0..h).all(|i| !cells[[i, 9]] && !cells[[i, 10]]), "the river is not");
     let levels = vec![1, 2, 4];
     let mut f = crate::testkit::Fixture {
@@ -1980,7 +1981,7 @@ fn check_weights() {
             let cross = Crossing { mode, width: 1.5, cost };
             let ctx = prepare_cross(&f.inputs(), &f.config(), &cross, relax).unwrap();
             let mut s = Scratch::new(&ctx);
-            for focal in [(5, 7), (6, 8), (13, 12), (12, 14)] {
+            for focal in [(4, 7), (6, 8), (13, 12), (12, 14)] {
                 s.eval(&ctx, focal.0, focal.1).unwrap();
                 let n = &s.nodes;
                 let mut u = 0;
@@ -2364,5 +2365,317 @@ fn check_causeway_shifts() {
         let (c, l, f) = (shifted(&cond, shift, f32::NAN), shifted(&lone, shift, f32::NAN), shifted(&island, shift, false));
         let (n, cells) = changed(&small(&c, &f, Mode::Relaxed(0.0)), &small(&l, &f, Mode::Relaxed(0.0)), &f);
         assert_eq!(n, cells, "shift {shift:?}");
+    }
+}
+
+// -------------------------------------------------- crossings between shores (crossing::crossable)
+
+/// Islands of 1 to 36 cells scattered over `n` x `n` cells of water, condition 0.4 to 1.
+fn archipelago(seed: u64, n: usize) -> Array2<f32> {
+    let mut rng = crate::testkit::Rng::new(seed);
+    let mut cond = Array2::from_elem((n, n), f32::NAN);
+    for _ in 0..n * n / 70 {
+        let (r, c, a, b) = (rng.below(n), rng.below(n), 1 + rng.below(6), 1 + rng.below(6));
+        for i in r..(r + a).min(n) {
+            for j in c..(c + b).min(n) {
+                cond[[i, j]] = (0.4 + 0.6 * rng.unit()) as f32;
+            }
+        }
+    }
+    cond
+}
+
+/// Land cells spread over the raster, `n` of them.
+fn shores(cond: &Array2<f32>, n: usize) -> Vec<(usize, usize)> {
+    let land: Vec<_> = cond.indexed_iter().filter(|(_, v)| v.is_finite()).map(|(c, _)| c).collect();
+    (0..n).map(|k| land[(2 * k + 1) * land.len() / (2 * n)]).collect()
+}
+
+/// Mainland with a headland one cell wide, and an island whose nearest cell lies `rows` below and
+/// `cols` beside its tip. Returns the scene with and without the mainland, and the island.
+fn headland(rows: usize, cols: usize) -> (Array2<f32>, Array2<f32>, Array2<bool>) {
+    let (h, w) = (100, 90);
+    let mut cond = Array2::from_elem((h, w), f32::NAN);
+    let mut island = Array2::from_elem((h, w), false);
+    fill(&mut cond, 0..40, 0..w, 0.5);
+    fill(&mut cond, 40..50, 45..46, 0.5);
+    fill(&mut island, 49 + rows..57 + rows, 45 + cols..53 + cols, true);
+    let alone = Array2::from_shape_fn((h, w), |ij| if island[ij] { 0.9 } else { f32::NAN });
+    cond.zip_mut_with(&alone, |c, &a| *c = if a.is_finite() { a } else { *c });
+    (cond, alone, island)
+}
+
+// The island counterexamples of the former gap test, at their widths in cells. An island two cells
+// off a headland, at 1.27 and 1.28 km on 450 m cells, was cut off by the wider of the two. One ten
+// cells off, inside a width of 5 km, was never linked. Now the whole island is linked from the
+// gap's width on, and not below
+#[test]
+fn check_headland() {
+    for (rows, cols, widths) in [
+        (3, 1, &[2.0, 2.822, 2.844, 4.0, 11.1, 22.2][..]),
+        (3, 0, &[2.0, 2.822, 2.844, 4.0, 11.1, 22.2]),
+        (11, 0, &[10.0, 11.1, 22.2]),
+        (11, 4, &[10.45, 11.1, 22.2]), // 10 rows by 3 columns: 10.44 cells
+    ] {
+        let (with, alone, island) = headland(rows, cols);
+        for mode in [Mode::Width as fn(f64) -> Mode, Mode::Relaxed] {
+            for &width in widths {
+                let (n, cells) = changed(&small(&with, &island, mode(width)), &small(&alone, &island, mode(width)), &island);
+                assert_eq!(n, cells, "{}, ({rows}, {cols})", mode(width).name());
+            }
+            let below = mode(widths[0] - 0.02);
+            let (n, _) = changed(&small(&with, &island, below), &small(&alone, &island, below), &island);
+            assert_eq!(n, 0, "{}, ({rows}, {cols})", below.name());
+        }
+    }
+}
+
+// No destination is lost as the width grows to 1 and 10 km (4 and 40 cells): the land that the
+// search reaches at each level only grows, in both modes
+#[test]
+fn check_reach() {
+    let mut grown = 0;
+    for seed in 0..6 {
+        let cond = archipelago(seed, 72);
+        for focal in shores(&cond, 4) {
+            for mode in [Mode::Width as fn(f64) -> Mode, Mode::Relaxed] {
+                let mut before = std::collections::HashSet::new();
+                for width in [0.0, 1.0, 2.0, 2.82, 2.85, 4.0, 8.0, 40.0] {
+                    let dom = domain(&cond, width);
+                    let reached = inspect(&cond, focal.0, focal.1, mode(width), |ctx, s, _| {
+                        let mut reached = std::collections::HashSet::new();
+                        if s.isolated {
+                            return reached; // only a placeholder, a copy of the focal cell
+                        }
+                        for &v in &s.router.altered.order {
+                            let level = s.nodes.level[v as usize];
+                            let cells = node_cells(ctx, s, v as usize, &cond, mode(width), &dom, focal);
+                            reached.extend(cells.into_iter().filter(|&c| cond[c].is_finite()).map(|c| (level, c)));
+                        }
+                        reached
+                    });
+                    assert!(before.is_subset(&reached), "{}, seed {seed}, focal {focal:?}", mode(width).name());
+                    grown += (reached.len() > before.len()) as usize;
+                    before = reached;
+                }
+            }
+        }
+    }
+    assert!(grown > 150, "{grown}");
+}
+
+// Strict mode, both landscapes: no route reaches other land without paying for water. A diagonal
+// edge between pieces of land that meet only in a corner cell's piece costs its distance and, on
+// the least of these pieces, what their water adds to the step into them. Every other edge costs
+// its distance at the weight of the piece it enters
+#[test]
+fn check_paid() {
+    const DEAR: f32 = 1.0e6; // at this cost any water makes a route longer than all of the scene's land
+    let (mut tolls, mut free, mut foreign) = (0, 0, 0);
+    for seed in 0..6 {
+        let cond = archipelago(20 + seed, 72);
+        let land = |r: usize, c: usize| cond[[r, c]].is_finite();
+        let mut body = Array2::<usize>::zeros(cond.dim());
+        for k in 0.. {
+            let cells = piece_cells((0, 72, 0, 72), &land, k);
+            if cells.is_empty() {
+                break;
+            }
+            cells.into_iter().for_each(|c| body[c] = k + 1);
+        }
+        for width in [4.0, 11.0] {
+            let (mode, dom) = (Mode::Relaxed(width), domain(&cond, width));
+            for focal in shores(&cond, 4) {
+                inspect_at(&cond, focal.0, focal.1, mode, DEAR, |ctx, s, _| {
+                    for tree in [&s.router.altered, &s.router.intact] {
+                        for &v in tree.order.iter().filter(|&&v| s.nodes.reference[v as usize] == 1.0) {
+                            let cells = node_cells(ctx, s, v as usize, &cond, mode, &dom, focal);
+                            if body[cells[0]] != body[focal] {
+                                assert!(tree.cost[v as usize] > 200.0, "seed {seed}, width {width}, focal {focal:?}: unpaid");
+                                foreign += 1;
+                            }
+                        }
+                    }
+                });
+                inspect_at(&cond, focal.0, focal.1, mode, 4.0, |ctx, s, _| {
+                    let sets: Vec<_> = (0..s.nodes.len()).map(|u| node_cells(ctx, s, u, &cond, mode, &dom, focal)).collect();
+                    let wet = |cells: &[(usize, usize)]| cells.iter().filter(|&&(r, c)| !land(r, c)).count() as f64 / cells.len() as f64;
+                    for u in 0..s.nodes.len() {
+                        for e in &s.csr.edges[s.csr.offsets[u] as usize..s.csr.offsets[u + 1] as usize] {
+                            let v = e.to as usize;
+                            let ((i, j), (ni, nj)) = (s.nodes.cell[u], s.nodes.cell[v]);
+                            let diagonal = s.nodes.level[u] == s.nodes.level[v] && i != ni && j != nj;
+                            if !diagonal || s.nodes.level[u] == 0 {
+                                continue;
+                            }
+                            let size = ctx.levels[s.nodes.level[u] as usize] as usize;
+                            let side = size as f64 * RES / 1000.0;
+                            let mut toll = 0.0;
+                            if wet(&sets[u]) == 0.0 && wet(&sets[v]) == 0.0 && !sets_touch(&sets[u], &sets[v]) {
+                                toll = f64::INFINITY;
+                                for (ci, cj) in [(ni as usize, j as usize), (i as usize, nj as usize)] {
+                                    let a = (ci * size, ((ci + 1) * size).min(72), cj * size, ((cj + 1) * size).min(72));
+                                    for k in 0.. {
+                                        let cells = piece_cells(a, &|r, c| dom[[r, c]], k);
+                                        if cells.is_empty() {
+                                            break;
+                                        }
+                                        if sets_touch(&cells, &sets[u]) && sets_touch(&cells, &sets[v]) {
+                                            toll = (3.0 * side * wet(&cells)).min(toll);
+                                        }
+                                    }
+                                }
+                            }
+                            let at = format!("seed {seed}, width {width}, focal {focal:?}, level {size}, ({i}, {j}) to ({ni}, {nj})");
+                            for (length, weight) in [(e.geo, s.nodes.reference[v]), (e.adj, s.nodes.weight[v])] {
+                                let expected = side * std::f64::consts::SQRT_2 * weight as f64 + toll;
+                                assert!((length as f64 - expected).abs() < 1.0e-5 * expected, "{at}: {length} for {expected}");
+                            }
+                            assert!(e.adj >= e.geo, "{at}");
+                            tolls += (toll > 0.0) as usize;
+                            free += (toll == 0.0) as usize;
+                        }
+                    }
+                });
+            }
+        }
+    }
+    assert!(tolls > 100 && free > 1000 && foreign > 1000, "{tolls} {free} {foreign}");
+}
+
+// With enough context a tile gives the whole raster's scores at 1 and 10 km, on projected and
+// geographic grids. Landmass groups need not agree at 1 km, as land can be joined outside the tile
+#[test]
+fn check_tiles_wide() {
+    let mut f = tile_scene();
+    f.cond = archipelago(3, 250);
+    let (at, dim) = ((11, 13), (227, 224)); // 99 cells or more around the focal cells: 40 + 8 + 49 + 1
+    f.mask = Array2::from_shape_fn((250, 250), |(i, j)| {
+        !((110..139).contains(&i) && (112..138).contains(&j) && f.cond[[i, j]].is_finite())
+    });
+    for geo in [false, true] {
+        f.is_geo = geo;
+        let base = if geo { (0.0025, 0.0, 147.0, 0.0, -0.0025, -41.85) } else { (RES, 0.0, 0.0, 0.0, -RES, 250.0 * RES) };
+        f.transforms = level_transforms(base, &f.levels, (0, 0));
+        let tile = tile_of(&f, at, dim);
+        for (mode, width) in [(ALL[2], 1.0), (ALL[2], 10.0), (ALL[0], 10.0)] {
+            let (a, b) = (under(&f, Some(mode), width), under(&tile, Some(mode), width));
+            let mut cells = 0;
+            for ((i, j), _) in f.mask.indexed_iter().filter(|(_, &m)| !m) {
+                assert_eq!(a[[i, j]].to_bits(), b[[i - at.0, j - at.1]].to_bits(), "{} W={width} geo={geo} ({i}, {j})", label(mode.0, mode.1));
+                cells += 1;
+            }
+            assert!(cells > 100, "{cells}");
+        }
+    }
+}
+
+/// Least-cost distance in cells from `from`, stepping to the eight neighbours at the weight of the cell
+/// entered: 1 on land and `water` elsewhere.
+fn walk(cond: &Array2<f32>, from: (usize, usize), water: f64) -> Array2<f64> {
+    let (h, w) = cond.dim();
+    let mut best = Array2::from_elem((h, w), f64::INFINITY);
+    let mut heap = std::collections::BinaryHeap::from([std::cmp::Reverse((0u64, from))]);
+    best[from] = 0.0;
+    while let Some(std::cmp::Reverse((d, (i, j)))) = heap.pop() {
+        let d = f64::from_bits(d);
+        if d > best[[i, j]] {
+            continue;
+        }
+        for r in i.saturating_sub(1)..(i + 2).min(h) {
+            for c in j.saturating_sub(1)..(j + 2).min(w) {
+                let step = if r != i && c != j { std::f64::consts::SQRT_2 } else { 1.0 };
+                let next = d + step * if cond[[r, c]].is_nan() { water } else { 1.0 };
+                if next < best[[r, c]] {
+                    best[[r, c]] = next;
+                    heap.push(std::cmp::Reverse((next.to_bits(), (r, c))));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// What a strait adds to the intact paths to land wholly beyond it, as a share of what it adds at base
+/// resolution, all at crossing cost 4 on intact land. The strait is about `gap` cells wide with
+/// ragged shores, `slope` rows lower with each column, and the focal cell is `from` rows above it.
+#[allow(clippy::approx_constant)] // 6.28, as when these shores were first measured
+fn charge(gap: f64, rough: f64, width: f64, slope: f64, seed: u64, from: usize) -> f64 {
+    let (n, mid) = (420usize, 210usize);
+    let mut rng = crate::testkit::Rng::new(seed);
+    let mut shore = || -> Vec<f64> {
+        let waves = [3.0, 5.0, 9.0, 17.0, 40.0].map(|period| (period, rng.unit() * 6.28, rng.unit()));
+        let at = |j: usize| waves.iter().map(|w| w.2 * (j as f64 * 6.28 / w.0 + w.1).sin()).sum::<f64>();
+        (0..n).map(|j| rough * at(j) / 2.0 + slope * (j as f64 - mid as f64) + mid as f64).collect()
+    };
+    let (near, far) = (shore(), shore());
+    let apart = gap * (1.0 + slope * slope).sqrt();
+    let side = |i: usize, j: usize| {
+        let i = i as f64;
+        if i < near[j] { 1u8 } else if i >= (far[j] + apart).max(near[j] + 1.0) { 2 } else { 0 }
+    };
+    let cond = Array2::from_shape_fn((n, n), |(i, j)| if side(i, j) == 0 { f32::NAN } else { 1.0f32 });
+    let full = Array2::from_elem((n, n), 1.0f32);
+    let focal = (mid - from, mid);
+    let costs = |c: &Array2<f32>, mode: Mode| {
+        inspect_at(c, focal.0, focal.1, mode, 4.0, |ctx, s, _| -> std::collections::HashMap<_, _> {
+            let p = &s.router.paths;
+            let cell = |v: usize| (ctx.levels[s.nodes.level[v] as usize] as usize, s.nodes.cell[v]);
+            (0..p.len()).map(|k| (cell(p.node[k] as usize), p.geo[k] as f64)).collect()
+        })
+    };
+    let (land, water) = (costs(&full, Mode::Current), costs(&cond, Mode::Relaxed(width)));
+    let (all, none) = (walk(&cond, focal, 4.0), walk(&full, focal, 4.0));
+    let (mut charged, mut due) = (0.0, 0.0);
+    for (&(size, (ci, cj)), &dry) in &land {
+        let (r, c) = (ci as usize * size, cj as usize * size);
+        if r + size <= n && c + size <= n && (r..r + size).all(|i| (c..c + size).all(|j| side(i, j) == 2)) {
+            let (area, at) = ((size * size) as f64, [r + size / 2, c + size / 2]);
+            charged += area * (water[&(size, (ci, cj))] - dry);
+            due += area * (all[at] - none[at]) * RES / 1000.0;
+        }
+    }
+    charged / due
+}
+
+/// Straits about 4, 12 and 22 cells wide under widths of 1, 1 and 10 km on cells of 250, 90 and 450 m:
+/// gap, roughness and width in cells.
+const STRAITS: [(f64, f64, f64); 3] = [(4.0, 1.5, 4.0), (12.0, 3.0, 1.0 / 0.09), (22.0, 4.0, 10.0 / 0.45)];
+
+/// Sorted charges of one strait over random shores.
+fn charges(strait: (f64, f64, f64), seeds: std::ops::Range<u64>, from: &[usize]) -> Vec<f64> {
+    use rayon::prelude::*;
+    let cases: Vec<_> = seeds.flat_map(|s| [0.0, 0.4].map(|slope| (s, slope))).flat_map(|(s, slope)| from.iter().map(move |&d| (s, slope, d))).collect();
+    let mut out: Vec<f64> = cases.into_par_iter().map(|(seed, slope, d)| charge(strait.0, strait.1, strait.2, slope, seed, d)).collect();
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+// Crossing a strait costs about what it does at base resolution, whatever the shores, and never
+// next to nothing. The third seed's 12-cell strait was crossed through one unpaid diagonal at a
+// fifth of its price
+#[test]
+fn check_charge() {
+    for strait in STRAITS {
+        let v = charges(strait, 102..105, &[66]);
+        let median = 0.5 * (v[2] + v[3]);
+        assert!((0.75..1.3).contains(&median) && v[0] > 0.4, "{strait:?}: {v:?}");
+    }
+    let (gap, rough, width) = STRAITS[1];
+    let paid = charge(gap, rough, width, 0.0, 104, 66);
+    assert!((0.8..1.3).contains(&paid), "{paid}");
+}
+
+#[test]
+#[ignore = "crossing charges over many shores"]
+fn charge_spread() {
+    for strait in STRAITS {
+        let v = charges(strait, 100..108, &[10, 26, 66]);
+        let at = |p: f64| v[(p * (v.len() - 1) as f64).round() as usize];
+        let half = v.iter().filter(|&&x| x < 0.5).count();
+        println!(
+            "{:>2} cells, {} shores: median {:.3}, 10-90% {:.2} to {:.2}, lowest {:.2}, below half {half}",
+            strait.0, v.len(), 0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2]), at(0.1), at(0.9), v[0]
+        );
     }
 }

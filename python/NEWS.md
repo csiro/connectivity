@@ -73,6 +73,23 @@ of 2.x, with these corrections.
   change wherever permitted crossings are reached; it does not affect results with
   `nodata_crossing=None`, `crossing_width=0`, or without NoData within the
   crossing width of land.
+- Gaps are now measured from shore to shore. Before, the width was tested as the size of the water
+  around each NoData cell, which could leave land within `crossing_width` unlinked, as between small
+  islands or beside headlands, and a wider setting could part land that a narrower one linked. Now
+  land across a gap within `crossing_width` is always linked, also through islands in between, and a
+  wider setting only adds links. Most corners and small bays of a coast are no longer crossable, so
+  they add much less to the cost of paths along the shore, while rivers and channels up to the
+  width can still be crossed throughout. Where a coarse step passed diagonally over water between
+  two pieces of land, it now pays `crossing_cost` too. Results change near coasts, lakes and islands with `crossing_width` above 0; `nodata_crossing=None`
+  and `crossing_width=0` are unaffected.
+
+  | Bundled Tasmania raster, `crossing_width` of 1 km | Mean, before | Mean, now | Largest change in a cell |
+  |---|---|---|---|
+  | Plain connectedness | 0.36704 | 0.36560 | 0.028 |
+  | BERI, two future climates | 0.40923 | 0.40869 | 0.033 |
+  | PARC, `pa_to_pa=True` | 0.57135 | 0.57028 | 0.041 |
+
+  Land that is newly linked can change much more.
 - PARC with `polygon_mask` calculates only the cells the polygon touches. It
   also calculated the protected cells read around them, which were not returned.
 - `resolution_info()` converts degrees to kilometres as the calculation does, on

@@ -352,7 +352,10 @@ as habitat. The multi-resolution graph aggregates cells into coarser levels, and
   twice their cell size, at no cost, and only from some cells, which can leave
   steps on islands, coastlines and irregular boundaries.
 
-`crossing_width` is a hard limit: wider gaps are never crossed.
+`crossing_width` is a hard limit: wider gaps are never crossed. A gap is the
+straight distance between two shores, and land on both sides of a gap within the
+limit is linked, also through islands in between. The limit is on each gap, not
+on all the water a path crosses.
 `crossing_cost` penalises the crossings it permits, as a movement cost per unit
 distance relative to intact land: 1 costs as much as intact land, 4 four times
 as much. It is independent of condition, resistance and `max_cost`, and neither
@@ -384,8 +387,8 @@ connd_legacy = connectedness(condition_file = condition_file, nodata_crossing = 
 The default changes results wherever NoData lies near land, an intentional
 change of method in 3.0. On the bundled Tasmania raster (cells about
 0.69 x 0.93 km), it changes almost every cell of plain connectedness compared with
-`nodata_crossing=None` (by 0.005 on average, up to 0.61); 5% of cells change by
-more than 0.01, and 95% of those lie within 8 cells of NoData or the raster edge.
+`nodata_crossing=None` (by 0.004 on average, up to 0.61); 4% of cells change by
+more than 0.01, and 94% of those lie within 8 cells of NoData or the raster edge.
 
 ### Condition time series
 Use `band` to select one band of a multi-band condition raster, such as one

@@ -258,12 +258,13 @@ pub enum CrossingMode {
     Landmass,
     /// Strict gap width: every overview cell is split into pieces, the 8-connected groups of
     /// its land and crossable cells, and pieces are linked only where their base cells touch
-    /// (or, diagonally, both touch one piece of a cell sharing their corner). Every path then
-    /// follows a base-resolution route that crosses no gap wider than the width, inside a
-    /// landmass as well as between landmasses; routes around a barrier are kept. This sets which
-    /// land is reached, not how far the route is: path lengths are measured between coarse cell
-    /// centres, as without a crossing mode, so a route that winds inside one coarse cell, such
-    /// as along a meandering corridor, counts only the distance between centres.
+    /// (or, diagonally, both touch one piece of a cell sharing their corner, whose water an edge
+    /// between two pieces of land then pays for). Every path then follows a base-resolution route
+    /// that crosses no gap wider than the width, inside a landmass as well as between landmasses;
+    /// routes around a barrier are kept. This sets which land is reached, not how far the route is:
+    /// path lengths are measured between coarse cell centres, as without a crossing mode, so a route
+    /// that winds inside one coarse cell, such as along a meandering corridor, counts only the
+    /// distance between centres.
     Strict,
 }
 
@@ -281,19 +282,27 @@ impl CrossingMode {
 
 /// NoData crossing settings for [`Config::crossing`].
 ///
-/// NoData cells (NaN condition) in gaps at most `width` kilometres wide are crossable: they are
-/// traversable at path weight `cost`, carry no habitat area, are never destinations and have no
-/// protected fraction or climate similarity. A gap's width is tested once at base resolution as
-/// the closing of the land cells by a disc of diameter `width`, with distances in kilometres (on
-/// geographic grids each row's cells are `cos(latitude)` narrower; on rotated projected grids
-/// cells keep their size, and sheared grids return an error). It is exact for straight channels
-/// along rows or columns, and also fills concave corners of a coastline within about a fifth of
-/// `width` of the corner; those cells too are crossable, so a coast's coarse cells cost slightly
-/// more to cross when `cost` exceeds the land's weight. The test is of the gap around each NoData
-/// cell, not of the distance between two shores: land within `width` of other land can still stay
-/// apart where discs reach the gap from open water on both sides, as between small islands or beside
-/// headlands, and a wider setting can part land that a narrower one links. Other NoData stays out of
-/// the graph, whatever its value in [`Inputs::traversal`].
+/// Land is linked across NoData (NaN condition) wherever two shores lie at most `width` kilometres
+/// apart. A crossing is a straight line between two land cells, as long as the distance between their
+/// nearest edges. It is permitted when that is at most `width` and the circle with the crossing as its
+/// diameter touches no other land: land inside the circle is a stepping stone, crossed to and from
+/// instead. The NoData cells on the line or centred in the circle are crossable: they are traversable
+/// at path weight `cost`, carry no habitat area, are never destinations and have no protected
+/// fraction or climate similarity. Other NoData stays out of the graph, whatever its value in
+/// [`Inputs::traversal`].
+///
+/// Crossings are found once, at base resolution. Land joined by a chain of gaps of at most `width` is
+/// always linked, and a larger `width` never parts land or closes a crossable cell. (Scores can still
+/// fall as `width` grows, since more land is reached.) Rivers and channels up to `width` wide are
+/// crossable throughout, while right-angled corners, one-cell bays and square ponds of a coast are not.
+/// `width` limits each crossing, not the water on a whole route, which may cross from island to
+/// island, or follow a narrow channel.
+///
+/// Distances follow the grid: exact on projected grids, rotated ones included, while sheared grids return
+/// an error. On geographic grids a crossing is measured with the cell width at the latitude of its
+/// midpoint. Up to 70 degrees of latitude and cells of 1/120 degree, whether land is linked then agrees
+/// with distances on the sphere except for gaps within 0.1% of `width`. Nearer the poles or on coarser
+/// cells the difference can be larger, so use a projected grid there when a gap close to `width` matters.
 ///
 /// Path weights: an overview cell, or a part of one, holding land and crossable NoData has the
 /// mean of their weights over its cells with a weight: crossable cells at `cost`, land at
@@ -305,22 +314,15 @@ impl CrossingMode {
 /// each part of a cell holding several, so land that cannot be reached never changes a score.
 /// Without a crossing mode it is the mean over every cell with climate values.
 ///
-/// Outside the tile counts as NoData, as it is outside the graph, so the tile edge never closes a
-/// gap: water between land and the edge is judged as if open water lay beyond it, and a channel
-/// running to the edge opens there like a river mouth. This holds for any width; a width so
-/// large for the tile's cells that the gap test's grid would be unreasonably large returns an
-/// error (see [`connectivity`]).
-///
-/// Tiles: gaps are classified and landmasses labelled from the tile's own cells, so a tile
-/// matches a whole-raster run at focal cells whose window lies at least `width` inside the tile
-/// edge, and in [`CrossingMode::Landmass`] only where land joined outside the tile does not
-/// matter (it counts as separate).
+/// Tiles: crossings are found and landmasses labelled from the tile's own cells, and the tile's edge is
+/// not a shore. A tile therefore matches a whole-raster run at focal cells whose window lies at least
+/// `width` and one cell inside the tile edge, and in [`CrossingMode::Landmass`] only where land joined
+/// outside the tile does not matter (it counts as separate).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crossing {
     pub mode: CrossingMode,
-    /// Widest gap crossed, in kilometres, finite and `>= 0`; 0 permits no crossing. Gaps are compared
-    /// with it within one part in a million, whatever the cell size, so a gap exactly as wide as it is
-    /// crossed.
+    /// Longest crossing, in kilometres, finite and `>= 0`; 0 permits none. Gaps are compared with it
+    /// within one part in a million, whatever the cell size, so a gap exactly as wide as it is crossed.
     pub width: f32,
     /// Path weight of crossable NoData per unit distance, finite and `>= 1`: 1 costs as much as
     /// intact land (traversal value 1), 4 four times as much. It is independent of condition,
@@ -465,13 +467,6 @@ impl Default for Config<'_> {
 /// while the call is prepared, before any focal cell: `"Strict NoData crossing allows at most
 /// 65534 separate pieces of land and crossable NoData in one overview cell, but a level-512 cell
 /// holds more; use levels up to 256"`.
-///
-/// Under a crossing mode, the gap test sets the tile in a NoData border more than half the width
-/// deep. When that grid would exceed both 4,194,304 cells and 16 times the tile, as for a width of
-/// kilometres on a small tile of sub-metre cells, the call returns an error while it is
-/// prepared: `"NoData crossing width 5 km needs a NoData border of 8335 rows and 8335 columns
-/// around the 20 x 20 tile for the gap test, too large a grid; use a smaller width or a larger
-/// tile"`.
 ///
 /// A path length beyond the largest f32, from an extreme `max_cost` or crossing cost, stops the work
 /// on every thread and returns `"Path cost overflow; check max_cost and resistance scaling!"`. So does

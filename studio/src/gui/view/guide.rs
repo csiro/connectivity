@@ -297,10 +297,11 @@ fn crossing(ui: &mut egui::Ui) {
             paragraph(
                 ui,
                 "NoData cells of the habitat raster are never habitat, but paths may cross them \
-                 in gaps up to the widest gap, measured once at the base resolution. Crossed \
-                 NoData costs the crossing cost per unit distance and adds no habitat, protected \
-                 area or climate; wider gaps are never crossed. Cells beyond the raster edge \
-                 count as NoData, so the edge never closes a gap.",
+                 in gaps up to the widest gap: the straight distance between two shores, \
+                 measured once at the base resolution. Land on both sides of such a gap is \
+                 linked, also through islands in between, and wider gaps are never crossed. \
+                 Crossed NoData costs the crossing cost per unit distance and adds no habitat, \
+                 protected area or climate.",
             );
             entry(ui, "Modes", |ui| {
                 paragraph(

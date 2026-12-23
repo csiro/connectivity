@@ -70,6 +70,17 @@ impl Context<'_> {
         self.cond[0][at].is_finite() || self.cross.as_ref().is_some_and(|x| x[0][at] == 1.0)
     }
 
+    /// Share of crossable NoData in piece `a` of the tile's cell at level index l > 0 (strict mode);
+    /// NaN for land without a traversal value.
+    #[inline]
+    fn water(&self, st: &Strict, l: usize, (i, j): (i32, i32), a: usize) -> f32 {
+        match (st.multi(l, i, j), &self.cross) {
+            (Some(m), _) => m.parts[a].cross,
+            (None, Some(x)) => x[l][[i as usize, j as usize]],
+            (None, None) => 0.0,
+        }
+    }
+
     /// Area fraction and outer-edge flag of local cell (li, lj) of the window `shape` whose footprint
     /// is cut by the tile edge, computed as `collect_annulus` does on the clipped footprint.
     fn clipped(&self, shape: &Shape, li: i32, lj: i32, base_i: i32, base_j: i32) -> (f32, bool) {
@@ -625,11 +636,16 @@ impl Scratch {
     }
 
     /// Strict mode `link`: the same candidate edges, kept only between pieces whose base cells
-    /// overlap or are 8-adjacent. Edge distances and order are those of `link`; the pieces of one
-    /// target cell follow in piece order.
+    /// overlap or are 8-adjacent, or that relaxed contact links. Edge distances and order are those of
+    /// `link`; the pieces of one target cell follow in piece order.
+    ///
+    /// An edge pays for the water of the piece it enters. A diagonal under relaxed contact passes through a
+    /// piece of a corner cell without entering it, so between two pieces of land alone the water in
+    /// that piece would be crossed for nothing. Such an edge pays a `toll` besides, on both landscapes.
     #[inline(never)]
     fn link_strict(&mut self, ctx: &Context, st: &Strict) {
         let shapes = &ctx.templates.shapes;
+        let tolled = ctx.cost > 1.0 && ctx.cross.is_some();
         for l in 0..ctx.levels.len() {
             let shape = &shapes[l];
             let transform = ctx.transforms[l].expect("Missing level in Affine set.");
@@ -677,6 +693,9 @@ impl Scratch {
                             self.counts[status as usize] += 1;
                             let (w, r) = (self.nodes.weight[v0 as usize], self.nodes.reference[v0 as usize]);
                             self.csr.edges.push(Edge::new(v0, w, r, dist));
+                            if tolled && !touching && self.dry(u) && self.dry(v0 as usize) {
+                                self.toll(ctx, st, &slots, l, u, k, 0);
+                            }
                         }
                         continue;
                     }
@@ -686,7 +705,7 @@ impl Scratch {
                     linked.clear();
                     st.contacts(l, i, j, a, k, multi_u, multi_v, |b| linked.push(b));
                     if relax {
-                        st.through_all(l, i, j, a, k, multi_u, &mut linked);
+                        st.through_all(l, i, j, a, k, multi_u, |b, _, _, _| linked.push(b));
                     }
                     linked.sort_unstable();
                     linked.dedup();
@@ -695,6 +714,9 @@ impl Scratch {
                         let v = v0 + b as u32;
                         let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
                         self.csr.edges.push(Edge::new(v, w, r, dist));
+                        if tolled && relax && self.dry(u) && self.dry(v as usize) {
+                            self.toll(ctx, st, &slots, l, u, k, b);
+                        }
                     }
                     self.linked = linked;
                 }
@@ -755,6 +777,43 @@ impl Scratch {
                 self.csr.close();
             }
         }
+    }
+
+    /// Whether node u is land alone, so that edges into it pay for no water.
+    #[inline]
+    fn dry(&self, u: usize) -> bool {
+        self.nodes.reference[u] <= 1.0
+    }
+
+    /// Strict mode: lengthens the last edge, a diagonal in direction k from node u to piece b of the
+    /// neighbouring cell, by what water adds to the step into a corner cell's piece that links the two:
+    /// the least over such pieces, and nothing where u and b touch.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn toll(&mut self, ctx: &Context, st: &Strict, slots: &Slots, l: usize, u: usize, k: usize, b: u16) {
+        let ((i, j), a, multi) = (self.nodes.cell[u], self.piece[u] as usize, st.body(l, self.multi[u]));
+        let transform = ctx.transforms[l].expect("Missing level in Affine set.");
+        let mut least = f32::INFINITY;
+        st.contacts(l, i, j, a, k, multi, st.multi(l, i + COLS[k], j + ROWS[k]), |c| {
+            if c == b {
+                least = 0.0;
+            }
+        });
+        st.through_all(l, i, j, a, k, multi, |c, corner, piece, first| {
+            if c == b && least > 0.0 {
+                let share = ctx.water(st, l, corner, piece);
+                let dist = if slots.status[first] <= BOUNDED {
+                    slots.dist[first]
+                } else {
+                    far(&transform, (i, j), &transform, corner, ctx.is_geo)
+                };
+                least = least.min(if share > 0.0 { dist * share * (ctx.cost - 1.0) } else { 0.0 });
+            }
+        });
+        debug_assert!(least.is_finite());
+        let edge = self.csr.edges.last_mut().expect("toll follows its edge");
+        edge.adj += least;
+        edge.geo += least;
     }
 
     #[inline]
