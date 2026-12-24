@@ -584,11 +584,13 @@ fn block_overflow_at_rounded_limit() {
     let max_cost = f32::MAX / 11.0;
     assert!(11.0 * max_cost as f64 > f32::MAX as f64);
     let config = Config { levels: &[1], outer_window: 11, max_cost, ..Config::default() };
+    // Built outside the closures: Rust 1.86 crashes on struct update syntax inside them
+    let below = Config { max_cost: max_cost.next_down(), ..config };
     for threads in [1, 4] {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        let run = |cost| pool.install(|| connectivity(&inputs, &Config { max_cost: cost, ..config }));
-        assert_eq!(run(max_cost).unwrap_err().to_string(), "Path cost overflow; check max_cost and resistance scaling!");
-        assert!(run(max_cost.next_down()).is_ok());
+        let error = pool.install(|| connectivity(&inputs, &config)).unwrap_err();
+        assert_eq!(error.to_string(), "Path cost overflow; check max_cost and resistance scaling!");
+        assert!(pool.install(|| connectivity(&inputs, &below)).is_ok());
     }
 }
 

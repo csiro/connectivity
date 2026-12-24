@@ -54,6 +54,27 @@ jobs:
       - name: Check the generated licence files are committed
         if: runner.os == 'Linux'
         run: git diff --exit-code -- r/connectivity/LICENSE.note r/connectivity/LICENSE.md
+      # Temporary: the R sources use engine features that are not in the published core 0.3.0, so
+      # until R's pin moves to the next core release, check them against this checkout's core.
+      # Only the runner's copy changes. Once the pin moves, this step does nothing and the
+      # published core is checked again; remove the step then.
+      - name: Point R at this checkout's core while it pins 0.3.0
+        shell: Rscript {0}
+        run: |
+          manifest <- "r/connectivity/src/rust/Cargo.toml"
+          lines <- readLines(manifest)
+          pin <- lines == "connectivity-core = '=0.3.0'"
+          if (any(pin)) {
+              core <- normalizePath("crates/connectivity-core", winslash = "/", mustWork = TRUE)
+              lines[pin] <- sprintf("connectivity-core = { path = '%s' }", core)
+              writeLines(lines, manifest)
+              # Changes only the core's entry in the lock file
+              stopifnot(system2("cargo", c("update", "--workspace", "--manifest-path", manifest)) == 0L)
+              source("r/connectivity/tools/prepare-source.R")
+              prepare_source("r/connectivity")
+              cat("::warning::R was checked against this checkout's connectivity-core, not a published",
+                  "release. Publish the core and move R's pin before an R release.\n")
+          }
       # --as-cran warns without checkbashisms; setup-r installs it on macOS.
       - name: Install checkbashisms
         if: runner.os == 'Linux'

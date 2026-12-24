@@ -147,12 +147,18 @@ def _check_continuous_levels(levels: list[int]) -> None:
             )
 
 
+def _affine_product(transform, other):
+    """``transform`` applied to another transform or an (x, y) point, on affine 2 and 3."""
+    # affine 3 replaces * with @, which affine 2 does not have
+    return transform @ other if hasattr(Affine, "__matmul__") else transform * other
+
+
 def _metre_transforms(transforms: dict, metres: float) -> dict:
     """Scale level transforms from projected CRS units to metres, the engine's units."""
     if metres == 1.0:
         return transforms
     scale = Affine.scale(metres)
-    return {level: tuple(scale * Affine(*t[:6]))[:6] for level, t in transforms.items()}
+    return {level: tuple(_affine_product(scale, Affine(*t[:6])))[:6] for level, t in transforms.items()}
 
 
 def _crop_array(array, transform, polygon):
@@ -174,7 +180,7 @@ def _crop_array(array, transform, polygon):
     # .pixel_window(); the tolerance stops float noise on a pixel edge adding a row or column
     minx, miny, maxx, maxy = polygon.total_bounds
     inverse = ~transform
-    cols, rows = zip(*(inverse * (x, y) for x in (minx, maxx) for y in (miny, maxy)))
+    cols, rows = zip(*(_affine_product(inverse, (x, y)) for x in (minx, maxx) for y in (miny, maxy)))
     row_start = math.floor(min(rows) + 1e-9)
     row_stop  = math.ceil(max(rows) - 1e-9)
     col_start = math.floor(min(cols) + 1e-9)
@@ -200,7 +206,7 @@ def _crop_array(array, transform, polygon):
         raise ValueError("array must be 2D (rows, cols) or 3D (bands, rows, cols).")
 
     # Update transform for the cropped window
-    cropped_transform = transform * Affine.translation(col_start, row_start)
+    cropped_transform = _affine_product(transform, Affine.translation(col_start, row_start))
 
     # Build a mask for the cropped grid:
     # geometry_mask returns True for "masked" pixels by default.

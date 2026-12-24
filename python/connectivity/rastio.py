@@ -17,7 +17,7 @@ import rasterio
 import geopandas as gpd
 from rasterio.errors import CRSError
 from rust_conn import pixel_coverage as _rust_pixel_coverage
-from .utils import _check_correction, _check_radius, _check_scale, _normalise_levels
+from .utils import _affine_product, _check_correction, _check_radius, _check_scale, _normalise_levels
 
 # Kilometres per degree of latitude on the engine's sphere, of radius 6371 km
 _DEGREE_KM = 6371.0 * math.pi / 180.0
@@ -112,7 +112,7 @@ def _input_window(file_path: str, name: str, condition_file: str, window: Window
         ):
             raise ValueError(f"{name} must have the same CRS, resolution and grid alignment as condition_file")
         # The window's top-left corner in the raster's pixels must be a whole pixel inside it
-        col, row = ~src.transform * (ref.transform * (window.col_off, window.row_off))
+        col, row = _affine_product(~src.transform, _affine_product(ref.transform, (window.col_off, window.row_off)))
         col0, row0 = round(col), round(row)
         if (
             max(abs(col - col0), abs(row - row0)) > 1e-8
@@ -533,10 +533,10 @@ def read_raster(
         # Transforms anchored to DATASET origin, shifted to this tile’s overview cell start
         tran_dict: dict[int, tuple[float, float, float, float, float, float]] = {}
         for level in levels:
-            t_level = base_transform * Affine.scale(level)
+            t_level = _affine_product(base_transform, Affine.scale(level))
             ov_row_start = tile_row0 // level
             ov_col_start = tile_col0 // level
-            overview_transform = t_level * Affine.translation(ov_col_start, ov_row_start)
+            overview_transform = _affine_product(t_level, Affine.translation(ov_col_start, ov_row_start))
             tran_dict[int(level)] = tuple(overview_transform)[:6]
 
         return data_array, mask_array, tran_dict, is_geo, tile_row0, tile_col0
