@@ -112,6 +112,42 @@ pub(crate) fn circle_frac(
     (fraction, is_outer_edge)
 }
 
+/// Area fraction of a cell in an annulus whose outer boundary reaches `stretch` times as many base
+/// cells along columns as along rows: an ellipse or rectangle around the usual inner circle or
+/// square. Squeezing the columns by `stretch` turns it into a circle or square of half-extent
+/// `outer`. A cell wholly inside a boundary has a share of exactly 1, so the cells of the finer
+/// levels' windows get exactly 0. Out of line, so that other windows do not carry it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stretched_frac(
+    mode: WindowMode,
+    r0: f64,
+    r1: f64,
+    c0: f64,
+    c1: f64,
+    center_r: f64,
+    center_c: f64,
+    inner: f64,
+    outer: f64,
+    stretch: f64,
+) -> f32 {
+    if (r1 - r0) * (c1 - c0) <= 0.0 {
+        return 0.0;
+    }
+    let share = |c0: f64, c1: f64, center_c: f64, half_extent: f64| {
+        let overlap = match mode {
+            WindowMode::Circular => circle_overlap(r0, r1, c0, c1, center_r, center_c, half_extent),
+            WindowMode::Square => square_overlap(r0, r1, c0, c1, center_r, center_c, half_extent),
+        };
+        overlap / ((r1 - r0) * (c1 - c0))
+    };
+    let within = share((c0 - center_c) / stretch, (c1 - center_c) / stretch, 0.0, outer);
+    if within <= 0.0 {
+        return 0.0;
+    }
+    (within - share(c0, c1, center_c, inner)).clamp(0.0, 1.0) as f32
+}
+
 #[inline]
 fn circle_overlap(
     r0: f64,
@@ -282,7 +318,7 @@ mod tests {
         assert!((area - expected).abs() < 1.0e-12);
     }
 
-    // Scenarios summed together match one-at-a-time similarities bit for bit
+    // Scenarios summed together give similarities identical to one at a time
     #[test]
     fn sims_match_scalar() {
         let mut rng = crate::testkit::Rng::new(3);

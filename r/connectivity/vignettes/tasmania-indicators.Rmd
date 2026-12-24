@@ -98,6 +98,10 @@ The flags guide review and do not prevent a calculation or select levels
 automatically. All calls below use two worker threads; `n_threads = NULL` uses
 all available cores.
 
+To set the reach as a distance instead of `outer_window`, use `radius_km`, with
+`lat_correction = TRUE` on geographic rasters such as these. `levels = "auto"`
+then uses the levels that the radius needs.
+
 ## 3. Connectedness
 
 `option = 1` returns raw connectedness, describing how well each cell is linked
@@ -135,7 +139,7 @@ land, and no wider gap at any aggregation level. With cells of about
 0.69 x 0.93 km, only gaps about one cell wide are crossed. These defaults are
 pragmatic choices, not calibrated values: adjust them to the species,
 resolution and purpose of an assessment, set `crossing_width = 0` when NoData
-should never be traversed, or `nodata_crossing = NULL` to reproduce results of
+should never be traversed, or `nodata_crossing = NULL` for the NoData handling of
 version 0.1.0.
 
 ## 4. Connected habitat

@@ -7,7 +7,7 @@ use connectivity_core::{Crossing, CrossingMode};
 use eco_connectivity_studio::{
     DEFAULT_CROSSING, HabitatOutput, Indicator, MemoryCheck, POLYGON_EXTENSIONS, Progress, RunLog,
     RunSpec, TilePreview, Tiling, approximate_radius_reach_km, band_names, check_memory,
-    is_polygon_file, is_run_log, log_path, preview_tiles, read_run_log, run_with_progress,
+    is_polygon_file, is_run_log, log_path, preview_tiles, read_run_log, run_with_warnings,
     suggest_tiling, write_run_log,
 };
 use eframe::egui::{self, Color32, RichText};
@@ -120,6 +120,7 @@ enum JobEvent {
 struct Finished {
     output: PathBuf,
     log: Option<Result<PathBuf, String>>,
+    warnings: Vec<String>,
 }
 
 /// Window sizes, in cells, that the spatial-window inputs offer.
@@ -442,11 +443,12 @@ impl Studio {
         let save_log = self.save_log;
         std::thread::spawn(move || {
             let started = Instant::now();
-            let result = run_with_progress(&spec, |progress| {
+            let result = run_with_warnings(&spec, |progress| {
                 let _ = sender.send(JobEvent::Progress(progress));
                 repaint.request_repaint();
             })
-            .map(|()| Finished {
+            .map(|warnings| Finished {
+                warnings,
                 output: spec.output.clone(),
                 log: save_log
                     .then(|| write_run_log(&spec, started.elapsed()).map_err(|e| format!("{e:#}"))),
@@ -833,17 +835,24 @@ impl Studio {
                 JobEvent::Done(result) => result,
             };
             match result {
-                Ok(Finished { output, log }) => {
-                    let done = format!("Completed · {}", output.display());
+                Ok(Finished {
+                    output,
+                    log,
+                    mut warnings,
+                }) => {
+                    let mut done = format!("Completed · {}", output.display());
                     match log {
-                        Some(Err(error)) => self.set_status(
+                        Some(Err(error)) => warnings.push(format!("Run log not saved: {error}")),
+                        Some(Ok(_)) => done.push_str(" · Run log saved"),
+                        None => {}
+                    }
+                    if warnings.is_empty() {
+                        self.set_status(Tone::Success, done);
+                    } else {
+                        self.set_status(
                             Tone::Warning,
-                            format!("{done} · Run log not saved: {error}"),
-                        ),
-                        Some(Ok(_)) => {
-                            self.set_status(Tone::Success, format!("{done} · Run log saved"))
-                        }
-                        None => self.set_status(Tone::Success, done),
+                            format!("{done} · {}", warnings.join(" · ")),
+                        );
                     }
                 }
                 Err(error) => self.set_status(Tone::Error, format!("Analysis failed: {error}")),

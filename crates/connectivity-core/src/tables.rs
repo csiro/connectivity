@@ -23,7 +23,7 @@
 //! Every other slot (skew, non-finite or zero terms, inconsistent level scales, an interval that
 //! spans an f32 rounding boundary, long arcs, invalid latitudes, over budget) is evaluated per
 //! edge with `Affine::xy` and `distance_km`. A table distance therefore never differs from the
-//! legacy one, and integer costs cannot change.
+//! legacy one.
 use crate::affine::Affine;
 use crate::distances::distance_km64;
 use crate::graph::{COLS, ROWS};

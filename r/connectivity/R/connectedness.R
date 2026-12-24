@@ -21,7 +21,7 @@
 #'
 #' @param condition_file Single-layer `terra::SpatRaster` or raster filename,
 #'   or a multi-layer one with `band`. Habitat condition must be in `[0, 1]`
-#'   after scaling. Missing values are excluded. All raster inputs must share a
+#'   after scaling; other values are an error. Missing values are excluded. All raster inputs must share a
 #'   CRS, resolution and pixel grid; auxiliary rasters must cover the analysis
 #'   window. They are not resampled.
 #' @param ... Not used. Every argument after `condition_file` must be named,
@@ -44,11 +44,11 @@
 #' @param option Habitat output: 1 returns connectedness, 2 multiplies by
 #'   condition, and 3 (default) takes the square root of that product.
 #' @param resistance_file Optional single-layer resistance raster or filename.
-#'   After scaling, `1 - resistance` is
-#'   clipped to `[0, 1]` for path traversal, so resistance of 1 or more,
-#'   including `Inf`, gives the highest path cost. Missing resistance at valid
-#'   condition cells falls back to condition and raises a warning. Resistance
-#'   does not alter habitat values or the domain.
+#'   After scaling, 0 costs as much as intact land. Both 1 and positive
+#'   infinity allow passage at `max_cost`. Finite values above 1 are capped
+#'   with a warning. Negative values raise an error. On valid habitat,
+#'   missing resistance (including declared NoData) uses condition with
+#'   a warning. Resistance affects movement costs only.
 #' @param resistance_scale Optional divisor applied only to resistance values.
 #' @param lambdas Positive dispersal bandwidths in kilometres. Scores are
 #'   averaged across bandwidths.
@@ -56,9 +56,36 @@
 #' @param levels Aggregation levels. Positive integers are rounded to the
 #'   nearest power of two, with ties rounded down; level 1 is included. The
 #'   result must be a continuous power-of-two sequence. Aggregated grids are
-#'   computed from the base-resolution values.
+#'   computed from the base-resolution values. `"auto"` needs `radius_km`: it
+#'   uses levels 1, 2, 4, ... up to the first whose window of `window_size`
+#'   reaches the radius, or spans the raster. It depends on the raster, not on
+#'   `polygon_mask`: on geographic grids it takes the raster's widest cells,
+#'   those nearest the equator. No other setting adds levels. The levels decide
+#'   how distant land is aggregated, so scores can step where a larger radius
+#'   adds one; to compare radii, give the same levels to each run.
 #' @param window_size Positive odd window size for non-coarsest levels.
 #' @param outer_window Positive odd coarsest window size, at least `window_size`.
+#'   Ignored when `radius_km` is given.
+#' @param radius_km Optional search radius in kilometres, used instead of
+#'   `outer_window`: the straight-line radius of a circular window, or half the
+#'   side of a square one. The coarsest level covers the distances from the
+#'   window of the level before it, `max(levels) / 2 * window_size` cells, to
+#'   the radius, and must have some to cover; cells cut by the radius count with
+#'   the fraction inside it. With few levels a large radius needs many cells: it
+#'   is slow, and a message says when it also needs much memory. Geographic
+#'   rasters also need `lat_correction = TRUE`.
+#' @param lat_correction If `TRUE`, on geographic rasters, whose cells narrow
+#'   towards the poles, widen the coarsest level's window east-west to reach as
+#'   many kilometres as north-south, with `outer_window` or `radius_km`. Without
+#'   it the east-west reach shrinks with the cosine of the latitude, to half at
+#'   60 degrees. Finer levels keep their windows, so at higher latitudes coarser
+#'   cells start at shorter distances east-west. The width follows the focal
+#'   cell's latitude for the whole window, whose reach therefore differs with
+#'   direction: a radius of 300 km reaches 295 to 305 km at 60 degrees, 290 to
+#'   310 at 75 and 266 to 328 at 85. Focal cells beyond 85 degrees raise an
+#'   error; the limit bounds the window's width and is not one of accuracy, so
+#'   use a raster in a suitable projection, such as a polar one, for long
+#'   distances at high latitudes. Ignored on projected rasters, with a message.
 #' @param window_mode Either `"circular"` (default) or `"square"`.
 #' @param polygon_mask Optional polygon `terra::SpatVector`, vector filename or
 #'   object accepted by [terra::vect()]. Polygons are reprojected to the raster
@@ -84,7 +111,7 @@
 #'     NoData, but coarser levels link land on both sides of gaps narrower than
 #'     about twice their cell size, at no cost, and only from some cells: a
 #'     compact island near other land can have a linked part and a sealed
-#'     part. Pass `nodata_crossing = NULL` to reproduce results of 0.1.0.
+#'     part. Results then differ from 0.1.0 only by its rounding (see Details).
 #'
 #'   Without NoData every setting gives the same results. `"strict"` with
 #'   `crossing_width = 0` crosses no gap, but it is not `NULL`: coarse levels
@@ -92,11 +119,16 @@
 #' @param crossing_width Widest NoData gap crossed, in kilometres (finite,
 #'   at least 0; default 1). A hard limit: wider gaps are never crossed,
 #'   whatever their cost. Set it to 0 when NoData marks areas that should not
-#'   be traversed. A gap's width is measured once at base resolution, as the
-#'   widest disc that fits between the land cells; on geographic grids cells
-#'   are narrower towards the poles. This also makes NoData in concave corners
-#'   of a coastline crossable, within about a fifth of the width of the corner.
-#'   With an open-border `polygon_mask`, the read window grows by this width.
+#'   be traversed. A gap is the straight distance between two shores, from cell
+#'   edge to cell edge at base resolution, and may pass the limit by a millionth
+#'   of it, for rounding. Land on both sides of a gap within the limit is
+#'   linked, also through islands in between: the limit is on each gap, not on
+#'   all the water a path crosses. Geographic rasters use the cell width at the
+#'   latitude of the gap, which agrees with distances on the sphere within 0.1%
+#'   up to 70 degrees with cells of 1/120 degree or smaller. Nearer the poles or
+#'   with coarser cells, use a projected raster if gaps close to the limit
+#'   matter. With an open-border `polygon_mask`, the read window grows by this
+#'   width.
 #'   Ignored when `nodata_crossing` is `NULL`, with a message when changed.
 #' @param crossing_cost Movement cost of crossed NoData per unit distance,
 #'   relative to intact land (finite, at least 1; default 4): a penalty on
@@ -165,13 +197,19 @@
 #'   Each call reads the complete analysis window into memory. For large areas,
 #'   call the function for each tile from [make_tiles()] with open borders and
 #'   merge the results with [terra::merge()]. The read window is padded by
-#'   `(outer_window + 3) * max(levels)` pixels, plus `crossing_width` with a
+#'   `(outer_window + 3) * max(levels)` pixels, or the reach of `radius_km` or
+#'   `lat_correction` in place of `outer_window`, plus `crossing_width` with a
 #'   NoData crossing mode, and aligned to the full raster's coarsest
 #'   aggregation grid, so merged tiles equal a whole-raster result.
 #'
 #'   After version 0.1.0 the default NoData handling changed from the legacy
 #'   one to `nodata_crossing = "strict"`, so results change wherever NoData
-#'   lies near land. Pass `nodata_crossing = NULL` to reproduce results of 0.1.0.
+#'   lies near land. Pass `nodata_crossing = NULL` for the handling of 0.1.0.
+#'
+#'   Paths and sums are calculated in double precision since version 0.3.0.
+#'   Earlier versions rounded each step of a path to 10 m, so their results
+#'   differ slightly from these with any settings, and more on cells of tens of
+#'   metres.
 #' @seealso [make_tiles()] to split large rasters into tiles.
 #' @references
 #' Valavi, R., Mokany, K., Ware, C., Vickers, M., Giljohann, K. M., and
@@ -248,6 +286,8 @@ connectedness <- function(condition_file, ...,
                           levels = c(2, 4, 8, 16, 32),
                           window_size = 5L,
                           outer_window = 9L,
+                          radius_km = NULL,
+                          lat_correction = FALSE,
                           window_mode = "circular",
                           polygon_mask = NULL,
                           closed_border = FALSE,
@@ -264,7 +304,8 @@ connectedness <- function(condition_file, ...,
     .check_named(...)
     .check_flag(save_log, "save_log")
     settings <- .normalise_settings(levels, lambdas, max_cost, window_size,
-                                    outer_window, window_mode, n_threads,
+                                    outer_window, radius_km, lat_correction,
+                                    window_mode, n_threads,
                                     nodata_crossing, crossing_width, crossing_cost)
     .check_integers(option, "option", length = 1L, minimum = 1L)
     
@@ -278,20 +319,25 @@ connectedness <- function(condition_file, ...,
     scales <- .condition_scales(scale)
     prepared <- .prepare_landscape(condition_file, polygon_mask, closed_border,
                                    settings, scales[[1L]], band)
+    settings <- prepared$settings
     
     name <- if (option == 1L) "connectedness" else "connected_habitat"
     
+    pa_mask <- NULL
     if (!is.null(pa_file)) {
         pa <- .read_window(pa_file, prepared, "pa_file", scale = scales[[2L]])
-        .check_matrix(pa, "pa_file", unit_interval = TRUE)
+        pa <- .unit_values(pa, "pa_file", "the second value of scale")
         prepared$condition <- pmax(prepared$condition, pa)
-        prepared$mask <- !(pa > 0 & !is.na(prepared$condition))
-        prepared$mask[is.na(prepared$mask)] <- TRUE
+        # Protected cells, where condition and PA are valid. Those that the polygon
+        # touches are the focal cells; the others are destinations of `pa_to_pa` only
+        pa_mask <- is.na(prepared$condition) | !(pa > 0)
+        prepared$mask <- prepared$mask | pa_mask
         name <- "parc_connectedness"
     }
     
     traversal <- .make_traversal(prepared$condition, resistance_file, resistance_scale, prepared)
-    score <- .run_connectivity(prepared, settings, traversal, pa_to_pa = pa_to_pa)
+    score <- .run_connectivity(prepared, settings, traversal, pa_to_pa = pa_to_pa,
+                               pa_mask = if (pa_to_pa) pa_mask)
     
     if (is.null(pa_file) && option != 1L) {
         score <- .float32(score * prepared$condition)

@@ -7,6 +7,34 @@
 [![Downloads](https://api.pepy.tech/badge/eco-connectivity)](https://pepy.tech/projects/eco-connectivity)
 [![DOI](https://img.shields.io/badge/DOI-10.32942%2FX2S68V-blue)](https://doi.org/10.32942/X2S68V)
 
+> [!WARNING]
+> **Numerical correction: NoData crossing cost**
+>
+> Version 3.0.0 applied the NoData crossing cost (`crossing_cost`) inconsistently: to paths through
+> the condition-adjusted landscape, but not to those through the intact reference landscape. As a
+> result, Connected Habitat, PARC-connectedness and BERI may be underestimated wherever the search
+> window reaches NoData gaps narrow enough to cross, such as small lakes, rivers and inlets. The
+> default settings are affected.
+>
+> | Package | Affected | Corrected in |
+> |---|---|---|
+> | Python, `eco-connectivity` | 3.0.0 | 3.1.0 |
+> | R, `connectivity` | 0.2.0 | 0.3.0 |
+> | Rust engine, `connectivity-core` | 0.3.0 | 0.4.0 |
+> | Eco-Connectivity Studio | 0.2.0 | 0.3.0 |
+>
+> **Not affected:** earlier versions, runs with `nodata_crossing=None`, `crossing_width=0` or
+> `crossing_cost=1`, and rasters without NoData gaps up to `crossing_width` wide.
+>
+> **Recommended:** reassess potentially affected results with a corrected version. Existing
+> [run logs](#run-logs) show the crossing settings and the engine version
+> (`engine = "connectivity-core 0.3.0"` is affected).
+>
+> See the [changelog](https://github.com/csiro/connectivity/blob/main/python/NEWS.md) for details.
+> This correction is separate from the numerical corrections of version 3.1, which change every
+> result slightly, and from the new `radius_km` and `lat_correction` options, which are off by
+> default.
+
 - [connectivity: multi-resolution landscape connectivity in Python](#connectivity-multi-resolution-landscape-connectivity-in-python)
   - [Installation](#installation)
     - [Install from PyPI](#install-from-pypi)
@@ -105,19 +133,77 @@ Outer window: 9
 Small-dimension warning threshold: < 16 cells
 Distance note: approximate km values use centre latitude -41.550
 
-Candidate internally generated levels:
-  Level    Width   Height      Cells   % base           Resolution            Reach     Reach km  Note
-      1      588      516    303.41K 100.000%     0.008333 degrees    0.075 degrees     8.349 km
-      2      294      258     75.85K  25.000%      0.01667 degrees     0.15 degrees      16.7 km
-      4      147      129     18.96K   6.250%      0.03333 degrees      0.3 degrees      33.4 km
-      8       74       65      4.81K   1.585%      0.06667 degrees      0.6 degrees     66.79 km
-     16       37       33      1.22K   0.402%       0.1333 degrees      1.2 degrees     133.6 km
-     32       19       17        323   0.106%       0.2667 degrees      2.4 degrees     267.2 km
-     64       10        9         90   0.030%       0.5333 degrees      4.8 degrees     534.3 km  small grid; review
-    128        5        5         25   0.008%        1.067 degrees      9.6 degrees     1.07K km  small grid; review
-    256        3        3          9   0.003%        2.133 degrees     19.2 degrees     2.14K km  small grid; review
-    512        2        2          4   0.001%        4.267 degrees     38.4 degrees     4.27K km  small grid; review
+Candidate levels:
+Level Width Height   Cells   % base       Resolution         Reach Reach km Note
+    1   588    516 303.41K 100.000% 0.008333 degrees 0.075 degrees  8.34 km
+    2   294    258  75.85K  25.000%  0.01667 degrees  0.15 degrees 16.68 km
+    4   147    129  18.96K   6.250%  0.03333 degrees   0.3 degrees 33.36 km
+    8    74     65   4.81K   1.585%  0.06667 degrees   0.6 degrees 66.72 km
+   16    37     33   1.22K   0.402%   0.1333 degrees   1.2 degrees 133.4 km
+   32    19     17     323   0.106%   0.2667 degrees   2.4 degrees 266.9 km
+   64    10      9      90   0.030%   0.5333 degrees   4.8 degrees 533.7 km small grid; review
+  128     5      5      25   0.008%    1.067 degrees   9.6 degrees 1.07K km small grid; review
+  256     3      3       9   0.003%    2.133 degrees  19.2 degrees 2.13K km small grid; review
+  512     2      2       4   0.001%    4.267 degrees  38.4 degrees 4.27K km small grid; review
 ```
+
+#### Search radius in kilometres
+
+`radius_km` sets the reach as a distance, whatever the resolution, and replaces `outer_window`:
+
+```python
+connd = connectedness(
+    condition_file = condition_file,
+    radius_km = 140,
+    lat_correction = True,  # needed with radius_km on geographic rasters
+    levels = "auto",        # or a list of levels
+)
+```
+
+- `radius_km` is the radius of a circular window, or half the side of a square one. The coarsest
+  level covers the distances beyond the window of the level before it, up to the radius, and cells
+  cut by the radius count with the fraction inside it. A radius that leaves the coarsest level
+  without any distance to cover raises an error.
+- `lat_correction=True` is for geographic rasters, whose cells narrow towards the poles: without it
+  the east-west reach shrinks with the cosine of the latitude, to half at 60 degrees. It widens the
+  outermost window east-west to reach as far in kilometres as north-south, with `outer_window` or
+  `radius_km`. Finer levels keep their windows, so at higher latitudes coarser cells start at
+  shorter distances east-west.
+- The width of the corrected window follows the focal cell's latitude, so the reach differs with
+  direction where cells narrow quickly: a radius of 300 km reaches 295 to 305 km at 60 degrees
+  latitude, 290 to 310 at 75 and 266 to 328 at 85. Focal cells beyond 85 degrees raise an error;
+  that limit bounds the size of the window and is not one of accuracy. For long distances at high
+  latitudes, use a raster in a suitable projection, such as a polar one.
+- `levels="auto"` uses levels 1, 2, 4, ... up to the first whose window of `window_size` reaches
+  the radius, or spans the raster. They follow from the raster alone, so tiles of one raster use
+  the same levels. With few levels, a large radius needs many cells and can be slow and memory intensive.
+- The levels decide how distant land is aggregated, so a radius that adds a level changes scores
+  in a step: by up to 0.005 in a cell, and 0.0001 on average, for plain connectedness on the
+  bundled Tasmania raster. To compare radii, give the same `levels` to each run.
+
+With these settings, `resolution_info()` shows each level as the coarsest of a run: the distances
+it covers, and about how many of its cells that takes for each focal cell.
+
+```python
+resolution_info(condition_file, levels="auto", radius_km=140, lat_correction=True)
+```
+
+```text
+Outer window: radius of 140 km, corrected for latitude
+Window size: 5
+Distance note: east-west distances and band cells are at 43.7 degrees latitude, where windows are widest
+
+Candidate coarsest levels (levels="auto" selects 32):
+Level Width Height   Cells   % base       Resolution Band N-S km Band E-W km Band cells Note
+    1   588    516 303.41K 100.000% 0.008333 degrees       0-140       0-140     99.19K
+    2   294    258  75.85K  25.000%  0.01667 degrees   4.633-140    3.35-140     24.78K
+    4   147    129  18.96K   6.250%  0.03333 degrees   9.266-140   6.699-140      6.18K
+    8    74     65   4.81K   1.585%  0.06667 degrees   18.53-140    13.4-140      1.53K
+   16    37     33   1.22K   0.402%   0.1333 degrees   37.06-140    26.8-140        368
+   32    19     17     323   0.106%   0.2667 degrees   74.13-140   53.59-140         77 auto
+```
+
+#### Window mode
 
 The default `window_mode="circular"` uses source-centered circular annuli with
 fractional area/count support at annulus boundaries. The
@@ -179,12 +265,14 @@ connd = connectedness(
 )
 ```
 
-The edge weight becomes `w = (1.0 - max_cost) * (1 - resistance) + max_cost`, so `resistance = 0`
-is free (`w = 1`) and `resistance = 1` is the most costly (`w = max_cost`). When `resistance_file`
-is omitted, condition is used for traversal as before, and the output is unchanged. Cells valid in
-condition but missing a resistance value fall back to condition for traversal and raise a warning,
-so the analysis domain is never changed silently. The same `resistance_file` / `resistance_scale`
-arguments are available on `beri()`.
+The edge weight is `1 + (max_cost - 1) * resistance`. Resistance 0 costs as much as
+intact land. Both 1 and positive infinity allow passage at `max_cost`. Finite values
+above 1 are capped with a warning. Negative values, including negative infinity,
+raise an error. On valid habitat, NaN and declared NoData (even an infinite sentinel)
+use condition with a warning. The same rules apply to `beri()`.
+
+Use finite positive divisors for `scale` and `resistance_scale`. `None`, 0 and 1 leave
+values unchanged. Condition cells containing NaN are excluded even without a NoData tag.
 
 ### PARC-Connectedness
 To compute PARC-connectedness, provide both:
@@ -263,7 +351,10 @@ as habitat. The multi-resolution graph aggregates cells into coarser levels, and
   twice their cell size, at no cost, and only from some cells, which can leave
   steps on islands, coastlines and irregular boundaries.
 
-`crossing_width` is a hard limit: wider gaps are never crossed.
+`crossing_width` is a hard limit: wider gaps are never crossed. A gap is the
+straight distance between two shores, and land on both sides of a gap within the
+limit is linked, also through islands in between. The limit is on each gap, not
+on all the water a path crosses.
 `crossing_cost` penalises the crossings it permits, as a movement cost per unit
 distance relative to intact land: 1 costs as much as intact land, 4 four times
 as much. It is independent of condition, resistance and `max_cost`, and neither
@@ -288,15 +379,15 @@ connd_2km = connectedness(
     crossing_cost = 2.0,
 )
 
-# Reproduce results of version 2.x
+# The NoData handling of version 2.x
 connd_legacy = connectedness(condition_file = condition_file, nodata_crossing = None)
 ```
 
 The default changes results wherever NoData lies near land, an intentional
 change of method in 3.0. On the bundled Tasmania raster (cells about
-0.69 x 0.93 km), it changes almost every cell of plain connectedness from 2.x
-(by 0.008 on average, up to 0.71); 17% of cells change by more than 0.01, and
-89% of those lie within 8 cells of NoData or the raster edge.
+0.69 x 0.93 km), it changes almost every cell of plain connectedness compared with
+`nodata_crossing=None` (by 0.004 on average, up to 0.61); 4% of cells change by
+more than 0.01, and 94% of those lie within 8 cells of NoData or the raster edge.
 
 ### Condition time series
 Use `band` to select one band of a multi-band condition raster, such as one
@@ -331,12 +422,26 @@ indicator, settings, input paths and output of the run. The R package and
 Eco-Connectivity Studio write the same format, and dropping a log on Studio's
 window restores its settings. Version 3.0 writes format 2, which always records
 the NoData crossing (`nodata_crossing = "none"` for the legacy handling); a log
-of format 1 without one describes a legacy run. Pass `save_log=False` to skip the log for one
+of format 1 without one describes a legacy run. Runs with `radius_km` or
+`lat_correction` are logged in format 3, which Studio 0.2 does not restore. Pass `save_log=False` to skip the log for one
 call, or set the environment variable `CONNECTIVITY_SAVE_LOG=0` (or `false`,
 `no`, `off`) for a whole session or batch job, which turns off the R package's
 logs too. An existing run log is replaced, but another file of that name is
 kept, with a warning.
 
+
+## Planning memory
+
+Each thread needs its own graph. For wide windows, reduce `n_threads` first. With level 1 alone
+and `outer_window=301`, allow roughly 193 MB per thread for the graph on a large raster.
+Smaller tiles reduce raster memory but still need the full search window around each focal cell.
+
+Python prints a notice when the raster and graph estimate exceeds 8 GB or when extreme fragmentation
+could push a strict-mode run past that threshold. The estimate assumes one node per cell across the
+windows of an 8 × 8 block. Highly fragmented land can require many nodes per coarse cell in strict
+mode, increasing both graph memory and shared tables. Climate layers and caches are extra. Peak use
+can exceed the estimate even without a notice. For global runs, check memory on a representative
+fragmented tile before increasing the thread count.
 
 ## Running Analysis with Tiles
 
@@ -473,7 +578,9 @@ Version 3.0 settles the API; see [NEWS.md](https://github.com/csiro/connectivity
 
 - **NoData crossing.** The default is now strict crossing of gaps up to 1 km
   at a cost of 4, a change of method that changes results near NoData. Pass
-  `nodata_crossing=None` to reproduce 2.x results.
+  `nodata_crossing=None` for the handling of 2.x. Version 3.0 then reproduces
+  2.x results; later versions differ from them slightly, since 2.x and 3.0
+  rounded path lengths.
 
   ```python
   connectedness("condition.tif", nodata_crossing=None)  # as 2.x

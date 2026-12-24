@@ -9,6 +9,7 @@ from shapely.geometry import MultiPolygon, Polygon
 from shapely.ops import unary_union
 import math
 import numbers
+import os
 import warnings
 import numpy as np
 import pyproj
@@ -16,6 +17,10 @@ import rasterio
 import geopandas as gpd
 from rasterio.errors import CRSError
 from rust_conn import pixel_coverage as _rust_pixel_coverage
+from .utils import _affine_product, _check_correction, _check_radius, _check_scale, _normalise_levels
+
+# Kilometres per degree of latitude on the engine's sphere, of radius 6371 km
+_DEGREE_KM = 6371.0 * math.pi / 180.0
 
 
 def _guess_geographic(src):
@@ -107,7 +112,7 @@ def _input_window(file_path: str, name: str, condition_file: str, window: Window
         ):
             raise ValueError(f"{name} must have the same CRS, resolution and grid alignment as condition_file")
         # The window's top-left corner in the raster's pixels must be a whole pixel inside it
-        col, row = ~src.transform * (ref.transform * (window.col_off, window.row_off))
+        col, row = _affine_product(~src.transform, _affine_product(ref.transform, (window.col_off, window.row_off)))
         col0, row0 = round(col), round(row)
         if (
             max(abs(col - col0), abs(row - row0)) > 1e-8
@@ -194,13 +199,171 @@ def _crossing_pad(file_path: str, width_km: float, is_geo: bool, metres: float, 
         t = src.transform
         a, e = math.hypot(t.a, t.d), math.hypot(t.b, t.e)
         if is_geo:
-            # Arc lengths on the engine's 6371 km sphere; cells are narrowest nearest a pole
-            km = 6371.0 * math.pi / 180.0
+            # Cells are narrowest nearest a pole
             lat = min(max(abs(src.bounds.top), abs(src.bounds.bottom)), 89.0)
-            cell = min(e * km, a * km * math.cos(math.radians(lat)))
+            cell = min(e, a * math.cos(math.radians(lat))) * _DEGREE_KM
         else:
             cell = min(a, e) * metres / 1000.0
     return math.ceil((math.ceil(width_km / cell) + 1) / max_level)
+
+
+def _cell_km(src, is_geo: bool, metres: float, polygon=None):
+    """Height, greatest width and least width in kilometres of the cells that `polygon` touches, or of
+    all cells of a raster. Widths differ on geographic grids, with latitude."""
+    t = src.transform
+    # Lengths of a row and a column step
+    unit = _DEGREE_KM if is_geo else metres / 1000.0
+    height, width = math.hypot(t.b, t.e) * unit, math.hypot(t.a, t.d) * unit
+    if not is_geo:
+        return height, width, width
+    south, north = sorted((src.bounds.bottom, src.bounds.top))
+    if polygon is not None:
+        # A cell that it touches may be centred up to half a cell beyond it
+        _, low, _, high = polygon.total_bounds
+        south, north = max(south, low - abs(t.e)), min(north, high + abs(t.e))
+    nearest = 0.0 if south <= 0.0 <= north else min(abs(south), abs(north))
+    # The engine corrects for latitude up to 85 degrees
+    farthest = min(max(abs(south), abs(north)), 85.0)
+    return height, width * math.cos(math.radians(nearest)), width * math.cos(math.radians(farthest))
+
+
+# As the engine's message; it checks these settings too, but only once the rasters are read
+_NEEDS_CORRECTION = (
+    "radius_km needs lat_correction=True on geographic rasters, whose cells narrow towards the poles"
+)
+
+
+def _auto_levels(radius_km: float, window_size: int, cell: float, size: float = math.inf) -> list[int]:
+    """The levels that a radius allows for cells of `cell` km: up to the first whose window reaches
+    it, or reaches `size` cells, the most that a raster has between two of them.
+
+    A radius must pass the window of the level before the coarsest by twice the margin that the
+    engine asks for (`RADIUS_MARGIN` in connectivity-core), so that the engine accepts these levels.
+    """
+    reach = radius_km / (cell * (1.0 + 2.0e-6))  # in cells
+    if reach <= 0.5:
+        raise ValueError(
+            f"radius_km = {radius_km:g} does not reach beyond the focal cell: use a radius above {cell / 2:.5g} km"
+        )
+    levels = [1]
+    while levels[-1] * window_size < min(reach, size):
+        levels.append(2 * levels[-1])
+    return levels
+
+
+def _band_cells(level: int, rows: float, cols: float, window_size: int, window_mode: str = "circular") -> float:
+    """Area, in cells of the coarsest `level`, of its part of a window that reaches `rows` and
+    `cols` of them: beyond the window of the level before it."""
+    inner = 0.0 if level == 1 else window_size / 2
+    return (math.pi if window_mode == "circular" else 4.0) * (rows * cols - inner**2)
+
+
+def _outer_reach(
+    file_path, polygon, levels, window_size, outer_window, radius_km, lat_correction, window_mode, is_geo, metres
+):
+    """The levels of a run, with "auto" resolved, whether it corrects for latitude, and how many
+    cells of the coarsest level its window reaches along rows and columns, at most.
+
+    Levels "auto" depend on the raster alone, so that every polygon of it uses the same ones: they are
+    those for its widest cells, nearest the equator. Given levels are checked for the cells that
+    `polygon` touches."""
+    _check_correction(lat_correction)
+    if lat_correction and not is_geo:
+        print("Notice: 'lat_correction' is ignored because the raster has projected coordinates.")
+    lat_correction = bool(lat_correction) and is_geo
+    if radius_km is None and not lat_correction:
+        return levels, False, (outer_window, outer_window)
+    if is_geo and not lat_correction:
+        raise ValueError(_NEEDS_CORRECTION)
+    with rasterio.open(file_path) as src:
+        size = src.height, src.width
+        largest = max(_cell_km(src, is_geo, metres)[:2])
+        height, widest, least = _cell_km(src, is_geo, metres, polygon)
+    if radius_km is None:
+        return levels, True, (outer_window, math.ceil(outer_window * max(1.0, height / least)))
+
+    if levels == "auto":
+        levels = _auto_levels(radius_km, window_size, largest, math.hypot(*size))
+        print(f"Notice: levels='auto' uses levels up to {levels[-1]} for a radius of {radius_km:g} km.")
+    cell, top = max(height, widest), max(levels)
+    fits = _auto_levels(radius_km, window_size, cell)[-1]
+    if top > fits:
+        raise ValueError(
+            f"radius_km = {radius_km:g} leaves level {top} without cells, since the window of level {top // 2} "
+            f"already reaches {top // 2 * window_size * cell:.4g} km: use a larger radius, levels up to {fits}, "
+            "or levels='auto'"
+        )
+    # Nothing lies farther away than the raster's other edge
+    rows, cols = (min(radius_km / (top * km), n / top + 1) for km, n in ((height, size[0]), (least, size[1])))
+    cells = _band_cells(top, rows, cols, window_size, window_mode)
+    if cells > 1000 and top < (auto := _auto_levels(radius_km, window_size, largest, math.hypot(*size))[-1]):
+        print(
+            f"Notice: radius_km = {radius_km:g} adds about {cells:,.0f} cells of level {top} per focal cell, which "
+            f"is slow; levels='auto' would use coarser cells far away, with levels up to {auto}."
+        )
+    return levels, lat_correction, (math.ceil(rows), math.ceil(cols))
+
+
+# Planning estimates for raster inputs and results (excluding climate), and for a worker's
+# graph with one node per cell. Neither predicts peak memory.
+_MEMORY_GB = 8.0
+_READ_BYTES, _GRAPH_BYTES = 40, 520
+_BLOCK_SIDE = 8  # connectivity-core block::SIDE
+
+
+def _graph_cells(read, levels, reach, window_size):
+    """Cells reserved per worker, and a separate screen for extreme strict-mode fragmentation."""
+    cells = pieces = 0
+    for level in levels:
+        # Context::block_box encloses the windows of all focal cells in one block.
+        spread = math.ceil((_BLOCK_SIDE - 1) / level)
+        box = reach if level == levels[-1] else (window_size, window_size)
+        count = math.prod(min(2 * int(r) + 1 + spread, math.ceil(n / level)) for r, n in zip(box, read))
+        cells += count
+        # Under eight-way connectivity each 2 x 2 patch holds at most one separate
+        # piece. Limit by the tile dimensions and strict::MAX_PIECES per coarse cell.
+        per_cell = math.prod((min(level, n) + 1) // 2 for n in read)
+        pieces += count * min(per_cell, 65534)
+    return cells, pieces
+
+
+def _memory_notice(file_path, polygon, levels, reach, pad, window_size, n_threads, nodata_crossing) -> None:
+    """Warn before reading rasters when the ordinary estimate or strict-mode screen exceeds the threshold.
+
+    `reach` and `pad` are cells of the coarsest level along rows and columns: those the window
+    reaches, and those read around `polygon`.
+    """
+    top = levels[-1]
+    threads = (os.cpu_count() or 1) if n_threads is None else max(1, int(n_threads))
+    with rasterio.open(file_path) as src:
+        size, resolution = (src.height, src.width), src.res
+    read = list(size)
+    if polygon is not None:
+        west, south, east, north = polygon.total_bounds
+        for k, span in enumerate((north - south, east - west)):
+            # Include read_raster's buffer in map units and allow for snapping on both sides.
+            buffer = ((pad[k] + 3) * top + 0.5) * max(resolution) if any(pad) else 0
+            snap = 2 * (top - 1) if any(pad) else 0
+            read[k] = min(size[k], math.ceil((span + 2 * buffer) / resolution[1 - k]) + 1 + snap)
+    cells, pieces = _graph_cells(read, levels, reach, window_size)
+    fragmented = nodata_crossing == "strict" and pieces > cells
+    rasters = math.prod(read) * _READ_BYTES
+    worker = cells * _GRAPH_BYTES
+    # The extreme case only triggers a warning. Actual fragmentation is unknown before the read.
+    screen = pieces * _GRAPH_BYTES if fragmented else worker
+    if rasters + threads * screen <= _MEMORY_GB * 1e9:
+        return
+    extra = (
+        " In strict mode, highly fragmented land can add many nodes per coarse cell"
+        " and greatly increase both per-thread and shared memory."
+        if fragmented else ""
+    )
+    print(
+        f"Estimated memory with one node per cell is {(rasters + threads * worker) / 1e9:,.3g} GB "
+        f"({rasters / 1e9:,.3g} GB for rasters plus {worker / 1e6:,.3g} MB per thread for graphs "
+        f"across {threads} threads). This excludes climate layers and caches. Peak use can be higher."
+        f"{extra} Reduce n_threads for wide windows and use smaller tiles for large rasters."
+    )
 
 
 # reading full or masked raster
@@ -209,7 +372,7 @@ def read_raster(
     polygon: gpd.GeoDataFrame | None = None,
     levels: list[int] | None = None,
     scale: float | None = None,
-    expand_px: int = 0,
+    expand_px: int | tuple[int, int] = 0,
     *,
     band: int | None = None,
 ):
@@ -219,9 +382,9 @@ def read_raster(
         - file_path (str): Path to the GeoTIFF or raster file.
         - polygon (GeoPandas): Optional polygon to mask the raster.
         - levels (list of int): List of overview reduction factors (e.g., [1, 2, 4, 8]).
-        - scale (float or None): Scaling factor. If None, 0, or 1, data returned unchanged; otherwise divided by scale.
-        - expand_px (int): Number of pixels to buffer the polygon for read-window context.
-          0 means closed boundary (tight crop).
+        - scale (float or None): Finite positive divisor. None, 0 and 1 leave the data unchanged.
+        - expand_px (int or tuple): Number of pixels of the coarsest level to buffer the polygon for
+          read-window context, or a pair for rows and columns. 0 means closed boundary (tight crop).
         - band (int or None, keyword-only): 1-based band to read, numbered as in GDAL, rasterio
           and terra, giving a single-band result. None (default) reads every band.
 
@@ -239,6 +402,7 @@ def read_raster(
       - tile_row0, tile_col0 -> mask/polygon offsets from raster origin for generating consistent overviews in Rust.
     """
         
+    _check_scale(scale)
     if levels is None or len(levels) == 0:
         levels = [1]
 
@@ -263,8 +427,6 @@ def read_raster(
         if polygon is None:
             data_ma = src.read(indexes, masked=True).astype(np.float32)  # (bands, rows, cols)
             out_transform = base_transform
-            out_image_data = np.ma.getdata(data_ma)
-            data_mask = np.ma.getmaskarray(data_ma)
             core_geom_mask = None
             tile_row0, tile_col0 = 0, 0
 
@@ -280,8 +442,13 @@ def read_raster(
                 max_level = max(levels)
                 eps = 0.5 * float(max(base_res_x, base_res_y)) # add half-pixel to avoid missing rows/cols
                 # add an offset to expand to ensure all required cells are taken.
-                pad_size = float(expand_px + 3) * float(max_level) * float(max(base_res_x, base_res_y)) + eps
-                extent_geoms = [box(*geom.buffer(pad_size).bounds) for geom in polygon.geometry]
+                rows, cols = expand_px if isinstance(expand_px, tuple) else (expand_px, expand_px)
+                pad_size = float(rows + 3) * float(max_level) * float(max(base_res_x, base_res_y)) + eps
+                more = float(cols - rows) * float(max_level) * float(max(base_res_x, base_res_y))  # along columns
+                extent_geoms = [
+                    box(x0 - more, y0, x1 + more, y1)
+                    for x0, y0, x1, y1 in (geom.buffer(pad_size).bounds for geom in polygon.geometry)
+                ]
 
             # Compute exact dataset-pixel offsets for this crop
             win0 = geometry_window(
@@ -336,52 +503,29 @@ def read_raster(
                 )
             else:
                 # Non-closed mode: read snapped window directly; keep all pixels for context
-                out_ma = src.read(indexes, window=read_win, masked=True).astype(np.float32)
+                out_ma = src.read(indexes, window=read_win, masked=True)
                 out_transform = src.window_transform(read_win)
 
-            out_image_data = np.ma.getdata(out_ma).astype(np.float32)
-            data_mask = np.ma.getmaskarray(out_ma)
+            data_ma = out_ma.astype(np.float32, copy=False)
 
             # Valid analysis cells: those the polygon touches, in both modes
             core_geom_mask = geometry_mask(
                 geometries=[mapping(g) for g in polygon.geometry],
-                out_shape=out_image_data.shape[1:],
+                out_shape=data_ma.shape[1:],
                 transform=out_transform,
                 invert=True,
                 all_touched=True,
             )
 
-            # Add NaNs to data_mask as invalid too (both modes)
-            data_mask |= np.isnan(out_image_data)
-            # Closed mode: also mask outside original polygon
-            if closed:
-                data_mask |= ~core_geom_mask[np.newaxis, :, :]
-
-            # Final masked array
-            data_ma = np.ma.masked_array(out_image_data, mask=data_mask)
-
-        # masked -> ndarray with NaNs
+        # Rasterio masks declared NoData. Untagged NaNs must also be excluded as focal
+        # cells, including on whole-raster reads. Open polygons keep their context.
         data_array = data_ma.filled(np.nan).astype(np.float32, copy=False)
-        data_array = np.squeeze(data_array)
+        mask_array = np.isnan(data_array).any(axis=0)
+        if core_geom_mask is not None:
+            mask_array |= ~core_geom_mask
 
-        # Build 2D mask_array
-        if polygon is not None:
-            if data_mask.ndim == 3:
-                invalid_2d = np.any(data_mask, axis=0)
-            else:
-                invalid_2d = data_mask.astype(bool)
-
-            valid_inside = core_geom_mask & ~invalid_2d
-            mask_array = ~valid_inside
-        else:
-            if data_mask.ndim == 3:
-                mask_array = np.any(data_mask, axis=0)
-            else:
-                mask_array = data_mask.astype(bool)
-
-        # multiband reshape: (bands, rows, cols) -> (rows, cols, bands)
-        if data_array.ndim == 3:
-            data_array = np.moveaxis(data_array, 0, -1)
+        # Remove only the band axis for a single band, even for one-row tiles.
+        data_array = data_array[0] if data_array.shape[0] == 1 else np.moveaxis(data_array, 0, -1)
 
         if scale not in (None, 0, 1):
             data_array = data_array / float(scale)
@@ -389,10 +533,10 @@ def read_raster(
         # Transforms anchored to DATASET origin, shifted to this tile’s overview cell start
         tran_dict: dict[int, tuple[float, float, float, float, float, float]] = {}
         for level in levels:
-            t_level = base_transform * Affine.scale(level)
+            t_level = _affine_product(base_transform, Affine.scale(level))
             ov_row_start = tile_row0 // level
             ov_col_start = tile_col0 // level
-            overview_transform = t_level * Affine.translation(ov_col_start, ov_row_start)
+            overview_transform = _affine_product(t_level, Affine.translation(ov_col_start, ov_row_start))
             tran_dict[int(level)] = tuple(overview_transform)[:6]
 
         return data_array, mask_array, tran_dict, is_geo, tile_row0, tile_col0
@@ -557,10 +701,17 @@ def _format_compact(value: float) -> str:
     return f"{value:.4g}"
 
 
+_METRE_UNITS = {"metre", "meter", "metres", "meters", "m"}
+_KM_UNITS = {"kilometre", "kilometer", "kilometres", "kilometers", "km"}
+
+
 def _format_resolution(x_res: float, y_res: float, unit: str) -> str:
-    if np.isclose(x_res, y_res):
-        return f"{_format_compact(x_res)} {unit}"
-    return f"{_format_compact(x_res)} x {_format_compact(y_res)} {unit}"
+    axes = [x_res] if np.isclose(x_res, y_res) else [x_res, y_res]
+    if unit.lower() in _METRE_UNITS or unit.lower() in _KM_UNITS:
+        metres = 1000 if unit.lower() in _KM_UNITS else 1
+        scale, unit = (1000, "km") if max(axes) * metres >= 1000 else (1, "m")
+        return " x ".join(f"{v * metres / scale:g}" for v in axes) + f" {unit}"
+    return " x ".join(map(_format_compact, axes)) + f" {unit}"
 
 
 def _raster_unit(crs) -> str:
@@ -585,9 +736,9 @@ def _linear_unit_km_factor(crs):
             pass
 
     unit = (_raster_unit(crs) or "").lower()
-    if unit in {"metre", "meter", "metres", "meters", "m"}:
+    if unit in _METRE_UNITS:
         return 0.001
-    if unit in {"kilometre", "kilometer", "kilometres", "kilometers", "km"}:
+    if unit in _KM_UNITS:
         return 1.0
     if unit in {"foot", "feet", "ft", "us survey foot", "us survey feet"}:
         return 0.0003048
@@ -600,11 +751,9 @@ def _resolution_km(x_res: float, y_res: float, crs, bounds):
 
     if crs.is_geographic:
         center_lat = (float(bounds.bottom) + float(bounds.top)) / 2.0
-        lat_km_per_degree = 111.32
-        lon_km_per_degree = lat_km_per_degree * math.cos(math.radians(center_lat))
         return (
-            abs(x_res) * abs(lon_km_per_degree),
-            abs(y_res) * lat_km_per_degree,
+            abs(x_res) * _DEGREE_KM * math.cos(math.radians(center_lat)),
+            abs(y_res) * _DEGREE_KM,
             f"approximate km values use centre latitude {center_lat:.3f}",
         )
 
@@ -616,18 +765,51 @@ def _resolution_km(x_res: float, y_res: float, crs, bounds):
 
 def resolution_info(
     file_path: str,
-    levels: list[int] | None = None,
+    levels: list[int] | str | None = None,
     min_dimension: int = 16,
     outer_window: int = 5,
+    *,
+    window_size: int = 5,
+    radius_km: float | None = None,
+    lat_correction: bool = False,
 ):
     """Display expected dimensions and search reach for candidate raster levels.
 
     This is a planning helper for choosing levels that are not too coarse for a
     given input raster. Levels are generated internally by the Rust library; no
     external GeoTIFF overview layers are required.
+
+    With `radius_km` or `lat_correction`, as in `connectedness()`, each level is shown as the
+    coarsest of a run: the distances north-south and east-west that it covers beyond the finer
+    levels, whose windows use `window_size`, and about how many of its cells that takes for each
+    focal cell with a circular window, at the raster's latitude nearest a pole, where windows are
+    widest. The note marks the coarsest level of `levels="auto"`, which lists only the levels it
+    uses, and levels too coarse for a run over the whole raster with that radius. Settings that such
+    a run refuses are errors here too. Distances are those of the calculation, on a sphere of 6371 km
+    radius for geographic coordinates.
     """
+    _check_radius(radius_km, window_size)
+    _check_correction(lat_correction)
+    outer = radius_km is not None or bool(lat_correction)
+    auto, fits = [], 0
+    if outer:
+        _, is_geo, metres = _coordinate_info(file_path)
+        if is_geo and not lat_correction:
+            raise ValueError(_NEEDS_CORRECTION)
+        with rasterio.open(file_path) as ds:
+            height_km, widest_km, least_km = _cell_km(ds, is_geo, metres)
+            latitude = min(max(abs(ds.bounds.top), abs(ds.bounds.bottom)), 85.0)
+            size = math.hypot(ds.height, ds.width)
+        if radius_km is not None:
+            # As _outer_reach() finds them for a run over the whole raster
+            cell = max(height_km, widest_km)
+            auto = _auto_levels(radius_km, window_size, cell, size)
+            fits = _auto_levels(radius_km, window_size, cell)[-1]
     if levels is None:
         levels = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    elif isinstance(levels, str):
+        _normalise_levels(levels, radius_km)
+        levels = auto
     levels = sorted({int(level) for level in levels})
     if not levels or any(level <= 0 for level in levels):
         raise ValueError(f"levels must be positive integers, got: {levels}")
@@ -653,33 +835,71 @@ def resolution_info(
         print(f"Bands: {ds.count}")
         print(f"Data type(s): {', '.join(ds.dtypes)}")
         print(f"Nodata: {ds.nodata}")
-        print(f"Outer window: {outer_window}")
+        if outer:
+            outer_window = max(outer_window, window_size)
+            boundary = f"{outer_window}" if radius_km is None else f"radius of {radius_km:g} km"
+            print(f"Outer window: {boundary}{', corrected for latitude' if is_geo else ''}")
+            print(f"Window size: {window_size}")
+            if is_geo:
+                km_note = (
+                    f"east-west distances and band cells are at {latitude:.1f} degrees latitude, "
+                    "where windows are widest"
+                )
+        else:
+            print(f"Outer window: {outer_window}")
         print(f"Small-dimension warning threshold: < {min_dimension} cells")
         if km_note is not None:
             print(f"Distance note: {km_note}")
 
-        print("\nCandidate internally generated levels:")
-        print(
-            f"{'Level':>7} {'Width':>8} {'Height':>8} {'Cells':>10} "
-            f"{'% base':>8} {'Resolution':>20} {'Reach':>16} {'Reach km':>12}  Note"
-        )
+        title = "Candidate coarsest levels" if outer else "Candidate levels"
+        if auto:
+            title += f' (levels="auto" selects {auto[-1]})'
+        print(f"\n{title}:")
+        single_band = outer and not is_geo and np.isclose(x_res, y_res)
+        headers = ["Level", "Width", "Height", "Cells", "% base", "Resolution"]
+        if outer:
+            headers.extend(["Outer band (km)"] if single_band else ["Band N-S km", "Band E-W km"])
+            headers.append("Band cells")
+        else:
+            headers.extend(["Reach", "Reach km"])
+        table = [headers + ["Note"]]
         for level in levels:
             width = (base_width + level - 1) // level
             height = (base_height + level - 1) // level
             cells = width * height
             pct_base = 100.0 * cells / base_cells if base_cells else 0.0
             level_res = _format_resolution(x_res * level, y_res * level, unit)
-            reach_native = _format_compact(outer_window * level * max(x_res, y_res))
-            if x_res_km is None or y_res_km is None:
-                reach_km = "-"
-            else:
-                reach_km = f"{_format_compact(outer_window * level * max(x_res_km, y_res_km))} km"
             note = "small grid; review" if min(width, height) < min_dimension else ""
-            print(
-                f"{level:>7} {width:>8} {height:>8} "
-                f"{_format_compact(cells):>10} {pct_base:>7.3f}% "
-                f"{level_res:>20} {reach_native + ' ' + unit:>16} {reach_km:>12}  {note}"
-            )
+            if not outer:
+                native = outer_window * level * max(x_res, y_res)
+                reach_native = f"{native:g} m" if unit.lower() in _METRE_UNITS else f"{_format_compact(native)} {unit}"
+                reach_km = "-"
+                if x_res_km is not None and y_res_km is not None:
+                    reach_km = f"{_format_compact(outer_window * level * max(x_res_km, y_res_km))} km"
+                reach = [reach_native, reach_km]
+            elif auto and level > fits:
+                reach = ["-"] * (2 if single_band else 3)
+                note = "too coarse for the radius"
+            else:
+                # The level's part of the window starts where that of the level before it ends
+                start = 0.0 if level == 1 else level * window_size / 2
+                rows = radius_km or level * outer_window * height_km
+                cols = radius_km or level * outer_window * (max(height_km, least_km) if is_geo else least_km)
+                band = _band_cells(level, rows / (level * height_km), cols / (level * least_km), window_size)
+                spans = [
+                    f"{_format_compact(start * cell)}-{_format_compact(end)}"
+                    for cell, end in ((height_km, rows), (least_km, cols))
+                ]
+                reach = (spans[:1] if single_band else spans) + [_format_compact(round(band))]
+                if auto and level == auto[-1]:
+                    note = "; ".join(filter(None, ("auto", note)))
+            table.append([str(level), str(width), str(height), _format_compact(cells),
+                          f"{pct_base:.3f}%", level_res, *reach, note])
+
+        widths = [max(map(len, column)) for column in zip(*table)]
+        for row in table:
+            values = " ".join(value.rjust(width) for value, width in zip(row[:-1], widths))
+            print(f"{values} {row[-1]}".rstrip())
 
 
 def overview_info(

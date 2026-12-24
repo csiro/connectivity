@@ -30,12 +30,19 @@
 #' @param max_cost Finite relative traversal cost, at least 1.
 #' @param window_size Positive odd window size for non-coarsest levels.
 #' @param outer_window Positive odd coarsest window size, at least `window_size`.
+#' @param radius_km Optional radius of the whole window in kilometres, instead of
+#'   `outer_window`; see [connectedness()].
+#' @param lat_correction Whether the coarsest level's window reaches as many
+#'   kilometres along columns as along rows, on geographic coordinates.
 #' @param offsets Non-negative, zero-based `(row, column)` offset of a tile in
 #'   the full raster. Defaults to `(0, 0)` for a whole raster.
 #' @param window_mode Either `"circular"` (default) or `"square"`.
 #' @param pa_to_pa Restrict destinations to protected cells, identified by
-#'   `mask == FALSE`. This requires caller-prepared PARC condition and mask.
+#'   `pa_mask == FALSE`. This requires caller-prepared PARC condition and mask.
 #'   Only supported without `transgrids`.
+#' @param pa_mask Optional logical matrix matching `condition`, `FALSE` in
+#'   protected cells, for `pa_to_pa` where they are not all focal cells. `NULL`
+#'   uses `mask`.
 #' @param nodata_crossing `"strict"` (default), `"landmass"` or `NULL` for the
 #'   legacy NoData handling of 0.1.0; see [connectedness()].
 #' @param crossing_width Widest NoData gap crossed, in kilometres (finite, >= 0).
@@ -52,8 +59,9 @@ connectivity_matrix <- function(
     condition, transform, mask = is.na(condition), traversal = NULL,
     transgrids = NULL, levels = c(1, 2, 4, 8, 16, 32),
     lambdas = c(2, 20, 200), is_geo = FALSE, max_cost = 2,
-    window_size = 5L, outer_window = 9L, offsets = c(0L, 0L),
-    window_mode = c("circular", "square"), pa_to_pa = FALSE,
+    window_size = 5L, outer_window = 9L, radius_km = NULL,
+    lat_correction = FALSE, offsets = c(0L, 0L),
+    window_mode = c("circular", "square"), pa_to_pa = FALSE, pa_mask = NULL,
     nodata_crossing = "strict", crossing_width = .CROSSING_WIDTH,
     crossing_cost = .CROSSING_COST, n_threads = NULL) {
     condition <- .check_matrix(condition, "condition", unit_interval = TRUE)
@@ -63,6 +71,11 @@ connectivity_matrix <- function(
         stop("mask must be a logical matrix matching condition, without NA", call. = FALSE)
     }
     mask <- mask | is.na(condition)
+    if (!is.null(pa_mask) && (!is.matrix(pa_mask) || !is.logical(pa_mask) ||
+                              !identical(dim(pa_mask), shape) || anyNA(pa_mask))) {
+        stop("pa_mask must be NULL or a logical matrix matching condition, without NA",
+             call. = FALSE)
+    }
     if (!is.null(traversal)) {
         traversal <- .check_matrix(traversal, "traversal", unit_interval = TRUE)
         if (!identical(dim(traversal), shape)) {
@@ -108,6 +121,8 @@ connectivity_matrix <- function(
     if (window_size %% 2 != 1 || outer_window %% 2 != 1 || outer_window < window_size) {
         stop("window sizes must be odd and outer_window must be at least window_size", call. = FALSE)
     }
+    .check_radius(radius_km)
+    .check_flag(lat_correction, "lat_correction")
     .check_integers(offsets, "offsets", length = 2L, minimum = 0L)
     .check_flag(is_geo, "is_geo")
     .check_flag(pa_to_pa, "pa_to_pa")
@@ -122,8 +137,9 @@ connectivity_matrix <- function(
         as.double(condition), as.integer(mask), shape, as.double(transform),
         as.double(traversal), lapply(transgrids, as.double), as.integer(bands),
         levels, as.double(lambdas), is_geo, as.double(max_cost),
-        as.integer(window_size), as.integer(outer_window), as.integer(offsets),
-        window_mode, pa_to_pa,
+        as.integer(window_size), as.integer(outer_window), as.double(radius_km),
+        lat_correction, as.integer(offsets),
+        window_mode, pa_to_pa, as.integer(pa_mask),
         if (is.null(crossing$nodata_crossing)) "none" else crossing$nodata_crossing,
         crossing$crossing_width, crossing$crossing_cost,
         if (is.null(n_threads)) 0L else as.integer(n_threads)

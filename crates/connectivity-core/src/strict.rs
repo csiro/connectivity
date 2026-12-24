@@ -523,17 +523,19 @@ impl Strict {
         }
     }
 
-    /// Pieces b of the diagonal neighbour in direction k (4..8) of the tile's cell (i, j) at level
-    /// index l > 0 for which `through(l, i, j, a, k, b)` holds, pushed to `out` (unordered, with
-    /// repeats): piece `a`'s contacts with each corner cell's pieces composed with theirs, so the
-    /// work grows with the contacts rather than the pairs of pieces. `mx` is the cell's pieces.
+    /// Calls `f(b, cell, c, first)` for every piece b of the diagonal neighbour in direction k (4..8) of
+    /// the tile's cell (i, j) at level index l > 0 for which `through(l, i, j, a, k, b)` holds, and
+    /// every piece c that links them: a piece of `cell`, which shares their corner and lies in direction
+    /// `first` of (i, j). Piece `a`'s contacts with each corner cell's pieces are composed with
+    /// theirs, so the work grows with the contacts rather than the pairs of pieces. `mx` is the cell's
+    /// pieces. The order is not set, and b repeats with each c.
     #[allow(clippy::too_many_arguments)]
-    pub fn through_all(&self, l: usize, i: i32, j: i32, a: usize, k: usize, mx: Option<&Multi>, out: &mut Vec<u16>) {
+    pub fn through_all(&self, l: usize, i: i32, j: i32, a: usize, k: usize, mx: Option<&Multi>, mut f: impl FnMut(u16, (i32, i32), usize, usize)) {
         let my = self.multi(l, i + COLS[k], j + ROWS[k]);
         for (ci, cj, first, second) in corners(i, j, k) {
             let mc = self.multi(l, ci, cj);
             self.contacts(l, i, j, a, first, mx, mc, |c| {
-                self.contacts(l, ci, cj, c as usize, second, mc, my, |b| out.push(b));
+                self.contacts(l, ci, cj, c as usize, second, mc, my, |b| f(b, (ci, cj), c as usize, first));
             });
         }
     }
@@ -733,7 +735,12 @@ mod tests {
                     if k >= 4 {
                         let expected: Vec<u16> = pieces.filter(|&b| st.through(l, i, j, a, k, b)).map(|b| b as u16).collect();
                         let mut got = Vec::new();
-                        st.through_all(l, i, j, a, k, mx, &mut got);
+                        st.through_all(l, i, j, a, k, mx, |b, (ci, cj), c, first| {
+                            assert!(st.touches(l, i, j, a, first, c), "level {l}, ({i}, {j}) {a}, {first}, {c}");
+                            let second = (0..4).find(|&m| (ci + COLS[m], cj + ROWS[m]) == (ni, nj)).unwrap();
+                            assert!(st.touches(l, ci, cj, c, second, b as usize), "level {l}, ({ci}, {cj}) {c}, {second}, {b}");
+                            got.push(b);
+                        });
                         got.sort_unstable();
                         got.dedup();
                         assert_eq!(got, expected, "through: level {l}, ({i}, {j}) {a}, {k}");

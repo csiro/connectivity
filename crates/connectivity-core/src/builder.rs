@@ -1,38 +1,36 @@
 use crate::affine::Affine;
+use crate::block::{Lanes, SIDE};
 use crate::climate::{part_sims, Climate};
-use crate::crossing::{mixed_weight, reference_weight, Part};
+use crate::crossing::{land_weight, mixed_weight, reference_weight, Part};
 use crate::distances;
 use crate::gate::{Gate, MIXED};
 use crate::strict::{Strict, MULTI};
-use crate::graph::{geo_cost, Csr, Edge, Nodes, COLS, NONE, ROWS};
+use crate::graph::{Csr, Edge, Nodes, COLS, NONE, ROWS};
 use crate::metrics;
 use crate::routing::Router;
 use crate::tables::{Row, Tables, BOUNDED, STATUSES, SYNTHETIC};
-use crate::template::Templates;
-use crate::window::{circle_frac, square_frac, WindowMode};
-use anyhow::Result;
+use crate::template::{links, Geom, Outer, RowShape, Shape, Templates};
+use crate::window::WindowMode;
+use anyhow::{ensure, Result};
 use ndarray::{Array2, CowArray, Ix2};
-
-/// NoData crossing mode of a call, fixed per call so the default path stays as it was.
-const PLAIN: u8 = 0; // no crossing mode: NoData is left out of the graph
-const GATED: u8 = 1; // mode 1, landmass (`gate`)
-const STRICT: u8 = 2; // mode 2, strict gap width (`strict`)
+use std::ops::Range;
 
 /// Level-indexed overviews and settings shared by every focal cell of one call.
 pub struct Context<'a> {
     pub levels: Vec<i32>, // ascending
     // Level-indexed overviews; the base level is borrowed from the call's inputs where it can be
     pub cond: Vec<CowArray<'a, f32, Ix2>>,
-    pub weight: Vec<Array2<f32>>, // cell count or area weight
+    pub weight: Vec<Array2<f32>>, // cell count or area weight, empty at level 1 (`Context::area`)
+    pub areas: Option<Vec<f32>>,  // area weight of a base cell of each row (geographic grids)
     pub pa: Option<Vec<Array2<f32>>>,
     pub trav: Option<Vec<CowArray<'a, f32, Ix2>>>,
-    /// Crossing modes with crossable NoData: its share of each cell's path weights
-    /// (`crossing::mixed_weight`), 1 on crossable base cells
-    pub cross: Option<Vec<Array2<f32>>>,
+    pub cross: Option<Cross>,
     pub climate: Option<Climate<'a>>, // BERI: transgrids given
     pub transforms: Vec<Option<Affine>>,
     pub fringe: Vec<bool>, // links to the next level (it is twice this one)
+    pub whole: Option<Array2<bool>>, // coarsest cells holding only land, when denominators can be shared
     pub clip: Vec<[bool; 4]>, // first/last row and column cells are cut by the tile edge
+    pub outer: Option<Outer>, // coarsest level's outer boundary, when it has its own
     pub templates: Templates,
     pub tables: Tables,
     pub base_shape: (i32, i32),
@@ -47,9 +45,83 @@ pub struct Context<'a> {
     pub strict: Option<Strict>, // NoData crossing mode 2 (strict gap width)
 }
 
+/// Crossable NoData of the crossing modes
+pub struct Cross {
+    pub cells: Array2<bool>,     // base cells
+    pub share: Vec<Array2<f32>>, // its share of each cell's path weights, empty at level 1 (`Context::share`)
+}
+
 impl Context<'_> {
+    /// Habitat area of the tile's cell `at` of level index l; NaN without land.
+    #[inline]
+    fn area(&self, l: usize, at: [usize; 2]) -> f32 {
+        match &self.areas {
+            _ if l > 0 => self.weight[l][at],
+            _ if !self.cond[0][at].is_finite() => f32::NAN,
+            Some(areas) => areas[at[0]],
+            None => 1.0,
+        }
+    }
+
+    /// Crossable NoData's share of the path weights of the tile's cell `at` of level index l
+    /// (`crossing::mixed_weight`); NaN for a coarse cell whose land has no traversal value.
+    #[inline]
+    fn share(&self, l: usize, at: [usize; 2]) -> f32 {
+        match &self.cross {
+            None => 0.0,
+            Some(cross) if l == 0 => cross.cells[at] as u8 as f32,
+            Some(cross) => cross.share[l][at],
+        }
+    }
+
     pub fn n_scen(&self) -> usize {
         self.climate.as_ref().map_or(0, Climate::scenarios)
+    }
+
+    /// Most cells that one focal cell's window can hold: at each level, those of its search box inside
+    /// the tile's level grid.
+    pub fn window_cells(&self) -> usize {
+        self.cond.iter().zip(&self.templates.shapes).map(|(cond, shape)| shape.len().min(cond.len())).sum()
+    }
+
+    /// Most rows and columns of the tile's grid of level index l in the box around the windows of a block
+    /// of focal cells.
+    fn block_box(&self, l: usize) -> (usize, usize) {
+        let ((height, width), side) = (self.cond[l].dim(), self.templates.shapes[l].side);
+        let spread = (SIDE - 1).div_ceil(self.levels[l] as usize);
+        (height.min(side.0 as usize + spread), width.min(side.1 as usize + spread))
+    }
+
+    /// Most cells in those boxes
+    pub fn block_cells(&self) -> usize {
+        (0..self.levels.len()).map(|l| self.block_box(l)).map(|(rows, cols)| rows * cols).sum()
+    }
+
+    /// Global row and column of the tile's first cell at level index l.
+    #[inline]
+    fn origin(&self, l: usize) -> (i32, i32) {
+        ((self.offsets.0 as i32).div_euclid(self.levels[l]), (self.offsets.1 as i32).div_euclid(self.levels[l]))
+    }
+
+    /// Focal cell `base`'s window at level index l. Where it depends on the focal row, `rows` keeps its
+    /// shape and geometry.
+    #[inline]
+    pub fn window<'s>(&'s self, rows: &'s mut [RowShape], l: usize, base: (i32, i32)) -> Window<'s> {
+        let level = self.levels[l]; // a power of two
+        let global = (self.offsets.0 as i32 + base.0, self.offsets.1 as i32 + base.1);
+        let phase = (global.0 & (level - 1), global.1 & (level - 1));
+        let (shape, cached) = match &self.outer {
+            Some(outer) if l + 1 == self.levels.len() && outer.by_row() => {
+                rows[base.0 as usize % SIDE].at(self.mode, base, phase, || {
+                    self.templates.shapes[l].stretched(outer.stretch[base.0 as usize], self.cond[l].ncols())
+                })
+            }
+            _ => (&self.templates.shapes[l], self.templates.geom(l, phase)),
+        };
+        let (origin, shift) = (self.origin(l), level.trailing_zeros());
+        let source = ((global.0 >> shift) - origin.0, (global.1 >> shift) - origin.1);
+        let first = (source.0 + shape.start.0, source.1 + shape.start.1);
+        Window { shape, cached, base, phase, first }
     }
 
     /// Whether the tile's base cell (i, j) is land or crossable NoData (crossing modes).
@@ -60,13 +132,22 @@ impl Context<'_> {
             return false;
         }
         let at = [i as usize, j as usize];
-        self.cond[0][at].is_finite() || self.cross.as_ref().is_some_and(|x| x[0][at] == 1.0)
+        self.cond[0][at].is_finite() || self.cross.as_ref().is_some_and(|x| x.cells[at])
     }
 
-    /// Level-l area fraction and outer-edge flag of local cell (li, lj) whose footprint is cut by
-    /// the tile edge, computed as `collect_annulus` does on the clipped footprint.
-    fn clipped(&self, l: usize, li: i32, lj: i32, base_i: i32, base_j: i32) -> (f32, bool) {
-        let shape = &self.templates.shapes[l];
+    /// Share of crossable NoData in piece `a` of the tile's cell at level index l > 0 (strict mode);
+    /// NaN for land without a traversal value.
+    #[inline]
+    fn water(&self, st: &Strict, l: usize, (i, j): (i32, i32), a: usize) -> f32 {
+        match st.multi(l, i, j) {
+            Some(m) => m.parts[a].cross,
+            None => self.share(l, [i as usize, j as usize]),
+        }
+    }
+
+    /// Area fraction and outer-edge flag of local cell (li, lj) of the window `shape` whose footprint
+    /// is cut by the tile edge, computed as `collect_annulus` does on the clipped footprint.
+    fn clipped(&self, shape: &Shape, li: i32, lj: i32, base_i: i32, base_j: i32) -> (f32, bool) {
         let level = shape.level;
         let (tile_row0, tile_col0) = (self.offsets.0 as i32, self.offsets.1 as i32);
         let tile_r0 = tile_row0 as f64;
@@ -84,22 +165,105 @@ impl Context<'_> {
         let cell_c1 = cell_c0 + level as f64;
         let (r0, r1) = (cell_r0.max(tile_r0), cell_r1.min(tile_r1));
         let (c0, c1) = (cell_c0.max(tile_c0), cell_c1.min(tile_c1));
-        match self.mode {
-            WindowMode::Circular => circle_frac(r0, r1, c0, c1, source_r, source_c, shape.inner, shape.outer),
-            WindowMode::Square => (
-                square_frac(r0, r1, c0, c1, source_r, source_c, shape.inner, shape.outer),
-                false,
-            ),
-        }
+        shape.footprint(self.mode, (r0, r1), (c0, c1), (source_r, source_c))
     }
 }
 
-/// Dense lookup over the search box's cells inside the tile, in local cells of one level; NONE
-/// marks cells that are not nodes. The array has a one-cell border of NONE around the box, so the
-/// eight neighbours of any cell in the box are in it.
+/// A focal cell's window at one level.
+pub struct Window<'s> {
+    shape: &'s Shape,
+    cached: Geom<'s>,  // geometry of every candidate, if cached
+    base: (i32, i32),  // the focal cell
+    phase: (i32, i32), // its position inside its cell of this level
+    first: (i32, i32), // local cell of the first candidate
+}
+
+impl Window<'_> {
+    /// Whether the box of the window at level index l lies in the tile.
+    pub fn inside(&self, ctx: &Context, l: usize) -> bool {
+        let (rows, cols) = self.cells(ctx, l);
+        (rows.len(), cols.len()) == (self.shape.side.0 as usize, self.shape.side.1 as usize)
+    }
+
+    /// Rows and columns of the box's cells inside the tile's grid of level index l.
+    #[inline]
+    pub fn cells(&self, ctx: &Context, l: usize) -> (Range<i32>, Range<i32>) {
+        let (height, width) = ctx.cond[l].dim();
+        let inside = |first: i32, side: i32, dim: usize| first.max(0)..(first + side).min(dim as i32);
+        (inside(self.first.0, self.shape.side.0, height), inside(self.first.1, self.shape.side.1, width))
+    }
+
+    /// Position of local cell (i, j) in the cached geometry
+    #[inline]
+    fn at(&self, i: i32, j: i32) -> usize {
+        ((i - self.first.0) * self.shape.side.1 + j - self.first.1) as usize
+    }
+
+    /// Area fraction and outer-edge flag of cell (i, j) of `cells`.
+    #[inline]
+    fn geom(&self, ctx: &Context, l: usize, i: i32, j: i32) -> (f32, bool) {
+        let (clip, (height, width)) = (ctx.clip[l], ctx.cond[l].dim());
+        let cut = |at: i32, dim: usize, [low, high]: [bool; 2]| (at == 0 && low) || (at == dim as i32 - 1 && high);
+        if cut(i, height, [clip[0], clip[1]]) || cut(j, width, [clip[2], clip[3]]) {
+            ctx.clipped(self.shape, i, j, self.base.0, self.base.1)
+        } else if let Some((frac, rim)) = self.cached {
+            let at = self.at(i, j);
+            (frac[at], rim[at])
+        } else {
+            self.shape.cell_geom(ctx.mode, self.phase, i - self.first.0, j - self.first.1)
+        }
+    }
+
+    /// `geom` of the cells of row i in columns `cols`: the cached values themselves, or else a copy in
+    /// `row`.
+    #[inline]
+    pub fn strip<'r>(&'r self, ctx: &Context, l: usize, i: i32, cols: Range<i32>, row: &'r mut (Vec<f32>, Vec<bool>)) -> (&'r [f32], &'r [bool]) {
+        let (clip, (height, width)) = (ctx.clip[l], ctx.cond[l].dim());
+        let whole = !(i == 0 && clip[0] || i == height as i32 - 1 && clip[1])
+            && !(cols.start == 0 && clip[2] || cols.end == width as i32 && clip[3]);
+        if let (Some((frac, rim)), true) = (self.cached, whole) {
+            let cells = self.at(i, cols.start)..self.at(i, cols.end);
+            return (&frac[cells.clone()], &rim[cells]);
+        }
+        row.0.clear();
+        row.1.clear();
+        for j in cols {
+            let (fraction, rim) = self.geom(ctx, l, i, j);
+            row.0.push(fraction);
+            row.1.push(rim);
+        }
+        (&row.0, &row.1)
+    }
+}
+
+/// First and last row and column of the cells added.
+pub struct Bounds(i32, i32, i32, i32);
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self(i32::MAX, i32::MIN, i32::MAX, i32::MIN)
+    }
+}
+
+impl Bounds {
+    #[inline]
+    pub fn add(&mut self, (i, j): (i32, i32)) {
+        *self = Self(self.0.min(i), self.1.max(i), self.2.min(j), self.3.max(j));
+    }
+
+    /// Whether a cell is in the first or last row or column
+    #[inline]
+    pub fn edge(&self, (i, j): (i32, i32)) -> bool {
+        i == self.0 || i == self.1 || j == self.2 || j == self.3
+    }
+}
+
+/// Dense lookup over a box of cells of one level, in the tile's local cells; NONE marks cells that are
+/// not nodes. The array has a one-cell border of NONE around the box, so the eight neighbours of any
+/// cell in the box are in it.
 #[derive(Default)]
-struct Grid {
-    origin: (i32, i32),
+pub struct Grid {
+    pub origin: (i32, i32),
     shape: (i32, i32),
     index: Vec<u32>, // (shape.0 + 2) x (shape.1 + 2), row-major
 }
@@ -110,11 +274,12 @@ impl Grid {
         (shape.0 + 2) * (shape.1 + 2)
     }
 
-    fn reset(&mut self, origin: (i32, i32), shape: (i32, i32)) {
-        self.origin = origin;
-        self.shape = shape;
+    /// An empty box of rows `rows` and columns `cols`
+    pub fn reset(&mut self, rows: &Range<i32>, cols: &Range<i32>) {
+        self.origin = (rows.start, cols.start);
+        self.shape = (rows.len() as i32, cols.len() as i32);
         self.index.clear();
-        self.index.resize(Self::padded((shape.0 as usize, shape.1 as usize)), NONE);
+        self.index.resize(Self::padded((rows.len(), cols.len())), NONE);
     }
 
     /// Array position of box cell (i, j)
@@ -124,7 +289,7 @@ impl Grid {
     }
 
     #[inline]
-    fn get(&self, i: i32, j: i32) -> u32 {
+    pub fn get(&self, i: i32, j: i32) -> u32 {
         let (r, c) = (i - self.origin.0, j - self.origin.1);
         if r < 0 || c < 0 || r >= self.shape.0 || c >= self.shape.1 {
             return NONE;
@@ -133,7 +298,7 @@ impl Grid {
     }
 
     #[inline]
-    fn set(&mut self, i: i32, j: i32, node: u32) {
+    pub fn set(&mut self, i: i32, j: i32, node: u32) {
         let at = self.pos(i, j);
         self.index[at] = node;
     }
@@ -141,7 +306,7 @@ impl Grid {
     /// Nodes of the eight neighbours of box cell (i, j) in COLS/ROWS order (E, S, W, N, SE, SW, NE,
     /// NW), read from the three array rows around it.
     #[inline]
-    fn neighbours(&self, i: i32, j: i32) -> [u32; 8] {
+    pub fn neighbours(&self, i: i32, j: i32) -> [u32; 8] {
         let stride = (self.shape.1 + 2) as usize;
         let west = self.pos(i, j) - 1;
         let n = &self.index[west - stride..west - stride + 3];
@@ -151,26 +316,22 @@ impl Grid {
     }
 }
 
-/// Table entries of the eight same-level slots for one source row (`Tables::row`), with each
-/// hit's distance cost (the intact cost into a node of reference weight 1), read once for every
-/// node of that row.
+/// Table entries of the eight same-level slots for one source row (`Tables::row`), read once for
+/// every node of that row.
 struct Slots<'t> {
     row: Row<'t>,     // every slot, links included
     key: i32,         // source row on geographic grids, 0 on projected ones
     dist: [f32; 8],   // same-level slots
     status: [u8; 8],
-    geo: [u32; 8],    // geo_cost of each hit's distance
 }
 
 impl<'t> Slots<'t> {
     fn new(ctx: &'t Context, l: usize, i: i32) -> Self {
         let key = if ctx.is_geo { i } else { 0 };
         let row = ctx.tables.row(l, key);
-        let mut slots = Self { row, key, dist: [0.0; 8], status: [0; 8], geo: [0; 8] };
+        let mut slots = Self { row, key, dist: [0.0; 8], status: [0; 8] };
         for k in 0..8 {
-            let (d, status) = row.get(k);
-            (slots.dist[k], slots.status[k]) = (d, status);
-            slots.geo[k] = if status <= BOUNDED { geo_cost(d) } else { 0 };
+            (slots.dist[k], slots.status[k]) = row.get(k);
         }
         slots
     }
@@ -186,48 +347,48 @@ impl<'t> Slots<'t> {
     }
 }
 
-/// Reusable per-thread state for one focal cell at a time: nodes, CSR, routing and metrics.
+/// Reusable per-thread state: the graph of one focal cell or of a block of them (`block`), routing and
+/// metrics.
 #[derive(Default)]
 pub struct Scratch {
     pub nodes: Nodes,
     pub csr: Csr,
     pub router: Router,
     pub ranges: Vec<(u32, u32)>, // node range of each level
-    bounds: Vec<(i32, i32, i32, i32)>, // admitted rows and columns of each level
-    grids: Vec<Grid>,          // node of each searched cell, per level
-    first: Vec<(i32, i32)>,    // local cell of each level's first box candidate
-    src: Vec<(i32, i32)>,      // local cell of the source at each level
-    parity: Vec<usize>,        // parent-grid parity of the source's cell, per level
-    numerator: Vec<f32>,       // BERI scenario accumulator
+    pub grids: Vec<Grid>,      // node of each searched cell, per level
+    numerator: Vec<f64>,       // BERI scenario accumulator
     pub counts: [u64; STATUSES], // edges by distance-table status
     pub source: u32,           // NONE when the focal cell is not in its own window
     pub isolated: bool,
-    group: u32,          // focal cell's group under mode 1
+    pub group: u32,      // focal cell's group under mode 1
     pub piece: Vec<u16>,  // piece of each node's cell under mode 2
     pub pieces: Vec<u16>, // pieces in each node's cell under mode 2
     multi: Vec<u32>,      // `Strict::multi_id` of each node's cell under mode 2
     linked: Vec<u16>,     // mode 2: pieces of a neighbouring cell linked to one node
+    pub rows: Vec<RowShape>, // coarsest level's window where it depends on the focal row, for `SIDE` rows
+    pub lanes: Lanes,        // focal cells searched together
+    pub alone: u64,          // focal cells of blocks that were evaluated alone
 }
 
+/// Edges per node that `Scratch` has room for: eight neighbours and four links to the next level
+const NODE_EDGES: usize = 12;
+
+/// Most cells of one focal cell's window whose edges `Csr` can index in u32
+pub const MAX_CELLS: usize = u32::MAX as usize / NODE_EDGES;
+
 impl Scratch {
-    /// Scratch sized for this call's largest windows inside the tile, so cells never allocate.
+    /// Scratch sized for the largest graph of a block inside the tile, so blocks never allocate. The
+    /// router serves few focal cells (`block`) and grows with the windows it meets.
     pub fn new(ctx: &Context) -> Self {
         let mut scratch = Self::default();
         let n_levels = ctx.levels.len();
-        let mut nodes = 0;
+        // The graph of a block of focal cells is the largest
+        let nodes = ctx.block_cells().min(MAX_CELLS);
         for l in 0..n_levels {
-            // A level admits at most the search box's cells inside the tile's level grid
-            let (height, width) = ctx.cond[l].dim();
-            let side = ctx.templates.shapes[l].side as usize;
-            let cells = ctx.templates.shapes[l].len().min(height * width);
             let mut grid = Grid::default();
-            grid.index.reserve(Grid::padded((side.min(height), side.min(width))));
+            grid.index.reserve(Grid::padded(ctx.block_box(l)));
             scratch.grids.push(grid);
-            nodes += cells;
         }
-        scratch.first = vec![(0, 0); n_levels];
-        scratch.src = vec![(0, 0); n_levels];
-        scratch.parity = vec![0; n_levels];
         let n = &mut scratch.nodes;
         n.level.reserve(nodes + 1);
         n.cell.reserve(nodes + 1);
@@ -246,11 +407,14 @@ impl Scratch {
         }
         n.sims.reserve((nodes + 1) * ctx.n_scen());
         scratch.csr.offsets.reserve(nodes + 2);
-        scratch.csr.edges.reserve(12 * nodes);
-        scratch.router.reserve(nodes + 1, 12 * nodes);
+        scratch.csr.edges.reserve(NODE_EDGES * nodes);
+        scratch.csr.links.reserve(nodes + 1);
         scratch.ranges.reserve(n_levels);
-        scratch.bounds.reserve(n_levels);
         scratch.numerator.reserve(ctx.n_scen());
+        scratch.lanes.reserve(ctx, nodes);
+        if ctx.outer.as_ref().is_some_and(Outer::by_row) {
+            scratch.rows.resize_with(SIDE, || RowShape::new(&ctx.templates.shapes[n_levels - 1], ctx.cond[0].ncols()));
+        }
         scratch
     }
 
@@ -260,23 +424,23 @@ impl Scratch {
             + self.csr.bytes()
             + self.router.bytes()
             + self.ranges.capacity() * 8
-            + self.bounds.capacity() * 16
             + self.grids.iter().map(|g| g.index.capacity() * 4).sum::<usize>()
             + self.grids.capacity() * std::mem::size_of::<Grid>()
-            + (self.first.capacity() + self.src.capacity()) * 8
-            + self.parity.capacity() * 8
-            + self.numerator.capacity() * 4
+            + self.numerator.capacity() * 8
             + std::mem::size_of_val(&self.counts)
             + (self.piece.capacity() + self.pieces.capacity()) * 2
             + self.multi.capacity() * 4
             + self.linked.capacity() * 2
+            + self.rows.capacity() * std::mem::size_of::<RowShape>()
+            + self.rows.iter().map(RowShape::bytes).sum::<usize>()
+            + self.lanes.bytes()
     }
 
-    /// Indicator value of focal cell ij; fails on a path-cost overflow.
+    /// Indicator value of focal cell ij; fails when a path length or the score has no f32 value.
     pub fn eval(&mut self, ctx: &Context, i: usize, j: usize) -> Result<f32> {
         self.build(ctx, i, j);
         self.route(ctx)?;
-        Ok(self.score(ctx))
+        self.score(ctx)
     }
 
     /// Nodes and edges of focal cell ij. `eval`'s steps are separate functions so diagnostics
@@ -298,20 +462,27 @@ impl Scratch {
         }
     }
 
-    /// Nodes of focal cell ij: every level's window cells.
-    pub(crate) fn admit_window(&mut self, ctx: &Context, i: usize, j: usize) {
-        let (bi, bj) = (i as i32, j as i32);
+    /// Empties the graph.
+    pub fn clear(&mut self) {
         self.nodes.clear();
         self.csr.clear();
         self.ranges.clear();
-        self.bounds.clear();
-        if ctx.gate.is_none() && ctx.strict.is_none() {
-            for l in 0..ctx.levels.len() {
-                self.admit::<PLAIN>(ctx, l, bi, bj);
-            }
-        } else {
-            self.admit_modes(ctx, i, j);
+        self.piece.clear();
+        self.pieces.clear();
+        self.multi.clear();
+    }
+
+    /// Nodes of focal cell ij: every level's window cells.
+    pub(crate) fn admit_window(&mut self, ctx: &Context, i: usize, j: usize) {
+        self.clear();
+        if let Some(gate) = &ctx.gate {
+            self.group = gate.group(0, [i, j]);
         }
+        let mut rows = std::mem::take(&mut self.rows);
+        for l in 0..ctx.levels.len() {
+            self.admit(ctx, l, &ctx.window(&mut rows, l, (i as i32, j as i32)));
+        }
+        self.rows = rows;
     }
 
     /// BERI: the similarity of every node, for every scenario, with focal cell ij's current
@@ -338,7 +509,7 @@ impl Scratch {
 
     /// Under a crossing mode, the part node u stands for when its cell holds several.
     #[inline]
-    fn part<'c>(&self, ctx: &'c Context, u: usize) -> Option<&'c Part> {
+    pub fn part<'c>(&self, ctx: &'c Context, u: usize) -> Option<&'c Part> {
         let l = self.nodes.level[u] as usize;
         match (&ctx.gate, &ctx.strict) {
             (Some(gate), _) => {
@@ -367,88 +538,42 @@ impl Scratch {
         }
     }
 
-    /// Admission under a NoData crossing mode, kept out of line so the default path is unchanged.
-    #[inline(never)]
-    fn admit_modes(&mut self, ctx: &Context, i: usize, j: usize) {
-        let (bi, bj) = (i as i32, j as i32);
-        match (&ctx.gate, &ctx.strict) {
-            (Some(gate), _) => {
-                self.group = gate.group(0, [i, j]);
-                for l in 0..ctx.levels.len() {
-                    self.admit::<GATED>(ctx, l, bi, bj);
-                }
-            }
-            (None, Some(_)) => {
-                self.piece.clear();
-                self.pieces.clear();
-                self.multi.clear();
-                for l in 0..ctx.levels.len() {
-                    self.admit::<STRICT>(ctx, l, bi, bj);
-                }
-            }
-            (None, None) => unreachable!("admit_modes without a crossing mode"),
-        }
-    }
-
-    /// Admit level `l`'s window cells in template (row-major) order, as `collect_annulus` does.
-    fn admit<const MODE: u8>(&mut self, ctx: &Context, l: usize, base_i: i32, base_j: i32) {
-        let shape = &ctx.templates.shapes[l];
-        let level = shape.level;
-        let start = self.nodes.len() as u32;
-        let mut bounds = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-
-        // Source position: phase inside its level cell, parent-grid parity and local cell
-        let global = (ctx.offsets.0 as i32 + base_i, ctx.offsets.1 as i32 + base_j);
-        let phase = (global.0.rem_euclid(level), global.1.rem_euclid(level));
-        let cell = (global.0.div_euclid(level), global.1.div_euclid(level));
-        self.parity[l] = (cell.0.rem_euclid(2) * 2 + cell.1.rem_euclid(2)) as usize;
-        let origin = ((ctx.offsets.0 as i32).div_euclid(level), (ctx.offsets.1 as i32).div_euclid(level));
-        self.src[l] = (cell.0 - origin.0, cell.1 - origin.1);
-        let first = (self.src[l].0 + shape.start, self.src[l].1 + shape.start);
-        self.first[l] = first;
-
-        // Box candidates inside the tile's level grid, row-major
-        let (height, width) = (ctx.cond[l].nrows() as i32, ctx.cond[l].ncols() as i32);
-        let rows = (-first.0).max(0)..shape.side.min(height - first.0);
-        let cols = (-first.1).max(0)..shape.side.min(width - first.1);
-        let extent = ((rows.end - rows.start).max(0), (cols.end - cols.start).max(0));
-        self.grids[l].reset((first.0 + rows.start, first.1 + cols.start), extent);
-
-        // Geometry of this phase: cached, or computed cell by cell with the same function
-        let cached = ctx.templates.geom(l, phase);
-        let clip = ctx.clip[l];
-        for r in rows {
-            let li = first.0 + r;
-            let row_clipped = (li == 0 && clip[0]) || (li == height - 1 && clip[1]);
-            for q in cols.clone() {
-                let lj = first.1 + q;
-                let clipped = row_clipped || (lj == 0 && clip[2]) || (lj == width - 1 && clip[3]);
-                let (fraction, rim) = if clipped {
-                    ctx.clipped(l, li, lj, base_i, base_j)
-                } else if let Some((frac, rims)) = cached {
-                    let c = (r * shape.side + q) as usize;
-                    (frac[c], rims[c])
-                } else {
-                    shape.cell_geom(ctx.mode, phase, r, q)
-                };
+    /// Admit level `l`'s window cells row by row, as `collect_annulus` does.
+    fn admit(&mut self, ctx: &Context, l: usize, window: &Window) {
+        let start = self.nodes.len();
+        let (rows, cols) = window.cells(ctx, l);
+        self.grids[l].reset(&rows, &cols);
+        let mut bounds = Bounds::default();
+        for i in rows {
+            for j in cols.clone() {
+                let (fraction, rim) = window.geom(ctx, l, i, j);
                 if fraction <= 0.0 {
                     continue;
                 }
-                let at = [li as usize, lj as usize];
-                let first_node = self.nodes.len() as u32;
-                let added = match MODE {
-                    GATED => self.push_gated(ctx, l, at, fraction, rim) as usize,
-                    STRICT => self.push_strict(ctx, ctx.strict.as_ref().unwrap(), l, at, fraction, rim),
-                    _ => self.push(ctx, l, at, fraction, rim) as usize,
-                };
-                if added > 0 {
-                    self.grids[l].set(li, lj, first_node);
-                    bounds = (bounds.0.min(li), bounds.1.max(li), bounds.2.min(lj), bounds.3.max(lj));
+                let node = self.nodes.len() as u32;
+                if self.push_cell(ctx, l, [i as usize, j as usize], fraction, rim) {
+                    self.grids[l].set(i, j, node);
+                    bounds.add((i, j));
                 }
             }
         }
-        self.ranges.push((start, self.nodes.len() as u32));
-        self.bounds.push(bounds);
+        if ctx.mode == WindowMode::Square {
+            // A square window's rim is the edge of the box around its admitted cells
+            for u in start..self.nodes.len() {
+                self.nodes.rim[u] = bounds.edge(self.nodes.cell[u]);
+            }
+        }
+        self.ranges.push((start as u32, self.nodes.len() as u32));
+    }
+
+    /// Admit the nodes of one cell under the call's crossing mode; returns whether there are any.
+    #[inline]
+    pub fn push_cell(&mut self, ctx: &Context, l: usize, at: [usize; 2], fraction: f32, rim: bool) -> bool {
+        match (&ctx.gate, &ctx.strict) {
+            (Some(gate), _) => self.push_gated(ctx, gate, l, at, fraction, rim),
+            (None, Some(st)) => self.push_strict(ctx, st, l, at, fraction, rim),
+            (None, None) => self.push(ctx, l, at, fraction, rim),
+        }
     }
 
     /// Admit one cell when its condition and weight are usable; returns whether it was added.
@@ -458,7 +583,7 @@ impl Scratch {
         if condition.is_nan() {
             return false;
         }
-        let weight = ctx.weight[l][at];
+        let weight = ctx.area(l, at);
         if !weight.is_finite() {
             return false;
         }
@@ -489,7 +614,7 @@ impl Scratch {
         n.frac.push(fraction);
         n.cond.push(condition);
         n.trav.push(t);
-        n.weight.push((1.0 - ctx.factor) * t + ctx.factor);
+        n.weight.push(land_weight(t, ctx.factor));
         n.reference.push(1.0);
         n.count.push(weight * fraction);
         n.pa.push(pa_value);
@@ -499,8 +624,7 @@ impl Scratch {
 
     /// Mode 1: `push` admitting only the focal cell's group, with crossable NoData at no area.
     #[inline]
-    fn push_gated(&mut self, ctx: &Context, l: usize, at: [usize; 2], fraction: f32, rim: bool) -> bool {
-        let gate = ctx.gate.as_ref().expect("mode 1 without its gate");
+    fn push_gated(&mut self, ctx: &Context, gate: &Gate, l: usize, at: [usize; 2], fraction: f32, rim: bool) -> bool {
         let group = gate.group(l, at);
         if group == MIXED {
             // The focal group's part of a cell holding several groups
@@ -521,12 +645,12 @@ impl Scratch {
     /// share of path weights.
     #[inline(always)]
     fn push_single(&mut self, ctx: &Context, l: usize, at: [usize; 2], fraction: f32, rim: bool) {
-        let (mut c, mut w) = (ctx.cond[l][at], ctx.weight[l][at]);
+        let (mut c, mut w) = (ctx.cond[l][at], ctx.area(l, at));
         let t = match &ctx.trav {
             Some(trav) => Some(trav[l][at]).filter(|v| v.is_finite()).unwrap_or(c),
             None => c,
         };
-        let x = ctx.cross.as_ref().map_or(0.0, |x| x[l][at]);
+        let x = ctx.share(l, at);
         if c.is_nan() || !w.is_finite() {
             (c, w) = (0.0, 0.0); // crossable NoData only: no habitat area
         }
@@ -537,13 +661,13 @@ impl Scratch {
         self.push_node(ctx, l, at, fraction, rim, c, w, t, x, pa);
     }
 
-    /// Strict mode: admit every piece of one cell, in piece order; returns how many were added.
+    /// Strict mode: admit every piece of one cell, in piece order; returns whether it has any.
     #[inline]
-    fn push_strict(&mut self, ctx: &Context, st: &Strict, l: usize, at: [usize; 2], fraction: f32, rim: bool) -> usize {
+    fn push_strict(&mut self, ctx: &Context, st: &Strict, l: usize, at: [usize; 2], fraction: f32, rim: bool) -> bool {
         let (i, j) = (at[0] as i32, at[1] as i32);
         let kind = if l == 0 { 1 } else { st.kind(l, i, j) };
         match kind {
-            0 => 0,
+            0 => false,
             MULTI => {
                 let id = st.multi_id(l, i, j);
                 let m = st.body(l, id).unwrap();
@@ -554,17 +678,17 @@ impl Scratch {
                     self.pieces.push(m.parts.len() as u16);
                     self.multi.push(id);
                 }
-                m.parts.len()
+                true
             }
             _ => {
                 if l == 0 && !ctx.passable(i, j) {
-                    return 0; // NoData that cannot be crossed
+                    return false; // NoData that cannot be crossed
                 }
                 self.push_single(ctx, l, at, fraction, rim);
                 self.piece.push(0);
                 self.pieces.push(1);
                 self.multi.push(NONE);
-                1
+                true
             }
         }
     }
@@ -588,19 +712,19 @@ impl Scratch {
     }
 
     /// Strict mode `link`: the same candidate edges, kept only between pieces whose base cells
-    /// overlap or are 8-adjacent. Edge distances and order are those of `link`; the pieces of one
-    /// target cell follow in piece order.
+    /// overlap or are 8-adjacent, or that relaxed contact links. Edge distances and order are those of
+    /// `link`; the pieces of one target cell follow in piece order.
+    ///
+    /// An edge pays for the water of the piece it enters. A diagonal under relaxed contact passes through a
+    /// piece of a corner cell without entering it, so between two pieces of land alone the water in
+    /// that piece would be crossed for nothing. Such an edge pays a `toll` besides, on both landscapes.
     #[inline(never)]
-    fn link_strict(&mut self, ctx: &Context, st: &Strict) {
-        let shapes = &ctx.templates.shapes;
+    pub fn link_strict(&mut self, ctx: &Context, st: &Strict) {
+        let tolled = ctx.cost > 1.0 && ctx.cross.is_some();
         for l in 0..ctx.levels.len() {
-            let shape = &shapes[l];
             let transform = ctx.transforms[l].expect("Missing level in Affine set.");
             let (start, end) = self.ranges[l];
-            let fringe = ctx.fringe[l];
-            let (i_min, i_max, j_min, j_max) = self.bounds[l];
-            let (first, parity) = (self.first[l], self.parity[l]);
-            let up = if fringe { self.src[l + 1] } else { (0, 0) };
+            let origin = ctx.origin(l);
             let mut slots = Slots::new(ctx, l, self.nodes.cell.get(start as usize).map_or(0, |c| c.0));
 
             for u in start as usize..end as usize {
@@ -629,18 +753,20 @@ impl Scratch {
                     }
                     let multi_v = st.body(l, self.multi[v0 as usize]);
                     let status = slots.status[k];
-                    let (dist, geo) = if status <= BOUNDED {
-                        (slots.dist[k], slots.geo[k])
+                    let dist = if status <= BOUNDED {
+                        slots.dist[k]
                     } else {
-                        let d = far(&transform, (i, j), &transform, self.nodes.cell[v0 as usize], ctx.is_geo);
-                        (d, geo_cost(d))
+                        far(&transform, (i, j), &transform, self.nodes.cell[v0 as usize], ctx.is_geo)
                     };
                     if multi_u.is_none() && multi_v.is_none() {
                         // Two single pieces: their touch bit, else the precomputed relaxed bit
                         if touching || relaxed & (1 << k) != 0 {
                             self.counts[status as usize] += 1;
                             let (w, r) = (self.nodes.weight[v0 as usize], self.nodes.reference[v0 as usize]);
-                            self.csr.edges.push(Edge::with_ref(v0, w, r, dist, geo));
+                            self.csr.edges.push(Edge::new(v0, w, r, dist));
+                            if tolled && !touching && self.dry(u) && self.dry(v0 as usize) {
+                                self.toll(ctx, st, &slots, l, u, k, 0);
+                            }
                         }
                         continue;
                     }
@@ -650,7 +776,7 @@ impl Scratch {
                     linked.clear();
                     st.contacts(l, i, j, a, k, multi_u, multi_v, |b| linked.push(b));
                     if relax {
-                        st.through_all(l, i, j, a, k, multi_u, &mut linked);
+                        st.through_all(l, i, j, a, k, multi_u, |b, _, _, _| linked.push(b));
                     }
                     linked.sort_unstable();
                     linked.dedup();
@@ -658,18 +784,17 @@ impl Scratch {
                         self.counts[status as usize] += 1;
                         let v = v0 + b as u32;
                         let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
-                        self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo));
+                        self.csr.edges.push(Edge::new(v, w, r, dist));
+                        if tolled && relax && self.dry(u) && self.dry(v as usize) {
+                            self.toll(ctx, st, &slots, l, u, k, b);
+                        }
                     }
                     self.linked = linked;
                 }
 
-                let eligible = match ctx.mode {
-                    WindowMode::Circular => self.nodes.rim[u],
-                    WindowMode::Square => i == i_min || i == i_max || j == j_min || j == j_max,
-                };
-                if fringe && eligible {
+                self.csr.turn();
+                if ctx.fringe[l] && self.nodes.rim[u] {
                     let upper = ctx.transforms[l + 1].unwrap();
-                    let link = shape.links(parity, i - first.0, j - first.1);
                     // Next-level cells, as offsets from this cell's parent, that hold base cells
                     // this piece overlaps or touches: bit (di + 1) * 3 + dj + 1
                     let dirs = if l == 0 { st.bits(0, i, j, |a, b| ctx.passable(a, b)) } else { dirs };
@@ -681,8 +806,8 @@ impl Scratch {
                             near |= 1 << ((q.0 - parent.0 + 1) * 3 + q.1 - parent.1 + 1);
                         }
                     }
-                    for m in 0..link.count as usize {
-                        let target = (up.0 + link.cell[m].0, up.1 + link.cell[m].1);
+                    for ((di, dj), slot) in links(((origin.0 + i) & 1, (origin.1 + j) & 1)) {
+                        let target = (parent.0 + di, parent.1 + dj);
                         let v0 = self.grids[l + 1].get(target.0, target.1);
                         if v0 == NONE {
                             continue;
@@ -697,14 +822,11 @@ impl Scratch {
                             let linked = match multi_t {
                                 Some(mt) => mt.kids[q].binary_search(&(rel.0, rel.1, a as u16)).is_ok(), // sorted
                                 // One piece: it contains this piece, or holds a piece it touches
-                                None => {
-                                    let (di, dj) = (target.0 - parent.0, target.1 - parent.1);
-                                    di.abs() <= 1 && dj.abs() <= 1 && near & (1 << ((di + 1) * 3 + dj + 1)) != 0
-                                }
+                                None => near & (1 << ((di + 1) * 3 + dj + 1)) != 0,
                             };
                             if linked {
                                 let (d, status) = *dist.get_or_insert_with(|| {
-                                    let (d, status) = slots.row.get(8 + link.slot[m] as usize);
+                                    let (d, status) = slots.row.get(8 + slot as usize);
                                     if status <= BOUNDED {
                                         (d, status)
                                     } else {
@@ -721,21 +843,56 @@ impl Scratch {
         }
     }
 
+    /// Whether node u is land alone, so that edges into it pay for no water.
+    #[inline]
+    fn dry(&self, u: usize) -> bool {
+        self.nodes.reference[u] <= 1.0
+    }
+
+    /// Strict mode: lengthens the last edge, a diagonal in direction k from node u to piece b of the
+    /// neighbouring cell, by what water adds to the step into a corner cell's piece that links the two:
+    /// the least over such pieces, and nothing where u and b touch.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn toll(&mut self, ctx: &Context, st: &Strict, slots: &Slots, l: usize, u: usize, k: usize, b: u16) {
+        let ((i, j), a, multi) = (self.nodes.cell[u], self.piece[u] as usize, st.body(l, self.multi[u]));
+        let transform = ctx.transforms[l].expect("Missing level in Affine set.");
+        let mut least = f32::INFINITY;
+        st.contacts(l, i, j, a, k, multi, st.multi(l, i + COLS[k], j + ROWS[k]), |c| {
+            if c == b {
+                least = 0.0;
+            }
+        });
+        st.through_all(l, i, j, a, k, multi, |c, corner, piece, first| {
+            if c == b && least > 0.0 {
+                let share = ctx.water(st, l, corner, piece);
+                let dist = if slots.status[first] <= BOUNDED {
+                    slots.dist[first]
+                } else {
+                    far(&transform, (i, j), &transform, corner, ctx.is_geo)
+                };
+                least = least.min(if share > 0.0 { dist * share * (ctx.cost - 1.0) } else { 0.0 });
+            }
+        });
+        debug_assert!(least.is_finite());
+        let edge = self.csr.edges.last_mut().expect("toll follows its edge");
+        edge.adj += least;
+        edge.geo += least;
+    }
+
     #[inline]
     fn edge(&mut self, v: u32, dist: f32, status: u8) {
         self.counts[status as usize] += 1;
         let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
-        self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo_cost(dist)));
+        self.csr.edges.push(Edge::new(v, w, r, dist));
     }
 
     /// Edges of every node in node order: same-level queen neighbours in COLS/ROWS order, then
     /// links to the next level in `get_edge_neighbours` order for fringe-eligible nodes. Table
     /// distances are read once per level, or per source row on geographic grids; edges whose slot
     /// has no table distance get the legacy distance (`far`).
-    fn link(&mut self, ctx: &Context) {
-        let shapes = &ctx.templates.shapes;
+    pub fn link(&mut self, ctx: &Context) {
         for l in 0..ctx.levels.len() {
-            let shape = &shapes[l];
             // `core::validate` requires a transform for every level and continuous levels, which
             // the legacy builder needs for its node mapping
             let transform = ctx.transforms[l].expect("Missing level in Affine set.");
@@ -744,10 +901,7 @@ impl Scratch {
                 l == 0 || ctx.fringe[l - 1] || start == end,
                 "levels must form a continuous power-of-two sequence"
             );
-            let fringe = ctx.fringe[l];
-            let (i_min, i_max, j_min, j_max) = self.bounds[l];
-            let (first, parity) = (self.first[l], self.parity[l]);
-            let up = if fringe { self.src[l + 1] } else { (0, 0) };
+            let origin = ctx.origin(l);
             let mut slots = Slots::new(ctx, l, self.nodes.cell.get(start as usize).map_or(0, |c| c.0));
 
             for u in start as usize..end as usize {
@@ -760,26 +914,23 @@ impl Scratch {
                     let status = slots.status[k];
                     self.counts[status as usize] += 1;
                     let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
-                    self.csr.edges.push(if status <= BOUNDED {
-                        Edge::with_ref(v, w, r, slots.dist[k], slots.geo[k])
+                    let dist = if status <= BOUNDED {
+                        slots.dist[k]
                     } else {
-                        let d = far(&transform, (i, j), &transform, self.nodes.cell[v as usize], ctx.is_geo);
-                        Edge::with_ref(v, w, r, d, geo_cost(d))
-                    });
+                        far(&transform, (i, j), &transform, self.nodes.cell[v as usize], ctx.is_geo)
+                    };
+                    self.csr.edges.push(Edge::new(v, w, r, dist));
                 }
 
-                let eligible = match ctx.mode {
-                    WindowMode::Circular => self.nodes.rim[u],
-                    WindowMode::Square => i == i_min || i == i_max || j == j_min || j == j_max,
-                };
-                if fringe && eligible {
-                    let upper = ctx.transforms[l + 1].unwrap();
-                    let link = shape.links(parity, i - first.0, j - first.1);
-                    for m in 0..link.count as usize {
-                        let target = (up.0 + link.cell[m].0, up.1 + link.cell[m].1);
-                        let v = self.grids[l + 1].get(target.0, target.1);
+                self.csr.turn();
+                if ctx.fringe[l] && self.nodes.rim[u] {
+                    let (upper, up) = (ctx.transforms[l + 1].unwrap(), ctx.origin(l + 1));
+                    let (gi, gj) = (origin.0 + i, origin.1 + j);
+                    let parent = ((gi >> 1) - up.0, (gj >> 1) - up.1);
+                    for ((di, dj), slot) in links((gi & 1, gj & 1)) {
+                        let v = self.grids[l + 1].get(parent.0 + di, parent.1 + dj);
                         if v != NONE {
-                            let (d, status) = slots.row.get(8 + link.slot[m] as usize);
+                            let (d, status) = slots.row.get(8 + slot as usize);
                             self.counts[status as usize] += 1;
                             let dist = if status <= BOUNDED {
                                 d
@@ -787,7 +938,7 @@ impl Scratch {
                                 far(&transform, (i, j), &upper, self.nodes.cell[v as usize], ctx.is_geo)
                             };
                             let (w, r) = (self.nodes.weight[v as usize], self.nodes.reference[v as usize]);
-                            self.csr.edges.push(Edge::with_ref(v, w, r, dist, geo_cost(dist)));
+                            self.csr.edges.push(Edge::new(v, w, r, dist));
                         }
                     }
                 }
@@ -820,32 +971,34 @@ impl Scratch {
         for u in 0..self.nodes.len() {
             if u == s {
                 let (w, r) = (self.nodes.weight[s], self.nodes.reference[s]);
-                self.csr.edges.push(Edge::with_ref(fake, w, r, dist, geo_cost(dist)));
+                self.csr.edges.push(Edge::new(fake, w, r, dist));
             }
+            self.csr.turn();
             self.csr.close();
         }
     }
 
-    /// BERI or connectedness of the routed destinations, averaged over lambdas.
-    pub(crate) fn score(&mut self, ctx: &Context) -> f32 {
+    /// BERI or connectedness of the routed destinations, averaged over lambdas; fails when it is too
+    /// large for an f32 (`metrics::beri_score`).
+    pub(crate) fn score(&mut self, ctx: &Context) -> Result<f32> {
         if ctx.lambdas.is_empty() {
-            0.0
-        } else {
-            let (paths, nodes, numerator) = (&self.router.paths, &self.nodes, &mut self.numerator);
-            let sum: f32 = ctx
-                .lambdas
-                .iter()
-                .map(|&lambda| {
-                    if ctx.climate.is_some() {
-                        metrics::beri_score(paths, nodes, ctx.n_scen(), lambda, numerator)
-                    } else {
-                        metrics::connectedness(paths, nodes, lambda)
-                    }
-                })
-                .sum();
-
-            sum / ctx.lambdas.len() as f32
+            return Ok(0.0);
         }
+        let (paths, nodes, numerator) = (&self.router.paths, &self.nodes, &mut self.numerator);
+        let sum: f64 = ctx
+            .lambdas
+            .iter()
+            .map(|&lambda| {
+                if ctx.climate.is_some() {
+                    metrics::beri_score(paths, nodes, ctx.n_scen(), lambda, numerator)
+                } else {
+                    metrics::connectedness(paths, nodes, lambda)
+                }
+            })
+            .sum();
+        let score = (sum / ctx.lambdas.len() as f64) as f32;
+        ensure!(score.is_finite(), metrics::OVERFLOW);
+        Ok(score)
     }
 }
 
@@ -867,7 +1020,7 @@ pub mod tests {
     use crate::core::prepare;
     use crate::template::link_slot;
     use rayon::prelude::*;
-    use crate::legacy::canonical::{edge_order, encode};
+    use crate::legacy::canonical::{self, edge_order, encode};
     use crate::legacy::Prepared;
     use crate::testkit::Fixture;
 
@@ -898,7 +1051,7 @@ pub mod tests {
         pub status: [u64; STATUSES], // table hits, then fallback reasons
         pub ulp1: u64,               // distances one f32 ulp from the legacy value
         pub ulp_more: u64,           // distances further away
-        pub cost_mismatch: u64,      // adjusted or intact integer costs that differ
+        pub error: f64,              // largest difference of a score from the f64 reference
     }
 
     impl Tally {
@@ -907,7 +1060,7 @@ pub mod tests {
             self.status.iter_mut().zip(other.status).for_each(|(a, b)| *a += b);
             self.ulp1 += other.ulp1;
             self.ulp_more += other.ulp_more;
-            self.cost_mismatch += other.cost_mismatch;
+            self.error = self.error.max(other.error);
         }
     }
 
@@ -934,7 +1087,10 @@ pub mod tests {
         compare_tally(ctx, prepared, s, i, j, &mut tally)
     }
 
-    /// `compare_cell`, also counting table hits, fallbacks and distance differences.
+    /// Largest difference allowed between a score and the f64 reference: f32 rounding of the kernels.
+    pub const SCORE_TOL: f64 = 2.0e-7;
+
+    /// `compare_cell`, also counting table hits, fallbacks and distance and score differences.
     pub fn compare_tally(
         ctx: &Context,
         prepared: &Prepared,
@@ -968,8 +1124,8 @@ pub mod tests {
         let real_nodes = u;
         assert!(s.nodes.len() == real_nodes || (s.isolated && s.nodes.len() == real_nodes + 1));
 
-        // Directed edges in canonical order, with distances and both integer costs
-        let graph = prepared.graph(i, j, &windows);
+        // Directed edges in canonical order, with their adjusted and intact lengths
+        let graph = canonical::graph(prepared, i, j, &windows, None);
         let keys = edge_order(&graph, ctx.offsets);
         let mut ordered = Vec::new();
         if s.source != NONE && !(s.isolated && ctx.pa_to_pa) {
@@ -982,19 +1138,14 @@ pub mod tests {
                     let slot = edge_slot(ctx, s, u, edge.to as usize);
                     tally.status[ctx.tables.get(level, s.nodes.cell[u].0, slot).1 as usize] += 1;
                     tally.edges += 1;
-                    let ulps = (edge.dist.to_bits() as i64 - legacy.geo_dist.to_bits() as i64).abs();
+                    let ulps = (edge.geo.to_bits() as i64 - legacy.geo_dist.to_bits() as i64).abs();
                     tally.ulp1 += (ulps == 1) as u64;
                     tally.ulp_more += (ulps > 1) as u64;
-                    let adj_cost = (legacy.adj_dist * 100.0).round() as u32;
-                    let geo_cost = (legacy.geo_dist * 100.0).round() as u32;
-                    tally.cost_mismatch += (edge.adj_cost != adj_cost || edge.ref_cost != geo_cost) as u64;
                     assert_eq!(
-                        [edge.adj, edge.dist].map(f32::to_bits),
+                        [edge.adj, edge.geo].map(f32::to_bits),
                         [legacy.adj_dist, legacy.geo_dist].map(f32::to_bits),
                         "{at}, edge {key:?}"
                     );
-                    assert_eq!(edge.adj_cost, (legacy.adj_dist * 100.0).round() as u32);
-                    assert_eq!(edge.ref_cost, (legacy.geo_dist * 100.0).round() as u32);
                     ordered.push(key);
                 }
             }
@@ -1006,35 +1157,30 @@ pub mod tests {
             assert!(graph.data.is_empty(), "{at}");
         }
 
-        // Both trees, path sums and the final value
-        let routed = graph.route(graph.to_adjacency_in(&keys));
-        let ids = &routed.adjacency.nodes;
-        if !ordered.is_empty() {
-            for (tree, legacy) in [(&s.router.altered, &routed.altered), (&s.router.intact, &routed.intact)] {
-                let order: Vec<u64> = tree.order.iter().map(|&v| node_id(ctx, s, v as usize)).collect();
-                let expected: Vec<u64> = legacy.order.iter().map(|&v| ids[v]).collect();
-                assert_eq!(order, expected, "{at}: settlement order");
-                for (&v, &lv) in tree.order.iter().zip(&legacy.order).skip(1) {
-                    let parent = node_id(ctx, s, tree.parent[v as usize] as usize);
-                    assert_eq!(parent, ids[legacy.parent[lv]], "{at}: parent");
-                    assert_eq!(tree.cost[v as usize], legacy.cost[lv], "{at}: path cost");
-                }
-            }
-        }
+        // Destinations, both path lengths and the final value. The lengths are the same sums whatever
+        // the search, so they are equal; settlement is in order of adjusted length
+        let reached = canonical::reach(&graph);
         let paths = &s.router.paths;
-        assert_eq!(paths.len(), routed.paths.len(), "{at}: destinations");
-        for (k, legacy) in routed.paths.iter().enumerate() {
+        assert_eq!(paths.len(), reached.paths.len(), "{at}: destinations");
+        for k in 0..paths.len() {
             let v = paths.node[k] as usize;
+            let (adj, geo, edge) = reached.paths[&node_id(ctx, s, v)];
+            assert_eq!([s.router.altered.cost[v], s.router.intact.cost[v]], [adj, geo], "{at}: path lengths");
+            assert_eq!([paths.adj[k], paths.geo[k]], [adj as f32, geo as f32], "{at}: path lengths");
+            assert!(paths.adj[k] >= paths.geo[k], "{at}: adjusted path shorter than the intact one");
+            assert!(k == 0 || paths.adj[k] >= paths.adj[k - 1], "{at}: settlement order");
             assert_eq!(
-                [paths.adj[k], paths.geo[k], s.nodes.cond[v], s.nodes.pa[v], s.nodes.count[v]].map(f32::to_bits),
-                [legacy.adj_dist, legacy.geo_dist, legacy.condition, legacy.pa, legacy.num_cells].map(f32::to_bits),
+                [s.nodes.cond[v], s.nodes.pa[v], s.nodes.count[v]].map(f32::to_bits),
+                [edge.condition, edge.pa, edge.num_cells].map(f32::to_bits),
                 "{at}: destination {k}"
             );
             for scen in 0..n_scen {
-                assert_eq!(bits(legacy.similarities[scen]), s.nodes.sims[v * n_scen + scen].to_bits());
+                assert_eq!(bits(edge.similarities[scen]), s.nodes.sims[v * n_scen + scen].to_bits());
             }
         }
-        assert_eq!(value.to_bits(), prepared.score(&routed.paths).to_bits(), "{at}: value");
+        let error = (value as f64 - reached.score(prepared)).abs();
+        assert!(error <= SCORE_TOL, "{at}: value {value}, off by {error}");
+        tally.error = tally.error.max(error);
         ordered.len()
     }
 
@@ -1083,17 +1229,21 @@ pub mod tests {
         }
     }
 
-    // Bit-identical output for 1, 2 and all available threads, equal to the canonical reference
+    // Identical output for 1, 2 and all available threads, and equal to the f64 reference within
+    // rounding
     #[test]
     fn thread_counts() {
         for seed in [3, 8, 21, 42, 77] {
             let f = Fixture::random(seed);
-            let canonical = f.canonical(None);
+            let mut first = None;
             for threads in [1, 2, num_cpus::get().max(3)] {
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
                 let out = pool.install(|| crate::core::conn(&f.inputs(), &f.config()).unwrap());
-                assert!(crate::testkit::same_bits(&out, &canonical), "seed {seed}, {threads} threads");
+                let first = first.get_or_insert_with(|| out.clone());
+                assert!(crate::testkit::same_bits(&out, first), "seed {seed}, {threads} threads");
             }
+            let d = crate::testkit::diff(&first.unwrap(), &f.canonical(None));
+            assert!(d.mask_mismatch == 0 && d.max_abs <= SCORE_TOL, "seed {seed}: {d:?}");
         }
     }
 
@@ -1127,7 +1277,7 @@ pub mod tests {
         let outer = if f.outer_window < f.window_size { f.window_size } else { f.outer_window };
         let effective: Vec<i32> = (0..n).map(|l| if l + 1 == n { outer } else { f.window_size }).collect();
         ctx.templates = Templates::new(
-            &ctx.levels, &effective, f.window_size, f.mode, &f.mask, f.offsets, budget, order,
+            &ctx.levels, &effective, f.window_size, ctx.outer.as_ref(), f.mode, &f.mask, f.offsets, budget, order,
         );
     }
 
@@ -1157,7 +1307,8 @@ pub mod tests {
             let reserve = budget.saturating_sub(Templates::fixed(n));
             let tables = Tables::new(&ctx.levels, &ctx.transforms, &dims, ctx.offsets, &ctx.fringe, ctx.is_geo, reserve);
             let rest = budget.saturating_sub(tables.bytes);
-            let templates = Templates::new(&ctx.levels, &effective, f.window_size, f.mode, &f.mask, ctx.offsets, rest, None);
+            let outer = ctx.outer.as_ref();
+            let templates = Templates::new(&ctx.levels, &effective, f.window_size, outer, f.mode, &f.mask, ctx.offsets, rest, None);
             let retained = (alloc::live() - before) as usize;
             let peak = (alloc::peak() - before) as usize;
             (tables, templates, retained, peak)
@@ -1210,12 +1361,66 @@ pub mod tests {
                 assert!(ctx.templates.bytes <= budget.max(ctx.templates.fixed), "seed {seed}, budget {budget}");
                 assert_eq!(evaluate(&ctx, &f), expected, "seed {seed}, budget {budget}");
             }
-            // Nothing cached: geometry and links are computed per cell
+            // Nothing cached: geometry is computed per cell
             retemplate(&mut ctx, &f, 0, None);
             assert!(ctx.templates.cached.iter().all(|&n| n == 0));
-            assert!(ctx.templates.linked.iter().all(|&l| !l));
             compare_ctx(&f, &ctx);
         }
+    }
+
+    // A coarsest level with its own outer boundary gives the same values whether its geometry is cached
+    // for the call, for one focal row or not at all, on any number of threads. The caches stay within
+    // their budgets, and evaluating cells again allocates nothing
+    #[test]
+    fn outer_caches() {
+        use crate::testkit::{alloc, Rng};
+        use crate::Config;
+        let mut kinds = [0; 2]; // same window for every row, and one per row
+        for seed in 0..80 {
+            let f = Fixture::random(seed);
+            let mut rng = Rng::new(seed);
+            let base = &f.transforms[&1];
+            let km = if f.is_geo { 111.2 } else { 0.001 };
+            let edge = crate::template::inner_edge(*f.levels.last().unwrap() as i32, f.window_size).max(0.5);
+            let radius = edge * base.x_scale.max(-base.y_scale) * km * (1.01 + 2.0 * rng.unit());
+            let radius_km = (!f.is_geo || rng.chance(0.7)).then_some(radius);
+            let config = Config { radius_km, lat_correction: true, ..f.config() };
+            let mut ctx = prepare(&f.inputs(), &config).unwrap();
+            let expected = evaluate(&ctx, &f);
+            for threads in [1, 3, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let out = pool.install(|| crate::core::conn(&f.inputs(), &config).unwrap());
+                let values: Vec<u32> = out.iter().zip(&f.mask).filter(|(_, &m)| !m).map(|(v, _)| v.to_bits()).collect();
+                assert_eq!(values, expected, "seed {seed}, {threads} threads");
+            }
+
+            let by_row = ctx.outer.as_ref().unwrap().by_row();
+            kinds[by_row as usize] += 1;
+            let mut scratch = Scratch::new(&ctx);
+            let held = |s: &Scratch| s.rows.iter().map(RowShape::bytes).sum::<usize>();
+            assert_eq!(held(&scratch) > 0, by_row, "seed {seed}");
+            let cells: Vec<(usize, usize)> = f.mask.indexed_iter().filter(|(_, &m)| !m).map(|(c, _)| c).collect();
+            let mut values = || -> Vec<u32> { cells.iter().map(|&(i, j)| scratch.eval(&ctx, i, j).unwrap().to_bits()).collect() };
+            values();
+            let window = held(&scratch);
+            let start = alloc::count();
+            cells.iter().for_each(|&(i, j)| _ = scratch.eval(&ctx, i, j).unwrap());
+            assert_eq!(alloc::count() - start, 0, "seed {seed}: steady-state allocations");
+            assert_eq!(window, held(&Scratch::new(&ctx)), "seed {seed}: the row cache grew");
+            scratch.rows.iter_mut().for_each(|row| *row = RowShape::default()); // no row cache
+            let mut values = || -> Vec<u32> { cells.iter().map(|&(i, j)| scratch.eval(&ctx, i, j).unwrap().to_bits()).collect() };
+            assert_eq!(values(), expected, "seed {seed}: no row cache");
+
+            let full = ctx.templates.bytes + ctx.tables.bytes;
+            for budget in [full, full / 2, 0] {
+                let (tables, templates, retained, peak) = measured(&ctx, &f, budget);
+                assert_eq!(retained, tables.bytes + templates.bytes, "seed {seed}, budget {budget}");
+                assert!(peak <= budget.max(tables.fixed + templates.fixed), "seed {seed}, budget {budget}: peak {peak}");
+                (ctx.tables, ctx.templates) = (tables, templates);
+                assert_eq!(evaluate(&ctx, &f), expected, "seed {seed}, budget {budget}");
+            }
+        }
+        assert!(kinds.iter().all(|&n| n > 15), "{kinds:?}");
     }
 
     // Maximum levels 32 to 512 on small, sparse tiles: the measured cache stays within its budget
@@ -1240,8 +1445,8 @@ pub mod tests {
                 assert!(peak <= budget.max(fixed), "{max_level}: peak {peak} over {budget}");
                 let uncached = templates.cached.iter().filter(|&&n| n == 0).count();
                 println!(
-                    "max level {max_level}, budget {budget}: retained {retained}, peak {peak}, phases {:?}, links {:?}",
-                    templates.cached, templates.linked
+                    "max level {max_level}, budget {budget}: retained {retained}, peak {peak}, phases {:?}",
+                    templates.cached
                 );
                 assert!(budget > 64 << 10 || max_level < 128 || uncached > 0);
                 (ctx.tables, ctx.templates) = (tables, templates);
@@ -1252,7 +1457,6 @@ pub mod tests {
             assert!(stats.cache_bytes <= stats.cache_peak && stats.cache_fixed <= stats.cache_bytes);
             assert_eq!(stats.scratch.len(), rayon::current_num_threads());
             assert!(stats.setup_s >= 0.0 && stats.process_s >= 0.0 && stats.cached.len() == f.levels.len());
-            assert_eq!(stats.linked.len(), f.levels.len());
         }
     }
 
@@ -1289,9 +1493,8 @@ pub mod tests {
                 let (tables, templates, retained, peak) = measured(&ctx, &f, budget);
                 let fixed = tables.fixed + templates.fixed;
                 println!(
-                    "window {window_size}/{outer_window}, budget {budget}: retained {retained}, peak {peak}, \
-                     phases {:?}, links {:?}",
-                    templates.cached, templates.linked
+                    "window {window_size}/{outer_window}, budget {budget}: retained {retained}, peak {peak}, phases {:?}",
+                    templates.cached
                 );
                 assert_eq!(retained, tables.bytes + templates.bytes);
                 assert!(peak <= budget.max(fixed), "peak {peak} over budget {budget}");
@@ -1308,7 +1511,7 @@ pub mod tests {
     }
 
     // Windows far larger than the tile: scratch grows with the tile rather than the window, and
-    // uncached links and geometry match the canonical reference
+    // uncached geometry matches the canonical reference
     #[test]
     fn huge_windows() {
         for seed in 0..6 {
@@ -1366,13 +1569,13 @@ pub mod tests {
         total
     }
 
-    // Table hits, fallbacks, one-ulp distance changes and integer-cost mismatches on fixtures
+    // Table hits, fallbacks, one-ulp distance changes and score errors on fixtures
     #[test]
     fn table_tally() {
         let fixtures = (0..300).map(Fixture::random).chain((0..20).flat_map(Fixture::focused));
         let tally = tally_fixtures(fixtures.chain((0..40).map(Fixture::thresholds)));
         println!("{tally:?}");
-        assert_eq!((tally.ulp1, tally.ulp_more, tally.cost_mismatch), (0, 0, 0));
+        assert_eq!((tally.ulp1, tally.ulp_more), (0, 0));
         assert!(tally.status[crate::tables::EXACT as usize] > 0);
         assert!(tally.status[crate::tables::BOUNDED as usize] > 0);
         let skew = tally_fixtures((0..20).map(Fixture::skewed));
@@ -1380,8 +1583,8 @@ pub mod tests {
         assert_eq!(skew.status[crate::tables::SKEW as usize], skew.edges);
     }
 
-    // Canonical with table distances injected after its edge set is built equals Optimized, and
-    // passes the predeclared distance-only criterion against canonical with legacy distances
+    // Table distances injected into the f64 reference after its edge set is built change its scores by
+    // rounding alone, and production equals the reference on them
     #[test]
     fn injected_canonical() {
         let fixtures = (0..80).map(Fixture::random).chain((0..20).map(Fixture::thresholds));
@@ -1390,13 +1593,9 @@ pub mod tests {
             let inject = table_inject(&ctx);
             let injected = f.canonical(Some(&inject));
             let optimized = crate::core::conn(&f.inputs(), &f.config()).unwrap();
-            assert!(crate::testkit::same_bits(&optimized, &injected), "fixture {n}");
-            let reference = f.canonical(None);
-            for (&a, &b) in injected.iter().zip(&reference) {
-                assert_eq!(a.is_finite(), b.is_finite());
-                if b.is_finite() {
-                    assert!((a - b).abs() <= 1.0e-7 + 1.0e-6 * b.abs(), "fixture {n}: {a} vs {b}");
-                }
+            for other in [optimized, f.canonical(None)] {
+                let d = crate::testkit::diff(&other, &injected);
+                assert!(d.mask_mismatch == 0 && d.max_abs <= SCORE_TOL, "fixture {n}: {d:?}");
             }
         }
     }

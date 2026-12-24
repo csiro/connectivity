@@ -3,7 +3,9 @@
 # which restores the settings of a log dropped on its window. Format 2, as in
 # the Python package 3.0, always records the NoData crossing: "strict",
 # "landmass" or "none" (the legacy handling, nodata_crossing = NULL), with
-# crossing_width_km and crossing_cost under a mode.
+# crossing_width_km and crossing_cost under a mode. Format 3 is written only for
+# runs with radius_km, logged instead of outer_window, or lat_correction, so that
+# readers of format 2 refuse them instead of ignoring those settings.
 
 .LOG_FORMAT <- 2L
 
@@ -63,7 +65,7 @@
 }
 
 # The run log text. Keys are written in the order, and under the conditions, of
-# the format. `settings` is from .normalise_settings(), `indicator` is
+# the format. `settings` is from .prepare_landscape(), `indicator` is
 # "connected_habitat", "parc" or "beri", `condition` is from .log_condition(),
 # other rasters are texts from .log_input(), and `polygon_mask` is the argument.
 # Callers pass inputs unevaluated through .save_log(), so that reading their
@@ -81,10 +83,12 @@
     habitat_outputs <- c("connectedness", "condition_times_connectedness", "connected_habitat")
     entry <- function(key, value) return(paste(key, "=", value))
     table <- function(name) return(c("", paste0("[", name, "]")))
+    radius <- settings$radius_km
+    corrected <- isTRUE(settings$lat_correction)
 
     lines <- c(
         .LOG_HEADER,
-        entry("format", .LOG_FORMAT),
+        entry("format", if (is.null(radius) && !corrected) .LOG_FORMAT else 3L),
         entry("software", .log_quote(software)),
         entry("engine", .log_quote(paste("connectivity-core", core_version_impl()))),
         entry("created", .log_quote(format(created, "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"))),
@@ -99,7 +103,12 @@
         entry("levels", .log_array(.log_integer(settings$levels))),
         entry("max_cost", .log_real(settings$max_cost)),
         entry("window_size", .log_integer(settings$window_size)),
-        entry("outer_window", .log_integer(settings$outer_window)),
+        if (is.null(radius)) {
+            entry("outer_window", .log_integer(settings$outer_window))
+        } else {
+            entry("radius_km", .log_real(radius))
+        },
+        if (corrected) entry("lat_correction", .log_boolean(corrected)),
         entry("window_mode", .log_quote(settings$window_mode)),
         # Always written, so a log of a legacy run is never restored with a newer default
         entry("nodata_crossing", .log_quote(

@@ -15,6 +15,8 @@ fixture_raster <- function(values) {
     return(raster)
 }
 
+values_of <- function(raster) return(terra::values(raster, mat = FALSE))
+
 raster_fixture <- function(rows = 13L, cols = 14L) {
     i <- row(matrix(0, rows, cols)) - 1L
     j <- col(i) - 1L

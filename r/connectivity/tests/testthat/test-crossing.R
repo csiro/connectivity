@@ -8,8 +8,6 @@ run_crossing <- function(fun = connectedness, ...) {
     return(suppressWarnings(do.call(fun, c(list(...), crossing_settings))))
 }
 
-values_of <- function(raster) return(terra::values(raster, mat = FALSE))
-
 test_that("arguments after condition_file must be named in full", {
     fixture <- raster_fixture()
     expect_error(connectedness(fixture$condition, fixture$pa),
@@ -69,6 +67,8 @@ test_that("custom widths and costs are ignored under NULL, with a message", {
 test_that("crossing modes change results only near NoData", {
     fixture <- raster_fixture(31L, 33L)
     condition <- fixture$condition
+    # Channels 1 and 3 km wide; land goes around the fixture's single NoData cells
+    condition[, c(9, 20:22)] <- NA
     run <- function(raster, ...) {
         return(values_of(run_crossing(connectedness, condition_file = raster, option = 1, ...)))
     }

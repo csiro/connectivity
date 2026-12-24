@@ -99,6 +99,7 @@ pub fn area_rows(method: Resampling, base_transform: Option<&Affine>, rows: usiz
 
 /// Level-1 weights of `base`: 1 (Count) or the row's area factor (Area) where `base` is finite,
 /// else NaN.
+#[cfg(test)]
 pub fn base_weights(base: ArrayView2<f32>, method: Resampling, areas: Option<&[f32]>) -> Array2<f32> {
     Array2::from_shape_fn(base.dim(), |(r, c)| {
         if !base[[r, c]].is_finite() {
@@ -112,7 +113,9 @@ pub fn base_weights(base: ArrayView2<f32>, method: Resampling, areas: Option<&[f
 }
 
 /// Level `f` (> 1) of `base`: each cell of the level grid aggregates the tile's base cells it
-/// covers, in row-major f32 order (mean, count, area or sum of the finite values; NaN without any).
+/// covers (mean, count, area or sum of the finite values; NaN without any). Values are counted in
+/// integers and summed in f64, then stored as f32: an f32 count stops at 2^24, and a level 8192 cell
+/// covers four times as many base cells.
 pub fn coarse_level(
     base: ArrayView2<f32>,
     f: usize,
@@ -165,22 +168,22 @@ pub fn coarse_level(
                 let tile_c_start = (c0 - tile_c0) as usize;
                 let tile_c_end = (c1 - tile_c0) as usize;
 
-                let mut valid_count = 0.0_f32;
-                let mut sum_values = 0.0_f32;
-                let mut area_count = 0.0_f32;
+                let mut valid_count = 0_usize;
+                let mut sum_values = 0.0_f64;
+                let mut area_count = 0.0_f64;
 
                 for r in tile_r_start..tile_r_end {
                     for c in tile_c_start..tile_c_end {
                         let v = base[[r, c]];
                         if v.is_finite() {
-                            valid_count += 1.0;
+                            valid_count += 1;
                             match method {
                                 Resampling::Average | Resampling::Sum => {
-                                    sum_values += v;
+                                    sum_values += v as f64;
                                 }
                                 Resampling::Area => {
                                     if let Some(area_rows) = row_area_factor {
-                                        area_count += area_rows[r];
+                                        area_count += area_rows[r] as f64;
                                     }
                                 }
                                 Resampling::Count => {}
@@ -189,12 +192,12 @@ pub fn coarse_level(
                     }
                 }
 
-                if valid_count > 0.0 {
+                if valid_count > 0 {
                     row[local_c] = match method {
-                        Resampling::Average => sum_values / valid_count,
-                        Resampling::Count => valid_count,
-                        Resampling::Area => area_count,
-                        Resampling::Sum => sum_values,
+                        Resampling::Average => (sum_values / valid_count as f64) as f32,
+                        Resampling::Count => valid_count as f32,
+                        Resampling::Area => area_count as f32,
+                        Resampling::Sum => sum_values as f32,
                     };
                 }
             }
@@ -234,9 +237,9 @@ pub fn make_overview_3d(
 
 /// Level `f` (> 1) of `base`'s bands over the tile cells (r, c) for which `keep` holds, written
 /// to `out`, which holds the level grid's rows x columns x bands x `lanes` values (row-major), at
-/// lane `lane`. Sums run per band in f32 in row-major order of the base cells, as the crossing
-/// modes' parts sum their bands (`crossing::Base::add`); cells and bands without a value leave
-/// `out` unchanged (NaN when it is initialised so).
+/// lane `lane`. Values are counted and summed as in `coarse_level`, like the bands of the crossing
+/// modes' parts (`crossing::Base::add`); cells and bands without a value leave `out` unchanged (NaN
+/// when it is initialised so).
 #[allow(clippy::too_many_arguments)]
 pub fn coarse_bands_into(
     base: ArrayView3<f32>,
@@ -301,24 +304,24 @@ pub fn coarse_bands_into(
                 let tile_c_end = (c1 - tile_c0) as usize;
 
                 for band_idx in 0..n_bands {
-                    let mut valid_count = 0.0_f32;
-                    let mut sum_values = 0.0_f32;
+                    let mut valid_count = 0_usize;
+                    let mut sum_values = 0.0_f64;
 
                     for r in tile_r_start..tile_r_end {
                         for c in tile_c_start..tile_c_end {
                             let v = base[[r, c, band_idx]];
                             if v.is_finite() && keep(r, c) {
-                                valid_count += 1.0;
-                                sum_values += v;
+                                valid_count += 1;
+                                sum_values += v as f64;
                             }
                         }
                     }
 
-                    if valid_count > 0.0 {
+                    if valid_count > 0 {
                         row[(local_c * n_bands + band_idx) * lanes + lane] = if is_average {
-                            sum_values / valid_count
+                            (sum_values / valid_count as f64) as f32
                         } else {
-                            sum_values
+                            sum_values as f32
                         };
                     }
                 }

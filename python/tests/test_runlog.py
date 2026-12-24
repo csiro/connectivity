@@ -213,8 +213,9 @@ def restore(text):
     crossing = p.get("nodata_crossing", "none")
     if log["format"] >= 2:
         assert "nodata_crossing" in p
+    reach = {k: p[k] for k in ("outer_window", "radius_km", "lat_correction") if k in p}
     args = dict(lambdas=p["lambdas_km"], levels=[v for v in p["levels"] if v != 1], max_cost=p["max_cost"],
-                window_size=p["window_size"], outer_window=p["outer_window"], window_mode=p["window_mode"],
+                window_size=p["window_size"], **reach, window_mode=p["window_mode"],
                 option={v: k for k, v in _HABITAT_OUTPUTS.items()}[p["habitat_output"]],
                 nodata_crossing=None if crossing == "none" else crossing)
     if crossing != "none":
@@ -222,8 +223,8 @@ def restore(text):
     return args
 
 
-# A run restored from its log gives the same output bit for bit, also a legacy run, and a log of
-# format 1 without crossing settings restores the legacy handling, not the new default
+# A run restored from its log gives identical output, also a legacy run, and a log of format 1
+# without crossing settings restores the legacy handling, not the new default
 def test_restore(tmp_path):
     pytest.importorskip("tomllib")
     out = str(tmp_path / "run.tif")
@@ -236,6 +237,45 @@ def test_restore(tmp_path):
     old = read_log(tmp_path / "run.toml").replace("format = 2", "format = 1")
     old = "\n".join(line for line in lines(old) if not line.startswith(("nodata_crossing", "crossing_"))) + "\n"
     assert restore(old)["nodata_crossing"] is None
+
+
+# Runs with a radius or a corrected window are logged in format 3, which readers of format 2 refuse,
+# with the levels and settings they used; other runs stay in format 2
+def test_radius_log(tmp_path):
+    out = str(tmp_path / "radius.tif")
+    short = dict(window_size=3, n_threads=4)
+    crossing = ['nodata_crossing = "strict"', "crossing_width_km = 1", "crossing_cost = 4"]
+    for settings, expected in [
+        (dict(radius_km=20.5, lat_correction=True, levels="auto"),
+         ["levels = [1, 2, 4, 8]", "max_cost = 2", "window_size = 3", "radius_km = 20.5", "lat_correction = true"]),
+        (dict(lat_correction=True, levels=[2], outer_window=5),
+         ["levels = [1, 2]", "max_cost = 2", "window_size = 3", "outer_window = 5", "lat_correction = true"]),
+    ]:
+        for function, extra in ((cn.connectedness, {}), (cn.beri, dict(current_file=CURRENT))):
+            first = function(COND, filename=out, **settings, **extra, **short)
+            text = read_log(tmp_path / "radius.toml")
+            assert lines(text)[1] == "format = 3"
+            i = lines(text).index(expected[0])
+            assert lines(text)[i:i + 9] == [*expected, 'window_mode = "circular"', *crossing]
+        first = cn.connectedness(COND, filename=out, option=1, **settings, **short)
+        if pytest.importorskip("tomllib"):
+            again = cn.connectedness(COND, n_threads=4, **restore(read_log(tmp_path / "radius.toml")))
+            np.testing.assert_array_equal(np.asarray(again).view(np.uint32), np.asarray(first).view(np.uint32))
+    # Correction does nothing on projected rasters, so it is not logged there
+    projected = str(tmp_path / "projected.tif")
+    with rasterio.open(COND) as src:
+        profile, values = src.profile, src.read()
+    profile |= dict(crs="EPSG:3577", transform=rasterio.Affine(1000, 0, 1e6, 0, -1000, -4e6))
+    with rasterio.open(projected, "w", **profile) as dst:
+        dst.write(values)
+    cn.connectedness(projected, filename=out, lat_correction=True, **SHORT)
+    text = read_log(tmp_path / "radius.toml")
+    assert "lat_correction" not in text
+    check_toml(text)
+    cn.connectedness(projected, filename=out, lat_correction=True, radius_km=8, levels=[2], **short)
+    text = read_log(tmp_path / "radius.toml")
+    assert lines(text)[1] == "format = 3" and "radius_km = 8" in lines(text)
+    assert "lat_correction" not in text and "outer_window" not in text
 
 
 def test_turning_logs_off(tmp_path, monkeypatch):

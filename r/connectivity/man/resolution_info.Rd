@@ -8,7 +8,10 @@ resolution_info(
   file_path,
   levels = NULL,
   min_dimension = 16L,
-  outer_window = 5L
+  outer_window = 5L,
+  window_size = 5L,
+  radius_km = NULL,
+  lat_correction = FALSE
 )
 }
 \arguments{
@@ -17,17 +20,25 @@ rasters without values are supported; only grid metadata are used.}
 
 \item{levels}{Positive integer aggregation factors. \code{NULL} uses powers of two
 from 1 to 512. Candidates are sorted and deduplicated, without rounding or
-inserting intermediate levels. Indicator functions normalise levels separately.}
+inserting intermediate levels. Indicator functions normalise levels separately.
+\code{"auto"} lists the levels that they use for \code{radius_km}.}
 
 \item{min_dimension}{Integer small-grid threshold, clamped to at least 1.}
 
 \item{outer_window}{Integer search-window size, clamped to at least 1.}
+
+\item{window_size}{Positive odd window size of the finer levels, used with
+\code{radius_km} or \code{lat_correction} only.}
+
+\item{radius_km, lat_correction}{As in \code{\link[=connectedness]{connectedness()}}; see Details.}
 }
 \value{
 Invisibly, a data frame with \code{level}, \code{width}, \code{height}, \code{cells},
 \code{percent_base}, \code{x_resolution}, \code{y_resolution}, \code{reach}, \code{reach_km} and
 \code{note}. Resolutions and \code{reach} use native CRS units (also stored in the
-\code{unit} attribute). \code{reach_km} is \code{NA} when CRS units are unknown.
+\code{unit} attribute). \code{reach_km} is \code{NA} when CRS units are unknown. With
+\code{radius_km} or \code{lat_correction} it also has \code{start_ns_km}, \code{start_ew_km},
+\code{reach_ew_km} and \code{band_cells}, before \code{note}.
 }
 \description{
 A planning helper that reports raster metadata, candidate grid dimensions,
@@ -38,13 +49,27 @@ without reading raster values.
 Dimensions round up after division by each candidate level. Search
 reach is \code{outer_window * level * max(x_resolution, y_resolution)} using base
 resolutions. It is an approximate planning span, not a dispersal bandwidth.
-Geographic distances use 111.32 km per degree of latitude and its cosine
-adjustment at the raster's centre latitude for longitude. Projected units
-are converted using the CRS conversion factor. Small grids are labelled
-when either dimension is strictly below \code{min_dimension}.
+Geographic distances are those of the calculation, on a sphere of 6371 km
+radius, with the cosine adjustment for longitude at the raster's centre
+latitude. Projected units are converted using the CRS conversion factor.
+Small grids are labelled when either dimension is strictly below
+\code{min_dimension}.
+
+With \code{radius_km} or \code{lat_correction}, each level is shown as the coarsest
+of a run. Its band of the window starts where the finer levels end,
+\code{start_ns_km} north-south and \code{start_ew_km} east-west, and ends at
+\code{reach_km} and \code{reach_ew_km}. \code{band_cells} is about how many cells of the
+level that takes for each focal cell, with a circular window. East-west
+distances and cells are those at the raster's latitude nearest a pole, where
+windows are widest. They are \code{NA} for levels too coarse for a run over the
+whole raster with that radius, and \code{note} marks the coarsest level of
+\code{levels = "auto"}. Settings that such a run refuses are errors here too.
 }
 \examples{
 grid <- terra::rast(nrows = 65, ncols = 129, xmin = 0, xmax = 12900,
                     ymin = 0, ymax = 6500, crs = "EPSG:3857")
 plan <- resolution_info(grid, levels = c(1, 2, 4, 8), outer_window = 7)
+
+# The levels that levels = "auto" uses for a radius of 3 km
+plan <- resolution_info(grid, levels = "auto", radius_km = 3)
 }

@@ -1,0 +1,49 @@
+name: README engine versions
+
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ["Build and publish"]
+    types: [completed]
+  # CRAN publication is independent of the R tag and GitHub releases.
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Refresh engine versions from published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python_tag=$(curl -fsSL --retry 3 https://pypi.org/pypi/eco-connectivity/json | jq -er '"v" + .info.version')
+          r_tag=$(curl -fsSL --retry 3 https://cloud.r-project.org/src/contrib/PACKAGES.gz | gzip -dc |
+            awk '/^Package: / {found = ($2 == "connectivity")} found && /^Version: / {print "r-v" $2}')
+          studio_tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            grep -E '^studio-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          python3 .github/scripts/readme_engines.py "$python_tag" "$r_tag" "$studio_tag"
+          if ! git diff --quiet -- README.md; then
+            git diff -- README.md > readme-engines.patch
+          fi
+      - name: Provide a patch for review
+        if: hashFiles('readme-engines.patch') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: readme-engines
+          path: readme-engines.patch
+      - name: Flag stale engine versions
+        run: git diff --exit-code -- README.md

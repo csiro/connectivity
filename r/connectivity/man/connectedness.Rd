@@ -19,6 +19,8 @@ connectedness(
   levels = c(2, 4, 8, 16, 32),
   window_size = 5L,
   outer_window = 9L,
+  radius_km = NULL,
+  lat_correction = FALSE,
   window_mode = "circular",
   polygon_mask = NULL,
   closed_border = FALSE,
@@ -35,7 +37,7 @@ connectedness(
 \arguments{
 \item{condition_file}{Single-layer \code{terra::SpatRaster} or raster filename,
 or a multi-layer one with \code{band}. Habitat condition must be in \verb{[0, 1]}
-after scaling. Missing values are excluded. All raster inputs must share a
+after scaling; other values are an error. Missing values are excluded. All raster inputs must share a
 CRS, resolution and pixel grid; auxiliary rasters must cover the analysis
 window. They are not resampled.}
 
@@ -65,11 +67,11 @@ protected fraction at coarser levels. Ignored if \code{pa_file} is \code{NULL}.}
 condition, and 3 (default) takes the square root of that product.}
 
 \item{resistance_file}{Optional single-layer resistance raster or filename.
-After scaling, \code{1 - resistance} is
-clipped to \verb{[0, 1]} for path traversal, so resistance of 1 or more,
-including \code{Inf}, gives the highest path cost. Missing resistance at valid
-condition cells falls back to condition and raises a warning. Resistance
-does not alter habitat values or the domain.}
+After scaling, 0 costs as much as intact land. Both 1 and positive
+infinity allow passage at \code{max_cost}. Finite values above 1 are capped
+with a warning. Negative values raise an error. On valid habitat,
+missing resistance (including declared NoData) uses condition with
+a warning. Resistance affects movement costs only.}
 
 \item{resistance_scale}{Optional divisor applied only to resistance values.}
 
@@ -81,11 +83,40 @@ averaged across bandwidths.}
 \item{levels}{Aggregation levels. Positive integers are rounded to the
 nearest power of two, with ties rounded down; level 1 is included. The
 result must be a continuous power-of-two sequence. Aggregated grids are
-computed from the base-resolution values.}
+computed from the base-resolution values. \code{"auto"} needs \code{radius_km}: it
+uses levels 1, 2, 4, ... up to the first whose window of \code{window_size}
+reaches the radius, or spans the raster. It depends on the raster, not on
+\code{polygon_mask}: on geographic grids it takes the raster's widest cells,
+those nearest the equator. No other setting adds levels. The levels decide
+how distant land is aggregated, so scores can step where a larger radius
+adds one; to compare radii, give the same levels to each run.}
 
 \item{window_size}{Positive odd window size for non-coarsest levels.}
 
-\item{outer_window}{Positive odd coarsest window size, at least \code{window_size}.}
+\item{outer_window}{Positive odd coarsest window size, at least \code{window_size}.
+Ignored when \code{radius_km} is given.}
+
+\item{radius_km}{Optional search radius in kilometres, used instead of
+\code{outer_window}: the straight-line radius of a circular window, or half the
+side of a square one. The coarsest level covers the distances from the
+window of the level before it, \code{max(levels) / 2 * window_size} cells, to
+the radius, and must have some to cover; cells cut by the radius count with
+the fraction inside it. With few levels a large radius needs many cells: it
+is slow, and a message says when it also needs much memory. Geographic
+rasters also need \code{lat_correction = TRUE}.}
+
+\item{lat_correction}{If \code{TRUE}, on geographic rasters, whose cells narrow
+towards the poles, widen the coarsest level's window east-west to reach as
+many kilometres as north-south, with \code{outer_window} or \code{radius_km}. Without
+it the east-west reach shrinks with the cosine of the latitude, to half at
+60 degrees. Finer levels keep their windows, so at higher latitudes coarser
+cells start at shorter distances east-west. The width follows the focal
+cell's latitude for the whole window, whose reach therefore differs with
+direction: a radius of 300 km reaches 295 to 305 km at 60 degrees, 290 to
+310 at 75 and 266 to 328 at 85. Focal cells beyond 85 degrees raise an
+error; the limit bounds the window's width and is not one of accuracy, so
+use a raster in a suitable projection, such as a polar one, for long
+distances at high latitudes. Ignored on projected rasters, with a message.}
 
 \item{window_mode}{Either \code{"circular"} (default) or \code{"square"}.}
 
@@ -116,7 +147,7 @@ within one landmass coarse levels still link land across wider water
 NoData, but coarser levels link land on both sides of gaps narrower than
 about twice their cell size, at no cost, and only from some cells: a
 compact island near other land can have a linked part and a sealed
-part. Pass \code{nodata_crossing = NULL} to reproduce results of 0.1.0.
+part. Results then differ from 0.1.0 only by its rounding (see Details).
 }
 
 Without NoData every setting gives the same results. \code{"strict"} with
@@ -126,11 +157,16 @@ never link land across NoData.}
 \item{crossing_width}{Widest NoData gap crossed, in kilometres (finite,
 at least 0; default 1). A hard limit: wider gaps are never crossed,
 whatever their cost. Set it to 0 when NoData marks areas that should not
-be traversed. A gap's width is measured once at base resolution, as the
-widest disc that fits between the land cells; on geographic grids cells
-are narrower towards the poles. This also makes NoData in concave corners
-of a coastline crossable, within about a fifth of the width of the corner.
-With an open-border \code{polygon_mask}, the read window grows by this width.
+be traversed. A gap is the straight distance between two shores, from cell
+edge to cell edge at base resolution, and may pass the limit by a millionth
+of it, for rounding. Land on both sides of a gap within the limit is
+linked, also through islands in between: the limit is on each gap, not on
+all the water a path crosses. Geographic rasters use the cell width at the
+latitude of the gap, which agrees with distances on the sphere within 0.1\%
+up to 70 degrees with cells of 1/120 degree or smaller. Nearer the poles or
+with coarser cells, use a projected raster if gaps close to the limit
+matter. With an open-border \code{polygon_mask}, the read window grows by this
+width.
 Ignored when \code{nodata_crossing} is \code{NULL}, with a message when changed.}
 
 \item{crossing_cost}{Movement cost of crossed NoData per unit distance,
@@ -227,13 +263,19 @@ cases are judged from whether the extent fits longitude/latitude bounds.
 Each call reads the complete analysis window into memory. For large areas,
 call the function for each tile from \code{\link[=make_tiles]{make_tiles()}} with open borders and
 merge the results with \code{\link[terra:merge]{terra::merge()}}. The read window is padded by
-\code{(outer_window + 3) * max(levels)} pixels, plus \code{crossing_width} with a
+\code{(outer_window + 3) * max(levels)} pixels, or the reach of \code{radius_km} or
+\code{lat_correction} in place of \code{outer_window}, plus \code{crossing_width} with a
 NoData crossing mode, and aligned to the full raster's coarsest
 aggregation grid, so merged tiles equal a whole-raster result.
 
 After version 0.1.0 the default NoData handling changed from the legacy
 one to \code{nodata_crossing = "strict"}, so results change wherever NoData
-lies near land. Pass \code{nodata_crossing = NULL} to reproduce results of 0.1.0.
+lies near land. Pass \code{nodata_crossing = NULL} for the handling of 0.1.0.
+
+Paths and sums are calculated in double precision since version 0.3.0.
+Earlier versions rounded each step of a path to 10 m, so their results
+differ slightly from these with any settings, and more on cells of tens of
+metres.
 }
 \examples{
 condition_file <- system.file("extdata", "site_condition.tif", package = "connectivity")

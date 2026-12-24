@@ -1,7 +1,70 @@
 # Unreleased
 
+## New features
+
+- `radius_km` in `connectedness()` and `beri()` sets the search radius in kilometres, instead of
+  `outer_window`. Any radius can be used that reaches beyond the window of the level before the
+  coarsest; cells cut by it count with the fraction inside it.
+- `lat_correction=True` widens the outermost window east-west on geographic rasters, whose cells
+  narrow towards the poles, to reach as far in kilometres as north-south. It works with
+  `outer_window` and `radius_km`, which requires it on geographic rasters. Finer levels keep their
+  windows. Focal cells beyond 85 degrees latitude raise an error.
+- `levels="auto"` chooses the levels for `radius_km`: 1, 2, 4, ... up to the first whose window of
+  `window_size` reaches it or spans the raster. Every tile of a raster uses the same levels.
+- `resolution_info()` takes `radius_km`, `lat_correction` and `window_size`, and then shows the
+  distances each level would cover as the coarsest and about how many cells that takes.
+- `connectedness()` and `beri()` now share graphs across 8 × 8 blocks and run up to eight searches
+  together, preserving scores and path overflow checks. Each worker caches at most 1 MiB of
+  intact denominators.
+- Memory notices now cover fixed windows as well as radii and latitude correction. They show the
+  ordinary graph estimate per thread and flag possible high use on fragmented land in strict mode.
+- Runs with a radius or a corrected window are logged in format 3, with the levels used. Studio 0.2
+  refuses such logs instead of restoring another window. Other runs keep format 2.
+
+The default settings are unchanged, and runs without the new settings do not depend on them. Results
+of all runs change slightly through the numerical corrections below.
+
+## Numerical corrections
+
+These change results slightly with any settings, and are separate from the NoData correction under
+*Bug fixes* and from the new settings.
+
+- Path lengths are added up in double precision. Before, every step of a path was rounded to 10 m
+  before the shortest path was chosen, and the intact landscape's path lengths kept that rounding,
+  so scores were biased, the more the smaller the cells.
+- Sums over the cells of a window, and over the base cells of a coarser one, are also double
+  precision. Coarse cells of more than 16.7 million base cells (levels of 8192 and above) lost
+  cells from their means before.
+- Land in perfect condition with no resistance now scores exactly 1. It could score more or less
+  than 1 before, by up to 0.009 with 90 m cells and 0.058 with 25 m cells on a test landscape.
+- A dispersal distance (`lambdas`) many times shorter than a cell no longer gives 0 where the exact
+  score is above it.
+- Whether a gap is within `crossing_width` no longer depends on how the raster is tiled when its
+  width equals the limit within rounding: the limit is met up to a millionth of the width.
+
+| Plain connectedness | Mean, before | Mean, now | Largest change in a cell |
+|---|---|---|---|
+| Bundled Tasmania raster, default settings | 0.36720 | 0.36704 | 0.0013 |
+| The same values on 90 m cells, `lambdas=[0.2, 2, 20]`, no crossing | 0.35878 | 0.35827 | 0.0040 |
+| The same values on 25 m cells, `lambdas=[0.2, 2, 20]`, no crossing | 0.41183 | 0.40000 | 0.025 |
+
+On the bundled raster PARC changes by at most 0.0022 and BERI by at most 0.0002. Results of earlier
+versions cannot be reproduced exactly by this one: `nodata_crossing=None` gives the NoData handling
+of 2.x, with these corrections.
+
+## Input checks
+
+- Condition and protected-area values outside [0, 1], once divided by `scale`, raise an error.
+  Before they were used as they were, which gave scores without meaning. Rounding of up to a
+  millionth beyond the range is accepted.
+- Negative resistance raises an error. Finite resistance above 1 is capped with a warning.
+  Positive infinity costs as much as 1 unless declared NoData.
+- Negative and non-finite scaling factors raise an error. `None`, 0 and 1 still skip scaling.
+- `lat_correction` must be True or False.
+
 ## Bug fixes
 
+- Whole-raster runs now mask untagged NaNs in condition just as polygon and tiled runs do.
 - Under a NoData crossing mode, the intact landscape that `connectedness()` and
   `beri()` measure against now crosses NoData at `crossing_cost`, as the
   condition-adjusted landscape does, instead of at no extra cost. Lakes and
@@ -11,9 +74,30 @@
   intact land while wider gaps did not, which depressed scores in lake-rich and
   coastal areas. Water still shapes movement: habitat across it counts for less,
   and under degradation or climate change it still affects scores. Results
-  change wherever permitted crossings are reached; results with
+  change wherever permitted crossings are reached; it does not affect results with
   `nodata_crossing=None`, `crossing_width=0`, or without NoData within the
-  crossing width of land are unchanged.
+  crossing width of land.
+- Gaps are now measured from shore to shore. Before, the width was tested as the size of the water
+  around each NoData cell, which could leave land within `crossing_width` unlinked, as between small
+  islands or beside headlands, and a wider setting could part land that a narrower one linked. Now
+  land across a gap within `crossing_width` is always linked, also through islands in between, and a
+  wider setting only adds links. Most corners and small bays of a coast are no longer crossable, so
+  they add much less to the cost of paths along the shore, while rivers and channels up to the
+  width can still be crossed throughout. Where a coarse step passed diagonally over water between
+  two pieces of land, it now pays `crossing_cost` too. Results change near coasts, lakes and islands with `crossing_width` above 0; `nodata_crossing=None`
+  and `crossing_width=0` are unaffected.
+
+  | Bundled Tasmania raster, `crossing_width` of 1 km | Mean, before | Mean, now | Largest change in a cell |
+  |---|---|---|---|
+  | Plain connectedness | 0.36704 | 0.36560 | 0.028 |
+  | BERI, two future climates | 0.40923 | 0.40869 | 0.033 |
+  | PARC, `pa_to_pa=True` | 0.57135 | 0.57028 | 0.041 |
+
+  Land that is newly linked can change much more.
+- PARC with `polygon_mask` calculates only the cells the polygon touches. It
+  also calculated the protected cells read around them, which were not returned.
+- `resolution_info()` converts degrees to kilometres as the calculation does, on
+  a sphere of 6371 km radius, which shortens its distances by 0.1%.
 
 # Version 3.0.0
 
@@ -136,9 +220,9 @@ For upgrade instructions, see [Migrating from 2.x to 3.0](README.md#migrating-fr
 # Version 2.4.0
 ## Changed
 - Rebuilt per-cell graphs with flat node arrays and directly constructed compressed sparse row (CSR) edges, retaining integer Dijkstra. Per-thread buffers eliminate per-cell allocations. Together with the caching and BERI improvements below, these changes are about 4x faster for connectedness and PARC and 3x faster for BERI than v2.3 on the bundled example (8 threads); speedups against v2.2 are about twice as large. CPU/Rayon remains the only execution path.
-- Cached window area fractions and outer-edge flags in per-call templates; cells clipped by tile boundaries are still computed directly. Edge distances use per-call tables wherever values provably match the per-edge calculation bit for bit, with direct calculation retained for other edges, including skewed or inconsistent level transforms and distances near an f32 rounding boundary. Distances and integer costs are unchanged.
+- Cached window area fractions and outer-edge flags in per-call templates; cells clipped by tile boundaries are still computed directly. Edge distances use per-call tables wherever values are provably identical to those of the per-edge calculation, with direct calculation retained for other edges, including skewed or inconsistent level transforms and distances near an f32 rounding boundary. Distances and integer costs are unchanged.
 - Batched BERI similarity calculations across all scenarios of each cell, preserving similarity values.
-- Fixed each node's outgoing edge order: same-level queen neighbours in the existing order, then fringe links in `get_edge_neighbours` order. Shortest-path costs are unchanged, but integer-cost ties can select different parents and adjusted path sums, and indicator accumulation follows a different destination order. On the bundled example 2-16% of cells change, by up to about 1e-4 (2.4e-4 relative); grids where most edges round to zero integer cost can change more. Repeated runs and different thread counts remain bit-identical on the same build and platform.
+- Fixed each node's outgoing edge order: same-level queen neighbours in the existing order, then fringe links in `get_edge_neighbours` order. Shortest-path costs are unchanged, but integer-cost ties can select different parents and adjusted path sums, and indicator accumulation follows a different destination order. On the bundled example 2-16% of cells change, by up to about 1e-4 (2.4e-4 relative); grids where most edges round to zero integer cost can change more. Repeated runs and different thread counts remain identical on the same build and platform.
 - Improved Rust `connectivity()` validation: missing transforms are checked before processing, and skipped powers of two produce a clear panic message instead of an index error. Both previously surfaced when a focal cell first reached the affected level. Python `connectedness()` and `beri()` already validate both.
 - Moved the Rust numerical engine (overviews, window templates, graph building, routing, indicator metrics and pixel coverage) into a separate crate, `connectivity-core` 0.1.0 in `crates/connectivity-core`, with a documented array-based Rust API and no Python, GDAL or file I/O dependencies. The `rust_conn` extension is now a thin PyO3 wrapper around it: Python function signatures, outputs, exceptions and threading are unchanged. The core is versioned and tagged separately (`connectivity-core-vX.Y.Z`); only `vX.Y.Z` tags publish the Python package to PyPI.
 

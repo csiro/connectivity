@@ -1,5 +1,68 @@
 # connectivity (development version)
 
+## New features
+
+* `radius_km` in `connectedness()` and `beri()` sets the search radius in
+  kilometres, instead of `outer_window`. Any radius can be used that reaches
+  beyond the window of the level before the coarsest; cells cut by it count with
+  the fraction inside it.
+* `lat_correction = TRUE` widens the outermost window east-west on geographic
+  rasters, whose cells narrow towards the poles, to reach as far in kilometres
+  as north-south. It works with `outer_window` and `radius_km`, which requires
+  it on geographic rasters. Finer levels keep their windows. Focal cells beyond
+  85 degrees latitude raise an error.
+* `levels = "auto"` chooses the levels for `radius_km`: 1, 2, 4, ... up to the
+  first whose window of `window_size` reaches it or spans the raster. Every tile
+  of a raster uses the same levels.
+* `resolution_info()` takes `radius_km`, `lat_correction` and `window_size`, and
+  then shows the distances each level would cover as the coarsest and about how
+  many cells that takes.
+* A run with a radius or a corrected window that needs more than about 8 GB of
+  memory says so.
+* Runs with a radius or a corrected window are logged in format 3, with the
+  levels used. Studio 0.2 refuses such logs instead of restoring another window.
+  Other runs keep format 2.
+
+The default settings are unchanged, and runs without the new settings do not
+depend on them. Results of all runs change slightly through the numerical
+corrections below.
+
+## Numerical corrections
+
+These change results slightly with any settings, and are separate from the
+NoData correction under *Bug fixes* and from the new settings.
+
+* Path lengths are added up in double precision. Before, every step of a path was
+  rounded to 10 m before the shortest path was chosen, and the intact landscape's
+  path lengths kept that rounding, so scores were biased, the more the smaller
+  the cells.
+* Sums over the cells of a window, and over the base cells of a coarser one, are
+  also double precision. Coarse cells of more than 16.7 million base cells
+  (levels of 8192 and above) lost cells from their means before.
+* Land in perfect condition with no resistance now scores exactly 1. It could
+  score more or less than 1 before, by up to 0.009 with 90 m cells and 0.058 with
+  25 m cells on a test landscape.
+* A dispersal distance (`lambdas`) many times shorter than a cell no longer gives
+  0 where the exact score is above it.
+* Whether a gap is within `crossing_width` no longer depends on how the raster is
+  tiled when its width equals the limit within rounding: the limit is met up to a
+  millionth of the width.
+
+On the bundled Tasmania raster with default settings, the mean of plain
+connectedness changes from 0.36720 to 0.36704 and single cells by at most 0.0013;
+PARC changes by at most 0.0022 and BERI by at most 0.0002. Smaller cells change
+more: with the same values on 25 m cells and `lambdas = c(0.2, 2, 20)`, the mean
+changes from 0.41183 to 0.40000. Results of earlier versions cannot be
+reproduced exactly by this one: `nodata_crossing = NULL` gives the NoData
+handling of 0.1.0, with these corrections.
+
+## Input checks
+
+* Condition and protected-area values up to a millionth outside `[0, 1]`, once
+  scaled, are taken as rounding instead of raising an error, as in Python.
+* Negative resistance raises an error. Finite resistance above 1 is capped with
+  a warning. Positive infinity costs as much as 1 unless declared NoData.
+
 ## Bug fixes
 
 * Under a NoData crossing mode, the intact landscape that `connectedness()` and
@@ -11,9 +74,28 @@
   intact land while wider gaps did not, which depressed scores in lake-rich and
   coastal areas. Water still shapes movement: habitat across it counts for
   less, and under degradation or climate change it still affects scores.
-  Results change wherever permitted crossings are reached; results with
-  `nodata_crossing = NULL`, `crossing_width = 0`, or without NoData within the
-  crossing width of land are unchanged.
+  Results change wherever permitted crossings are reached; it does not affect
+  results with `nodata_crossing = NULL`, `crossing_width = 0`, or without NoData
+  within the crossing width of land.
+* Gaps are now measured from shore to shore. Before, the width was tested as the
+  size of the water around each NoData cell, which could leave land within
+  `crossing_width` unlinked, as between small islands or beside headlands, and a
+  wider setting could part land that a narrower one linked. Now land across a gap
+  within `crossing_width` is always linked, also through islands in between, and a
+  wider setting only adds links. Most corners and small bays of a coast are no
+  longer crossable, so they add much less to the cost of paths along the shore, while
+  rivers and channels up to the width can still be crossed throughout. Where a coarse
+  step passed diagonally over water between two pieces of land, it now pays
+  `crossing_cost` too. Results change
+  near coasts, lakes and islands with `crossing_width` above 0;
+  `nodata_crossing = NULL` and `crossing_width = 0` are unaffected. On the bundled
+  Tasmania raster with a width of 1 km, the mean of plain connectedness changes from
+  0.36704 to 0.36560 and single cells by at most 0.028; land that is newly linked can
+  change much more.
+* PARC with `polygon_mask` calculates only the cells the polygon touches. It also
+  calculated the protected cells read around them, which were not returned.
+* `resolution_info()` converts degrees to kilometres as the calculation does, on
+  a sphere of 6371 km radius, which shortens its distances by 0.1%.
 
 # connectivity 0.2.0
 

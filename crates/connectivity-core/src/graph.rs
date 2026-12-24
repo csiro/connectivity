@@ -19,7 +19,7 @@ pub struct Nodes {
     pub frac: Vec<f32>,        // area fraction of the cell inside the window
     pub cond: Vec<f32>,        // condition
     pub trav: Vec<f32>,        // traversal value (condition when no traversal raster)
-    pub weight: Vec<f32>,      // path weight w = (1 - max_cost) * trav + max_cost, or crossing::mixed_weight
+    pub weight: Vec<f32>,      // path weight: crossing::land_weight, or crossing::mixed_weight
     pub reference: Vec<f32>,   // intact reference path weight: 1, or crossing::reference_weight
     pub count: Vec<f32>,       // cell count or area weight times the fraction
     pub pa: Vec<f32>,          // protected fraction (1.0 when pa_to_pa is off)
@@ -77,63 +77,30 @@ impl Nodes {
     }
 }
 
-/// A directed edge with both integer costs, the adjusted distance summed along paths and the
-/// distance it came from.
+/// A directed edge with the adjusted and intact lengths of one step, in kilometres.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Edge {
     pub to: u32,
-    pub adj_cost: u32, // (adj * 100).round()
-    pub ref_cost: u32, // intact reference cost: (r * dist * 100).round(), geo_cost(dist) when r = 1
-    pub adj: f32,      // w * dist, with w of the target node
-    pub dist: f32,     // distance in kilometres
+    pub adj: f32, // path weight of the target node times the distance
+    pub geo: f32, // its intact reference weight times the distance: the distance itself on land
 }
 
 impl Edge {
-    /// An edge into a node of path weight `w` whose intact reference weight is 1.
-    #[cfg(test)]
+    /// An edge of `dist` kilometres into a node of path weight `w` and intact reference weight `r`
+    /// (`Nodes::weight`, `Nodes::reference`). Where `w >= r`, `adj >= geo`; where they are equal, so
+    /// are the lengths.
     #[inline]
-    pub fn new(to: u32, w: f32, dist: f32) -> Self {
-        Self::with_geo(to, w, dist, geo_cost(dist))
-    }
-
-    /// `new` with `geo_cost(dist)` already known, as for every edge of a distance table slot.
-    #[inline]
-    pub fn with_geo(to: u32, w: f32, dist: f32, geo_cost: u32) -> Self {
-        debug_assert_eq!(geo_cost, self::geo_cost(dist));
-        let adj = w * dist;
-        Self {
-            to,
-            // Integer costs exactly as the legacy adjacency: 2-digit precision, saturating casts
-            adj_cost: (adj * 100.0).round() as u32,
-            ref_cost: geo_cost,
-            adj,
-            dist,
-        }
-    }
-
-    /// `with_geo` into a node of intact reference weight `r` (`Nodes::reference`): crossable
-    /// NoData costs as much in the reference path as in the adjusted one. A weight of exactly 1
-    /// keeps `geo_cost`, so edges into land are as without a crossing mode, bit for bit.
-    #[inline]
-    pub fn with_ref(to: u32, w: f32, r: f32, dist: f32, geo_cost: u32) -> Self {
-        let mut edge = Self::with_geo(to, w, dist, geo_cost);
-        if r != 1.0 {
-            edge.ref_cost = ((r * dist) * 100.0).round() as u32;
-        }
-        edge
+    pub fn new(to: u32, w: f32, r: f32, dist: f32) -> Self {
+        Self { to, adj: w * dist, geo: r * dist }
     }
 }
 
-/// Integer intact cost of a distance in kilometres: 2-digit precision, saturating cast.
-#[inline]
-pub fn geo_cost(dist: f32) -> u32 {
-    (dist * 100.0).round() as u32
-}
-
-/// Outgoing edges in compressed sparse row form: node u owns edges[offsets[u]..offsets[u + 1]].
+/// Outgoing edges in compressed sparse row form: node u owns edges[offsets[u]..offsets[u + 1]], of
+/// which those from links[u] on lead to the next level.
 #[derive(Default)]
 pub struct Csr {
     pub offsets: Vec<u32>,
+    pub links: Vec<u32>,
     pub edges: Vec<Edge>,
 }
 
@@ -141,7 +108,14 @@ impl Csr {
     pub fn clear(&mut self) {
         self.offsets.clear();
         self.offsets.push(0);
+        self.links.clear();
         self.edges.clear();
+    }
+
+    /// The current node's edges from here on are links to the next level.
+    #[inline]
+    pub fn turn(&mut self) {
+        self.links.push(self.edges.len() as u32);
     }
 
     /// Close the current node's edge list.
@@ -151,14 +125,16 @@ impl Csr {
     }
 
     pub fn bytes(&self) -> usize {
-        self.offsets.capacity() * 4 + self.edges.capacity() * std::mem::size_of::<Edge>()
+        (self.offsets.capacity() + self.links.capacity()) * 4 + self.edges.capacity() * std::mem::size_of::<Edge>()
     }
 }
 
 /// Get possible higher-level cells for a current-level edge cell.
 ///
 /// Fractional annulus windows can overlap the higher-level cell containing the
-/// current edge cell at the rim, so include it alongside adjacent cells.
+/// current edge cell at the rim, so include it alongside adjacent cells. The reference for
+/// `template::links`.
+#[cfg(test)]
 pub fn get_edge_neighbours(
     i: i32,
     j: i32,
