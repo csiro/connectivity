@@ -15,6 +15,7 @@ from .rastio import (
     _match_crs,
     _memory_notice,
     _outer_reach,
+    _routed_reach,
     _read_window,
     read_raster,
     write_raster,
@@ -46,7 +47,10 @@ _CROSSING_DOC = """nodata_crossing : {"strict", "landmass", None}, optional
     carries movement only, with no habitat area, protected area or climate. Wider gaps are
     not crossed.
     - "strict" (default): no wider gap is crossed anywhere, at any level, including rivers
-      and inlets inside one landmass; routes around them within the search window are kept.
+      and inlets inside one landmass; routes around them are kept, up to 1.5 times as far out
+      as the search window. Only land inside the window counts, and land that can be reached
+      only by leaving it counts less the farther out its routes must go, from full weight at
+      the window's edge to none at 1.5 times its reach.
     - "landmass": separate landmasses are linked only across such gaps; within one
       landmass coarse levels still link land across wider water (an inlet, or a river
       whose banks join), as with None.
@@ -238,9 +242,9 @@ def connectedness(
     closed_border : bool
         Specifies how polygon boundaries are handled when `polygon_mask`
         is provided. If True, only cells inside the polygon are included.
-        If False (default), the landscape outside the polygon, within the search reach, is
-        read and used for routing and windows, so the touched cells get the values a
-        whole-raster run gives them.
+        If False (default), the landscape outside the polygon, within the search reach (1.5
+        times as far with "strict" crossing, for its routes), is read and used for routing and
+        windows, so the touched cells get the values a whole-raster run gives them.
     {crossing}
     n_threads : int, optional
         Worker threads, default None (all available cores). Each thread needs its own
@@ -326,7 +330,9 @@ def connectedness(
         window_mode, is_geo, metres,
     )
 
-    # For closed border there'll be no padding; NoData crossing reads its gap width further
+    # For closed border there'll be no padding. NoData crossing reads its gap width further, and strict
+    # crossing the routes beyond the window
+    reach = _routed_reach(reach, nodata_crossing)
     pad_size = 0 if closed_border else reach
     if pad_size and nodata_crossing is not None:
         gap = _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
@@ -571,9 +577,9 @@ def beri(
     closed_border : bool
         Specifies how polygon boundaries are handled when `polygon_mask`
         is provided. If True, only cells inside the polygon are included.
-        If False (default), the landscape outside the polygon, within the search reach, is
-        read and used for routing and windows, so the touched cells get the values a
-        whole-raster run gives them.
+        If False (default), the landscape outside the polygon, within the search reach (1.5
+        times as far with "strict" crossing, for its routes), is read and used for routing and
+        windows, so the touched cells get the values a whole-raster run gives them.
     {crossing}
     n_threads : int, optional
         Worker threads, default None (all available cores). Each thread needs its own
@@ -653,7 +659,9 @@ def beri(
         window_mode, is_geo, metres,
     )
 
-    # For closed border there'll be no padding; NoData crossing reads its gap width further
+    # For closed border there'll be no padding. NoData crossing reads its gap width further, and strict
+    # crossing the routes beyond the window
+    reach = _routed_reach(reach, nodata_crossing)
     pad_size = 0 if closed_border else reach
     if pad_size and nodata_crossing is not None:
         gap = _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))

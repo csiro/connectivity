@@ -1634,19 +1634,25 @@ fn inlet_small(width: usize) -> (Array2<f32>, Array2<f32>) {
     (both, west)
 }
 
-// West-bank cells beyond the window's reach of the inlet's head: mode 2 never crosses a 6-cell
+// West-bank cells beyond the reach of routes round the inlet's head: mode 2 never crosses a 6-cell
 // inlet unless W permits it; mode 1 (and today's engine) cross it inside the landmass
 #[test]
 fn check_inlet() {
     let (both, west) = inlet_small(6);
     let mut focal = Array2::from_elem(both.dim(), false);
-    fill(&mut focal, 110..190, 50..51, true); // 90 to 170 cells below the head
+    fill(&mut focal, 100..110, 50..51, true); // 80 to 90 cells below the head: beyond the window alone
+    let round = |mode| changed(&small(&both, &focal, mode), &small(&west, &focal, mode), &focal).0;
+    for mode in [Mode::Strict(0.0), Mode::Strict(4.0), Mode::Relaxed(0.0)] {
+        assert_eq!(round(mode), 10, "{}", mode.name());
+    }
+    focal.fill(false);
+    fill(&mut focal, 140..190, 50..51, true); // 120 to 170
     let differs = |mode| changed(&small(&both, &focal, mode), &small(&west, &focal, mode), &focal).0;
     for mode in [Mode::Strict(0.0), Mode::Strict(4.0), Mode::Relaxed(0.0)] {
         assert_eq!(differs(mode), 0, "{}", mode.name());
     }
     for mode in [Mode::Current, Mode::Width(0.0), Mode::Strict(8.0)] {
-        assert_eq!(differs(mode), 80, "{}", mode.name());
+        assert_eq!(differs(mode), 50, "{}", mode.name());
     }
 }
 

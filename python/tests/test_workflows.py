@@ -626,10 +626,10 @@ def test_signatures():
 
 
 # As FROZEN, with the default strict crossing at 1 km, whose intact reference path pays the
-# crossing cost, and gaps measured from shore to shore
+# crossing cost, gaps measured from shore to shore, and routes beyond the window
 FROZEN_STRICT = {
-    "connectedness": 0.36559692953209955,
-    "beri": 0.40939891324889055,
+    "connectedness": 0.36559553485873286,
+    "beri": 0.40939302785249476,
 }
 
 
@@ -953,6 +953,44 @@ def test_latitude_limit(tmp_path):
             cn.connectedness(cond, pa_file=everywhere, polygon_mask=beyond, **extra, **settings)
 
 
+# Strict crossing routes 1.5 times as far out as the window, and a polygon reads that much around it: its
+# cells have the whole raster's values also where their only crossing lies beyond the window. The other
+# modes read as much as the window needs
+def test_routes_beyond_window(tmp_path, monkeypatch):
+    assert rust_conn.ROUTING_REACH == 1.5
+    assert [rastio._routed_reach((9, 11), mode) for mode in ("strict", "landmass", None)] == [(14, 17), (9, 11), (9, 11)]
+    # Two shores of 1 km cells, 10 cells of water apart, joined at columns 200 to 202 alone
+    values = np.full((300, 520), 0.5)
+    values[:140] = 1.0
+    values[140:150] = np.where(np.isin(np.arange(520), (200, 201, 202)), 0.5, np.nan)
+    path = tmp_path / "strait.tif"
+    with rasterio.open(path, "w", driver="GTiff", width=520, height=300, count=1, dtype="float32", nodata=np.nan,
+                       crs="EPSG:3577", transform=Affine(1000, 0, 0, 0, -1000, 0)) as dst:
+        dst.write(values.astype(np.float32), 1)
+    path, tile = str(path), cell_box(path, 150, 158, 288, 296)  # 86 to 94 cells from the crossing, windows of 72
+    read, engine = [], cn.core.connectivity
+    monkeypatch.setattr(cn.core, "connectivity", lambda **k: read.append(k["condition"].shape) or engine(**k))
+    settings = dict(option=1, levels=[2, 4, 8], n_threads=THREADS)
+    whole = cn.connectedness(path, **settings)
+    same_tile(cn.connectedness(path, polygon_mask=tile, **settings), whole, path, tile)
+    cn.connectedness(path, polygon_mask=tile, nodata_crossing="landmass", **settings)
+    (_, strict), (_, landmass) = read[1:]
+    assert landmass < strict < 520 and strict - landmass == 2 * 5 * 8
+    # The far shore adds to those cells' scores
+    severed = write_cut(tmp_path / "severed.tif", path)
+    assert (whole[150:158, 288:296] > cn.connectedness(severed, **settings)[150:158, 288:296] + 0.01).all()
+
+
+def write_cut(path, source, rows=slice(0, 150)):
+    """A copy of raster `source` with NoData in `rows`."""
+    with rasterio.open(source) as src:
+        values, profile = src.read(), src.profile
+    values[:, rows] = np.nan
+    with rasterio.open(path, "w", **profile) as dst:
+        dst.write(values)
+    return str(path)
+
+
 # PARC of a polygon is the whole raster's within it, with destinations in protected areas beyond it
 @pytest.mark.parametrize("settings", [SHORT, SHORT | LEGACY, SHORT | dict(lat_correction=True, radius_km=12)])
 def test_parc_polygon(settings):
@@ -1161,7 +1199,7 @@ def test_memory_wide_and_fragmented(tmp_path, capsys):
     assert cells == pieces == (2 * 301 + 1 + 7) ** 2
     rastio._memory_notice(path, None, [1], (301, 301), (0, 0), 5, 40, "strict")
     notice = capsys.readouterr().out
-    assert "193 MB per thread" in notice and "fragmented" not in notice
+    assert "253 MB per thread" in notice and "fragmented" not in notice
 
     levels = [1, 2, 4, 8, 16, 32, 64, 128]
     args = (path, None, levels, (9, 9), (0, 0), 5, 12)

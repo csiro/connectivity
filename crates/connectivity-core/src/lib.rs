@@ -53,7 +53,7 @@
 //! habitat area. [`Config::crossing`] sets how the graph treats them:
 //! - [`CrossingMode::Strict`], the default (`Config::default()` sets a width of 0.5 km and a cost
 //!   of 4): no gap wider than [`Crossing::width`] is crossed anywhere, including rivers and inlets
-//!   inside one landmass; routes around a barrier within the window are kept.
+//!   inside one landmass; routes around a barrier are kept, also where they leave the window.
 //! - [`CrossingMode::Landmass`]: separate landmasses are linked only across gaps at most
 //!   [`Crossing::width`] kilometres wide; within one landmass the graph is as with `None`.
 //! - `None`, the legacy handling (the only one before 0.3.0): NoData is left out at level 1, but an
@@ -61,6 +61,15 @@
 //!   position alone, so coarse levels link land on both sides of a gap narrower than about twice
 //!   their size, at no cost. Whether a focal cell uses such a link depends on its window, so a
 //!   compact island near other land can have a linked part and a sealed part.
+//!
+//! **Routes beyond the window.** Under strict crossing, a second search follows where a window misses
+//! land that touching traversable cells link to its focal cell. Its routes may use cells of the coarsest
+//! level up to [`ROUTING_REACH`] times the window's reach, and step back to finer levels. Only land inside
+//! the window counts, and land found this way counts less the farther out its routes must go, in the
+//! numerator and denominator alike: from full weight at the window's edge to none at the end of that
+//! reach. Without it, all the land behind a narrow crossing would drop out at once where the crossing
+//! leaves the window, in a ring around the crossing. What the first search reaches keeps its paths and
+//! weight.
 //!
 //! In both modes NoData in permitted gaps is crossed at path weight [`Crossing::cost`] per unit
 //! distance, independent of condition, traversal and [`Config::max_cost`], and adds no habitat
@@ -79,12 +88,14 @@
 //! sensitivity scenarios for the caller to choose.
 //!
 //! The modes cost extra setup and memory: group labels for the cells of every level (about
-//! 5.3 bytes per base cell) in landmass mode, three bytes per coarse cell plus a table of cells
-//! holding several pieces in strict mode, and with permitted gaps the crossable cells and their share
+//! 5.3 bytes per base cell), in strict mode three bytes per coarse cell plus a table of cells
+//! holding several pieces, and with permitted gaps the crossable cells and their share
 //! of each coarse cell (one byte per base cell, 1.3 for the coarse levels, and four more during setup).
 //! Strict mode also builds graphs more slowly: whole connectedness runs on a 450 m test raster
 //! (levels 1 to 32, window size 5, 8 threads) took about 1.15 to 1.25 times as long as without a
-//! mode at widths of 0 to 1.8 km, and landmass mode about 1.1 times.
+//! mode at widths of 0 to 1.8 km, and landmass mode about 1.1 times. Routes beyond the window
+//! add to strict mode's time: 1.3 to 1.9 times on three rasters broken up by water or NoData, and 1.03
+//! times on one without any.
 //!
 //! # Inputs
 //! All 2-D arrays are `(rows, cols)` grids of one tile with the same shape, indexed
@@ -115,7 +126,7 @@
 //! the tile, averaging only the tile's pixels in cells cut by its edge. The level-`L`
 //! transform must map that grid ([`level_transforms`] builds it from the full raster's base
 //! transform), so tiles evaluated separately with enough context around their cores join
-//! without seams.
+//! without seams (see [`Crossing`], Tiles).
 //!
 //! # Caller responsibilities
 //! The core aggregates overviews from base-resolution arrays: averages of condition,
@@ -147,7 +158,8 @@
 //! the pool of an enclosing `ThreadPool::install`, which is how the Python binding applies
 //! `n_threads`. Outputs are identical for any thread count on the same build and
 //! platform. Each pool thread reuses a graph buffer. For planning, allow about 520 bytes per
-//! cell in the box enclosing an 8 × 8 block's windows at each level, summed across levels.
+//! cell in the box enclosing an 8 × 8 block's windows at each level, summed across levels. Under
+//! strict crossing allow 680, with the coarsest level's box as wide as routes reach.
 //! This assumes one node per cell. In highly fragmented [`CrossingMode::Strict`] landscapes,
 //! separate pieces within a coarse cell can require many nodes, increasing both per-thread
 //! buffers and shared connectivity tables. Wide windows can take gigabytes per thread even on
@@ -156,7 +168,8 @@
 //!
 //! Besides inputs, overviews and outputs, allow up to 128 MiB for shared window templates and
 //! distance tables. Each thread may cache up to 1 MiB of intact denominators and, with
-//! [`Config::lat_correction`] on a geographic grid, up to 8 MiB of area fractions.
+//! [`Config::lat_correction`] on a geographic grid, up to 8 MiB of area fractions, or 16 MiB under
+//! strict crossing.
 //!
 //! # Example
 //! ```
@@ -191,6 +204,7 @@ mod crossing;
 mod distances;
 mod gate;
 mod graph;
+mod halo;
 #[cfg(test)]
 mod legacy;
 mod metrics;
@@ -213,6 +227,7 @@ mod window;
 
 pub use affine::{level_transforms, Affine};
 pub use coverage::{pixel_coverage, Polygon};
+pub use halo::ROUTING_REACH;
 /// The `ndarray` version of this crate's array types.
 pub use ndarray;
 pub use window::WindowMode;
@@ -323,7 +338,8 @@ impl CrossingMode {
 /// Tiles: crossings are found and landmasses labelled from the tile's own cells, and the tile's edge is
 /// not a shore. A tile therefore matches a whole-raster run at focal cells whose window lies at least
 /// `width` and one cell inside the tile edge, and in [`CrossingMode::Landmass`] only where land joined
-/// outside the tile does not matter (it counts as separate).
+/// outside the tile does not matter (it counts as separate). In [`CrossingMode::Strict`] the same holds
+/// for the reach of routes, [`ROUTING_REACH`] times the window's, plus one cell of the coarsest level.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crossing {
     pub mode: CrossingMode,

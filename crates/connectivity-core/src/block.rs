@@ -6,7 +6,8 @@
 //! rim. What does depend on the focal cell is kept per node for `LANES` focal cells at a time
 //! (`admit_lanes`): the windows that hold the node, its area in each and the windows where it is at
 //! the rim. One search then advances the path lengths of all lanes together, and one pass over the
-//! nodes sums their scores.
+//! nodes sums their scores. Where a window misses land that belongs to its focal cell's group, the graph
+//! is built again with the halo, and a second search looks for that land (`halo`).
 //!
 //! The denominator of connectedness depends on the condition only through the cells that hold land.
 //! Where windows hold land throughout, focal cells of one row that share a position inside their
@@ -18,7 +19,8 @@
 //! - **Path lengths** are identical in f64. A length is the sum of edge lengths from the source
 //!   outwards. Edge lengths are not negative and rounded addition never decreases when a term grows,
 //!   so the least such sum over all paths is the one value that no edge can improve on, whatever the
-//!   order of the search. Dijkstra's search ends with it, and so does `search`.
+//!   order of the search. Dijkstra's search ends with it, and so do `search` and `fill`. The widest
+//!   passage of `grade` is as independent of the order.
 //! - **Scores** sum the same f32 terms, in node order rather than order of settlement. All terms are
 //!   non-negative, so the order moves a sum by a relative error of at most its number of terms times
 //!   `f64::EPSILON`. A score is kept only when every value that close to it rounds to the same f32
@@ -29,6 +31,7 @@
 use crate::builder::{Bounds, Context, Scratch, MAX_CELLS};
 use crate::climate::{part_sims, Climate};
 use crate::graph::{Csr, Edge, Nodes, NONE};
+use crate::halo::Halo;
 use crate::metrics::{decay, gaussian, known, minimax, TINY};
 use crate::tables::BOUNDED;
 use crate::template::RowShape;
@@ -47,7 +50,7 @@ const _: () = assert!(SIDE * SIDE <= u64::BITS as usize && LANES <= u8::BITS as 
 /// Path lengths in kilometres, infinite where none is known
 type Lengths = [f64; LANES];
 
-/// `Lanes::last` of a node outside a lane's window
+/// `Lanes::last` of a node outside a lane's window, or whose length is settled
 const OUTSIDE: f64 = f64::NEG_INFINITY;
 
 /// Per-worker budget for intact denominators. If the full set of phases does not fit,
@@ -73,6 +76,14 @@ pub struct Lanes {
     last: Vec<Lengths>,           // lengths that the node last passed on, `OUTSIDE` outside the window
     frac: Vec<[f32; LANES]>,      // one level's area fractions, by cell of the box around the windows
     flags: Vec<u8>,               // its outer-edge flags
+    // Second search (`halo`)
+    halo: Vec<u8>,                // lanes in which the node only routes
+    missing: Vec<u8>,             // lanes whose first search did not reach it
+    found: Vec<Lengths>,          // its lengths in those, from the second one
+    passage: Vec<[f32; LANES]>,   // its passage: 1 inside the window, 0 outside the halo
+    widest: Vec<[f32; LANES]>,    // widest passage of any route to it
+    sent: Vec<[f32; LANES]>,      // passage that it last passed on
+    missed: bool,                 // windows of the last block missed land
     strip: (Vec<f32>, Vec<bool>), // one row of one window (`Window::strip`)
     sims: Vec<f32>,               // similarities of one node in one lane (BERI)
     sums: Vec<f64>,               // per lambda and lane: each scenario's numerator, then the denominator
@@ -106,8 +117,8 @@ impl Lanes {
         let widest = |f: fn((usize, usize)) -> usize| ctx.cond.iter().map(|c| f(c.dim())).max().unwrap_or(0);
         let (height, width) = (widest(|d| d.0), widest(|d| d.1));
         self.first.resize_with(ctx.levels.len(), Vec::new);
-        for (first, shape) in self.first.iter_mut().zip(&ctx.templates.shapes) {
-            first.reserve(height.min(shape.side.0 as usize + SIDE) + 1);
+        for (l, first) in self.first.iter_mut().enumerate() {
+            first.reserve(height.min(ctx.widest(l).side.0 as usize + SIDE) + 1);
         }
         self.spans.reserve(ctx.levels.len());
         for masks in [&mut self.inside, &mut self.rim, &mut self.flags] {
@@ -119,7 +130,15 @@ impl Lanes {
         for lengths in [&mut self.adj, &mut self.geo, &mut self.last] {
             lengths.reserve(nodes);
         }
-        let side = ctx.templates.shapes.iter().map(|s| s.side.1 as usize).max().unwrap_or(0).min(width);
+        if ctx.halo.is_some() {
+            self.halo.reserve(nodes);
+            self.missing.reserve(nodes);
+            self.found.reserve(nodes);
+            for passages in [&mut self.passage, &mut self.widest, &mut self.sent] {
+                passages.reserve(nodes);
+            }
+        }
+        let side = (0..ctx.levels.len()).map(|l| ctx.widest(l).side.1 as usize).max().unwrap_or(0).min(width);
         self.strip.0.reserve(side);
         self.strip.1.reserve(side);
         self.sims.reserve(ctx.n_scen());
@@ -141,6 +160,10 @@ impl Lanes {
             + self.flags.capacity()
             + (self.area.capacity() + self.frac.capacity()) * 4 * LANES
             + (self.adj.capacity() + self.geo.capacity() + self.last.capacity()) * 8 * LANES
+            + self.halo.capacity()
+            + self.missing.capacity()
+            + self.found.capacity() * 8 * LANES
+            + (self.passage.capacity() + self.widest.capacity() + self.sent.capacity()) * 4 * LANES
             + self.strip.0.capacity() * 4
             + self.strip.1.capacity()
             + self.sims.capacity() * 4
@@ -197,6 +220,137 @@ impl Lanes {
         }
     }
 
+    /// Marks the nodes in the windows and their halos that the first search did not reach, and returns
+    /// whether that leaves out land which touching traversable cells link to the focal cell (`cells`).
+    fn misses(&mut self, halo: &Halo, nodes: &Nodes, cells: &[(usize, usize)]) -> bool {
+        let Self { spans, source, inside, adj, halo: routes, missing, area, .. } = self;
+        let searched = bits(|b| source[b] != NONE);
+        let mut any = 0;
+        for v in spans.iter().cloned().flatten() {
+            // `adj` is also set beside a lane's window, so in the halo
+            missing[v] = (inside[v] & bits(|b| adj[v][b] == f64::INFINITY) | routes[v]) & searched;
+            any |= missing[v] & inside[v];
+        }
+        if any == 0 {
+            return false;
+        }
+        let own: [u32; LANES] = std::array::from_fn(|b| cells.get(b).map_or(0, |&cell| halo.own(cell)));
+        spans.iter().cloned().flatten().any(|v| {
+            let land = missing[v] & bits(|b| area[v][b] > 0.0);
+            land != 0 && (0..LANES).any(|b| on(land, b) && halo.linked(own[b], nodes.level[v] as usize, nodes.cell[v]))
+        })
+    }
+
+    /// Second search: `search`'s lengths of the `missing` nodes, through the halo and by links back to the
+    /// finer level. The other nodes keep theirs.
+    ///
+    /// The levels are visited from the coarsest down, each until its lengths no longer change, and all of
+    /// them again until none does.
+    fn fill<const INTACT: bool>(&mut self, csr: &Csr, nodes: &Nodes) {
+        let Self { spans, inside, halo, rim, adj, geo, last, missing, found, .. } = self;
+        let (cost, weight) = if INTACT { (geo, &nodes.reference) } else { (adj, &nodes.weight) };
+        for u in spans.iter().cloned().flatten() {
+            found[u] = std::array::from_fn(|b| if on(missing[u], b) { f64::INFINITY } else { OUTSIDE });
+            last[u] = found[u];
+        }
+        for u in border(spans, csr, missing) {
+            let near = inside[u] & !missing[u];
+            relax::<INTACT>(csr.beside(u), &pick(|b| on(near, b), &cost[u], f64::INFINITY), found);
+            relax::<INTACT>(csr.above(u), &pick(|b| on(near & rim[u], b), &cost[u], f64::INFINITY), found);
+        }
+        loop {
+            let mut changed = false;
+            for (l, span) in spans.iter().enumerate().rev() {
+                if l + 1 < spans.len() {
+                    // Links back from the next level
+                    for u in span.clone().filter(|&u| rim[u] & missing[u] != 0) {
+                        for link in csr.above(u) {
+                            let v = link.to as usize;
+                            let open = rim[u] & missing[u] & (inside[v] | halo[v]);
+                            let step = (link.geo / nodes.reference[v]) as f64 * weight[u] as f64;
+                            for b in (0..LANES).filter(|&b| on(open, b)) {
+                                let new = if on(missing[v], b) { found[v][b] } else { cost[v][b] } + step;
+                                found[u][b] = found[u][b].min(new);
+                            }
+                        }
+                    }
+                }
+                changed |= sweep(span, |u| {
+                    if !shorter((&found[u], &last[u])) {
+                        return false;
+                    }
+                    last[u] = found[u];
+                    let from = pick(|b| on(missing[u], b), &found[u], f64::INFINITY);
+                    relax::<INTACT>(csr.beside(u), &from, found);
+                    if rim[u] & missing[u] != 0 {
+                        relax::<INTACT>(csr.above(u), &pick(|b| on(rim[u], b), &from, f64::INFINITY), found);
+                    }
+                    true
+                });
+            }
+            if !changed {
+                break;
+            }
+        }
+        for u in spans.iter().cloned().flatten().filter(|&u| missing[u] != 0) {
+            cost[u] = std::array::from_fn(|b| if on(missing[u], b) { found[u][b] } else { cost[u][b] });
+        }
+    }
+
+    /// Scales the areas of the `missing` nodes by the widest passage of any route to them, which is the
+    /// least passage of the halo cells it goes through. Visits the nodes as `fill` does.
+    fn grade(&mut self, csr: &Csr) {
+        let Self { spans, inside, rim, adj, missing, area, passage, widest, sent, .. } = self;
+        for u in spans.iter().cloned().flatten() {
+            widest[u] = std::array::from_fn(|b| on(inside[u] & !missing[u], b) as u8 as f32);
+            sent[u] = widest[u];
+        }
+        let through = |u: usize, lanes: u8, widest: &[[f32; LANES]]| -> [f32; LANES] {
+            std::array::from_fn(|b| if on(lanes, b) { widest[u][b].min(passage[u][b]) } else { 0.0 })
+        };
+        for u in border(spans, csr, missing) {
+            let near = inside[u] & !missing[u];
+            widen(csr.beside(u), &through(u, near, widest), widest);
+            widen(csr.above(u), &through(u, near & rim[u], widest), widest);
+        }
+        loop {
+            let mut changed = false;
+            for (l, span) in spans.iter().enumerate().rev() {
+                if l + 1 < spans.len() {
+                    for u in span.clone().filter(|&u| rim[u] & missing[u] != 0) {
+                        for link in csr.above(u) {
+                            let from = through(link.to as usize, rim[u] & missing[u], widest);
+                            widest[u] = std::array::from_fn(|b| widest[u][b].max(from[b]));
+                        }
+                    }
+                }
+                changed |= sweep(span, |u| {
+                    if missing[u] == 0 {
+                        return false;
+                    }
+                    let from = through(u, missing[u], widest);
+                    if (0..LANES).all(|b| from[b] <= sent[u][b]) {
+                        return false;
+                    }
+                    sent[u] = std::array::from_fn(|b| sent[u][b].max(from[b]));
+                    widen(csr.beside(u), &from, widest);
+                    if rim[u] & missing[u] != 0 {
+                        widen(csr.above(u), &through(u, rim[u] & missing[u], widest), widest);
+                    }
+                    true
+                });
+            }
+            if !changed {
+                break;
+            }
+        }
+        for v in spans.iter().cloned().flatten().filter(|&v| missing[v] != 0) {
+            for b in (0..LANES).filter(|&b| on(missing[v], b) && adj[v][b] < f64::INFINITY) {
+                area[v][b] *= widest[v][b];
+            }
+        }
+    }
+
     /// Numerators and, if `BOTH`, denominators of the connectedness (`metrics::connectedness`).
     fn connectedness<const BOTH: bool>(&mut self, nodes: &Nodes, lambdas: &[f32]) {
         self.sums.clear();
@@ -225,13 +379,58 @@ impl Lanes {
     }
 }
 
-/// Rows and columns of the tile's grid of level index l in the box around the windows of `cells`.
-fn hull(ctx: &Context, rows: &mut [RowShape], l: usize, cells: &[(usize, usize)]) -> (Range<i32>, Range<i32>) {
-    let mut window = |&(i, j): &(usize, usize)| ctx.window(rows, l, (i as i32, j as i32)).cells(ctx, l);
+/// Rows and columns of the tile's grid of level index l in the box around the windows of `cells`, `far`: with
+/// their halos.
+fn hull(ctx: &Context, rows: &mut [RowShape], l: usize, cells: &[(usize, usize)], far: bool) -> (Range<i32>, Range<i32>) {
+    let mut window = |&(i, j): &(usize, usize)| ctx.window(rows, l, (i as i32, j as i32), far).cells(ctx, l);
     let first = window(&cells[0]);
     cells[1..].iter().map(window).fold(first, |hull, (r, c)| {
         (hull.0.start.min(r.start)..hull.0.end.max(r.end), hull.1.start.min(c.start)..hull.1.end.max(c.end))
     })
+}
+
+/// Whether lane `b` is in `mask`
+#[inline(always)]
+fn on(mask: u8, b: usize) -> bool {
+    mask >> b & 1 == 1
+}
+
+/// Mask of the lanes where `holds`
+#[inline(always)]
+fn bits(holds: impl Fn(usize) -> bool) -> u8 {
+    (0..LANES).fold(0, |mask, b| mask | (holds(b) as u8) << b)
+}
+
+/// Nodes with an edge into the halo, which is of the coarsest level: some of that level and the one before.
+/// The first search leaves out no other neighbour of a node that it reached, but for links back.
+fn border<'a>(spans: &'a [Range<usize>], csr: &'a Csr, missing: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    let near = spans[spans.len().saturating_sub(2)..].iter().cloned().flatten();
+    near.filter(|&u| csr.beside(u).iter().chain(csr.above(u)).any(|e| missing[e.to as usize] != 0))
+}
+
+/// Visits the nodes of `span` down and up in turn until `step` changes none; returns whether it changed any.
+fn sweep(span: &Range<usize>, mut step: impl FnMut(usize) -> bool) -> bool {
+    let mut any = false;
+    loop {
+        if !span.clone().fold(false, |changed, u| step(u) | changed) {
+            return any;
+        }
+        any = true;
+        if !span.clone().rev().fold(false, |changed, u| step(u) | changed) {
+            return any;
+        }
+    }
+}
+
+/// Raises the widest passages of the targets of `edges` to those of routes that pass `from`.
+#[inline(always)]
+fn widen(edges: &[Edge], from: &[f32; LANES], widest: &mut [[f32; LANES]]) {
+    for edge in edges {
+        let to = &mut widest[edge.to as usize];
+        for b in 0..LANES {
+            to[b] = to[b].max(from[b]);
+        }
+    }
 }
 
 /// `lengths` in the lanes where `keep` holds, `other` in the rest.
@@ -282,18 +481,18 @@ impl Scratch {
     ) -> Result<()> {
         // Cells left to `eval`, which replaces the graph
         let mut alone = u64::MAX >> (u64::BITS as usize - cells.len());
-        let shared = cells.len() > 1 && !ctx.lambdas.is_empty() && ctx.block_cells() <= MAX_CELLS;
-        let computed = self.computed();
-        if shared && self.unite(ctx, cells) {
-            alone = 0;
-            let whole = self.computed() == computed && self.whole(ctx, cells);
-            for (n, group) in cells.chunks(LANES).enumerate() {
-                for (b, (&cell, score)) in group.iter().zip(self.eval_lanes(ctx, group, whole)).enumerate() {
-                    match score {
-                        Some(score) => put(cell, score),
-                        None => alone |= 1 << (n * LANES + b),
-                    }
-                }
+        if cells.len() > 1 && !ctx.lambdas.is_empty() && ctx.block_cells() <= MAX_CELLS {
+            // Where the last block's windows missed land, so do most of this one's: both searches then run
+            // on the graph with the halo at once
+            let missed;
+            (missed, alone) = if self.lanes.missed { (u64::MAX, 0) } else { self.eval_groups(ctx, cells, u64::MAX, &mut put) };
+            self.lanes.missed = false;
+            if missed != 0 {
+                self.far = true;
+                let (missed, left) = self.eval_groups(ctx, cells, missed, &mut put);
+                self.far = false;
+                self.lanes.missed = missed != 0;
+                alone |= left;
             }
         }
         self.alone += alone.count_ones() as u64;
@@ -301,6 +500,36 @@ impl Scratch {
             put((i, j), self.eval(ctx, i, j)?);
         }
         Ok(())
+    }
+
+    /// Values of `cells` on one graph, each given to `put`: those of the lanes' `groups`, one bit each.
+    /// Returns the groups with a window that misses land, whose values are given with the halo only
+    /// (`far`), and the cells left to `eval`.
+    fn eval_groups(
+        &mut self,
+        ctx: &Context,
+        cells: &[(usize, usize)],
+        groups: u64,
+        put: &mut impl FnMut((usize, usize), f32),
+    ) -> (u64, u64) {
+        let (mut missed, mut alone) = (0, 0);
+        let computed = self.computed();
+        let fits = self.unite(ctx, cells);
+        let whole = fits && !self.far && self.computed() == computed && self.whole(ctx, cells);
+        for (n, group) in cells.chunks(LANES).enumerate().filter(|(n, _)| groups >> n & 1 == 1) {
+            let (scores, misses) = if fits { self.eval_lanes(ctx, group, whole) } else { ([None; LANES], false) };
+            missed |= (misses as u64) << n;
+            if misses && !self.far {
+                continue;
+            }
+            for (b, (&cell, score)) in group.iter().zip(scores).enumerate() {
+                match score {
+                    Some(score) => put(cell, score),
+                    None => alone |= 1 << (n * LANES + b),
+                }
+            }
+        }
+        (missed, alone)
     }
 
     /// Edges linked so far whose distance no table held
@@ -314,8 +543,8 @@ impl Scratch {
     fn whole(&mut self, ctx: &Context, cells: &[(usize, usize)]) -> bool {
         let Some(whole) = &ctx.whole else { return false };
         let l = ctx.levels.len() - 1;
-        let (rows, cols) = hull(ctx, &mut self.rows, l, cells);
-        cells.iter().all(|&(i, j)| ctx.window(&mut self.rows, l, (i as i32, j as i32)).inside(ctx, l))
+        let (rows, cols) = hull(ctx, &mut self.rows, l, cells, false);
+        cells.iter().all(|&(i, j)| ctx.window(&mut self.rows, l, (i as i32, j as i32), false).inside(ctx, l))
             && rows.into_iter().all(|i| cols.clone().all(|j| whole[[i as usize, j as usize]]))
     }
 
@@ -326,7 +555,7 @@ impl Scratch {
             self.group = gate.group(0, [cells[0].0, cells[0].1]);
         }
         for l in 0..ctx.levels.len() {
-            let (rows, cols) = hull(ctx, &mut self.rows, l, cells);
+            let (rows, cols) = hull(ctx, &mut self.rows, l, cells, self.far);
             let start = self.nodes.len() as u32;
             self.grids[l].reset(&rows, &cols);
             self.lanes.first[l].clear();
@@ -351,29 +580,50 @@ impl Scratch {
         // f64 rounding (at most u32::MAX steps). Only the single-cell search reports overflow.
         let longest = (0.5 * f32::MAX) / self.nodes.len().max(1) as f32;
         self.csr.edges.iter().all(|edge| edge.adj <= longest && edge.geo <= longest)
+            && (!self.far || self.returns(longest))
+    }
+
+    /// Whether every link back to a finer level is at most `longest`; its intact length is no longer than
+    /// the adjusted one.
+    fn returns(&self, longest: f32) -> bool {
+        let (csr, nodes) = (&self.csr, &self.nodes);
+        (0..nodes.len()).all(|u| {
+            csr.above(u).iter().all(|link| link.geo / nodes.reference[link.to as usize] * nodes.weight[u] <= longest)
+        })
     }
 
     /// The windows of `cells`, one per lane, over the nodes of the graph.
     fn admit_lanes(&mut self, ctx: &Context, cells: &[(usize, usize)]) {
-        let Self { nodes, grids, rows: shapes, lanes, .. } = self;
+        let Self { nodes, grids, rows: shapes, lanes, far, .. } = self;
+        let far = *far;
         for masks in [&mut lanes.inside, &mut lanes.rim] {
             masks.resize(nodes.len(), 0);
         }
         lanes.area.resize(nodes.len(), [0.0; LANES]);
+        if ctx.halo.is_some() {
+            lanes.halo.resize(nodes.len(), 0);
+            lanes.missing.resize(nodes.len(), 0);
+        }
+        if far {
+            lanes.found.resize(nodes.len(), [0.0; LANES]);
+            for passages in [&mut lanes.passage, &mut lanes.widest, &mut lanes.sent] {
+                passages.resize(nodes.len(), [0.0; LANES]);
+            }
+        }
         for lengths in [&mut lanes.adj, &mut lanes.geo, &mut lanes.last] {
             lengths.resize(nodes.len(), [0.0; LANES]);
         }
         lanes.spans.clear();
         for (l, grid) in grids.iter().enumerate() {
             // Area fractions and flags of every cell in the box around the windows
-            let (rows, cols) = hull(ctx, shapes, l, cells);
+            let (rows, cols) = hull(ctx, shapes, l, cells, far);
             let width = cols.len();
             lanes.frac.clear();
             lanes.frac.resize(rows.len() * width, [0.0; LANES]);
             lanes.flags.clear();
             lanes.flags.resize(rows.len() * width, 0);
             for (b, &(i, j)) in cells.iter().enumerate() {
-                let window = ctx.window(shapes, l, (i as i32, j as i32));
+                let window = ctx.window(shapes, l, (i as i32, j as i32), far);
                 let (own, across) = window.cells(ctx, l);
                 for i in own {
                     let (frac, rim) = window.strip(ctx, l, i, across.clone(), &mut lanes.strip);
@@ -392,16 +642,27 @@ impl Scratch {
             for u in span.clone() {
                 let ((i, j), count) = (nodes.cell[u], nodes.count[u]);
                 let (mut inside, mut rim, mut area) = (0, 0, [0.0; LANES]);
+                let (mut halo, mut passage) = (0, [0.0; LANES]);
                 if cols.contains(&j) {
                     let at = (i - rows.start) as usize * width + (j - cols.start) as usize;
                     let frac = &lanes.frac[at];
                     for b in 0..LANES {
                         inside |= ((frac[b] > 0.0) as u8) << b;
-                        area[b] = count * frac[b];
+                        area[b] = count * frac[b].max(0.0);
                     }
                     rim = lanes.flags[at] & inside;
+                    if far {
+                        halo = bits(|b| frac[b] < 0.0);
+                        passage = std::array::from_fn(|b| if on(inside, b) { 1.0 } else { -frac[b] });
+                    }
                 }
                 (lanes.inside[u], lanes.rim[u], lanes.area[u]) = (inside, rim, area);
+                if ctx.halo.is_some() {
+                    lanes.halo[u] = halo;
+                }
+                if far {
+                    lanes.passage[u] = passage;
+                }
             }
             if ctx.mode == WindowMode::Square {
                 for b in 0..cells.len() {
@@ -437,19 +698,28 @@ impl Scratch {
         scores
     }
 
-    /// Values of `cells`, one per lane, `None` for those that `eval` decides. `whole`: their windows hold
-    /// land throughout.
-    fn eval_lanes(&mut self, ctx: &Context, cells: &[(usize, usize)], whole: bool) -> [Option<f32>; LANES] {
+    /// Values of `cells`, one per lane, `None` for those that `eval` decides, and whether a window misses
+    /// land; the values then need the halo (`far`). `whole`: the windows hold land throughout.
+    fn eval_lanes(&mut self, ctx: &Context, cells: &[(usize, usize)], whole: bool) -> ([Option<f32>; LANES], bool) {
         self.admit_lanes(ctx, cells);
         let mut scores = self.place(cells);
         let Self { csr, nodes, lanes, .. } = self;
         if lanes.source == [NONE; LANES] {
-            return scores;
+            return (scores, false);
         }
         lanes.search::<false>(csr);
         let known = whole && cells.iter().all(|&cell| !lanes.intact.of(ctx, cell)[0].is_nan());
         if !known {
             lanes.search::<true>(csr);
+        }
+        let misses = !whole && ctx.halo.as_ref().is_some_and(|halo| lanes.misses(halo, nodes, cells));
+        if misses && !self.far {
+            return (scores, true);
+        }
+        if misses {
+            lanes.fill::<false>(csr, nodes);
+            lanes.fill::<true>(csr, nodes);
+            lanes.grade(csr);
         }
         match (&ctx.climate, known) {
             (Some(climate), _) => self.beri(ctx, climate, cells),
@@ -484,7 +754,7 @@ impl Scratch {
             }
             *score = settle(sum / n_lambdas as f64, slack);
         }
-        scores
+        (scores, misses)
     }
 
     /// Numerators of every scenario and denominators of BERI (`metrics::beri_score`).
@@ -652,6 +922,40 @@ mod tests {
             alone += run.map_or(0, |(_, stats)| stats.alone);
         }
         assert!(cells > 30_000 && alone > 100 && alone < cells / 4, "{alone} of {cells} alone");
+    }
+
+    // Also where the second search finds land that the first one missed (`halo`): behind walls of NoData,
+    // each with one gate
+    #[test]
+    fn detours_match_cells() {
+        let (mut cells, mut far) = (0, 0);
+        for seed in 0..60 {
+            let ((mut f, _, lat_correction), mut rng) = (varied(seed), Rng::new(seed));
+            let shape = (40, 44);
+            f.cond = Array2::from_shape_fn(shape, |_| (0.1 + 0.9 * rng.unit()) as f32);
+            for wall in (3..shape.0).step_by(rng.pick(&[5, 8, 13])) {
+                let gate = rng.below(shape.1);
+                (0..shape.1).filter(|&j| j != gate).for_each(|j| f.cond[[wall, j]] = f32::NAN);
+            }
+            f.mask = Array2::from_shape_fn(shape, |(i, j)| f.cond[[i, j]].is_nan() || (i / 8 + j / 8) % 3 != 0);
+            f.trav = None;
+            let climate = |_| ndarray::Array3::from_shape_fn((shape.0, shape.1, 2), |_| rng.unit() as f32);
+            f.trans = f.trans.is_some().then(|| (0..2).map(climate).collect());
+            f.crossing = Some(Crossing { mode: CrossingMode::Strict, width: 0.0, cost: 4.0 });
+            let config = Config { lat_correction, ..f.config() };
+            let ctx = context(&f, &config);
+            let (mut block, mut single) = (Scratch::new(&ctx), Scratch::new(&ctx));
+            for cells_ in blocks(&ctx, &f) {
+                block
+                    .eval_block(&ctx, &cells_, |(i, j), score| {
+                        assert_eq!(score.to_bits(), single.eval(&ctx, i, j).unwrap().to_bits(), "seed {seed}, ({i}, {j})");
+                    })
+                    .unwrap();
+                cells += cells_.len();
+                far += if block.lanes.missed { cells_.len() } else { 0 };
+            }
+        }
+        assert!(cells > 10_000 && far > cells / 4, "{far} of {cells} in blocks that missed land");
     }
 
     // Focal cells in land without gaps reuse the denominators of the same row and column phase

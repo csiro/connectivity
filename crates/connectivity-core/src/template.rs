@@ -66,6 +66,7 @@ pub struct Shape {
     pub inner: f64,
     pub outer: f64,        // along rows
     pub stretch: f64,      // outer reach along columns over that along rows (`Outer`), else 1
+    pub land: Option<f64>, // reach within which land counts, where cells beyond it only route (`halo`)
 }
 
 /// Legacy search-box rows (start, end) relative to the source's cell for a source at `phase`.
@@ -92,6 +93,7 @@ pub struct Outer {
     /// Reach along columns over that along rows: one value, or one per focal row where it depends
     /// on latitude
     pub stretch: Vec<f64>,
+    pub land: Option<f64>, // reach along rows within which land counts, where cells beyond it only route
 }
 
 impl Outer {
@@ -126,6 +128,7 @@ impl Shape {
             inner,
             outer,
             stretch: 1.0,
+            land: None,
         }
     }
 
@@ -139,6 +142,7 @@ impl Shape {
             side: (side, 0),
             inner: inner_edge(level, window_size),
             outer: outer.rows,
+            land: outer.land,
             ..Self::default()
         };
         rows.stretched(outer.stretch.iter().copied().fold(0.0, f64::max), dims.1)
@@ -168,9 +172,20 @@ impl Shape {
 
     /// Area fraction and outer-edge flag of a cell footprint, `(start, end)` rows and columns in base
     /// cells, around a source. A stretched window has no flags: it is the coarsest level's, which
-    /// links to no other.
+    /// links to no other. With a halo, the fraction of a cell that only routes is minus its passage
+    /// (`passage`).
     #[inline]
     pub fn footprint(&self, mode: WindowMode, (r0, r1): (f64, f64), (c0, c1): (f64, f64), (row, col): (f64, f64)) -> (f32, bool) {
+        if let Some(land) = self.land {
+            let within = |outer| Self { outer, land: None, ..*self }.footprint(mode, (r0, r1), (c0, c1), (row, col));
+            let window = within(land);
+            return if window.0 > 0.0 || within(self.outer).0 <= 0.0 {
+                window
+            } else {
+                let offset = (0.5 * (r0 + r1) - row, (0.5 * (c0 + c1) - col) / self.stretch);
+                (-self.passage(mode, land, offset), false)
+            };
+        }
         if self.stretch != 1.0 {
             return (stretched_frac(mode, r0, r1, c0, c1, row, col, self.inner, self.outer, self.stretch), false);
         }
@@ -178,6 +193,18 @@ impl Shape {
             WindowMode::Circular => circle_frac(r0, r1, c0, c1, row, col, self.inner, self.outer),
             WindowMode::Square => (square_frac(r0, r1, c0, c1, row, col, self.inner, self.outer), false),
         }
+    }
+
+    /// Passage of a cell that only routes, whose centre lies `offset` rows and columns from the source: it
+    /// falls from 1 where the edge of the window, at `land`, leaves the cell to 0 where the centre
+    /// reaches the edge of the halo. Never 0, which would leave the cell out.
+    fn passage(&self, mode: WindowMode, land: f64, offset: (f64, f64)) -> f32 {
+        let half = 0.5 * self.level as f64;
+        let (distance, start) = match mode {
+            WindowMode::Circular => (offset.0.hypot(offset.1), land + half * f64::sqrt(2.0)),
+            WindowMode::Square => (offset.0.abs().max(offset.1.abs()), land + half),
+        };
+        ((self.outer - distance) / (self.outer - start)).clamp(1.0e-6, 1.0) as f32
     }
 
     /// `cell_geom` of every candidate, row-major.

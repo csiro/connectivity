@@ -1,4 +1,4 @@
-use crate::graph::{Csr, Edge, NONE};
+use crate::graph::{Csr, Edge, Nodes, NONE};
 use anyhow::{bail, Result};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -49,8 +49,8 @@ impl Tree {
     }
 }
 
-/// Dijkstra over edge lengths in kilometres, summed in f64 from the source outwards, with a
-/// cost-only heap ordering and strict improvement rule. Rounding never makes a longer sum
+/// Dijkstra over edge lengths in kilometres to `open` nodes, summed in f64 from the source outwards, with
+/// a cost-only heap ordering and strict improvement rule. Rounding never makes a longer sum
 /// shorter, so where every adjusted edge is at least as long as its intact edge, so is every
 /// adjusted path.
 /// Adapted from `run_dijkstra` in the pathfinding crate (Samuel Tardieu, MIT OR Apache-2.0).
@@ -60,6 +60,7 @@ fn dijkstra(
     tree: &mut Tree,
     heap: &mut BinaryHeap<Queued>,
     length: impl Fn(&Edge) -> f32,
+    open: impl Fn(usize) -> bool,
 ) -> Result<()> {
     let num_nodes = csr.offsets.len() - 1;
     tree.parent.clear();
@@ -79,6 +80,9 @@ fn dijkstra(
         tree.order.push(index);
         let (start, end) = (csr.offsets[index as usize], csr.offsets[index as usize + 1]);
         for edge in &csr.edges[start as usize..end as usize] {
+            if !open(edge.to as usize) {
+                continue;
+            }
             let new_cost = cost + length(edge) as f64;
             // Also fails for NaN. Negative lengths cannot occur: `core::validate` bounds the values
             // that path weights are made of
@@ -128,6 +132,13 @@ impl Paths {
     }
 }
 
+/// A link followed from its coarser node back to the finer one
+struct Back {
+    from: u32,
+    to: u32,
+    length: f32, // distance in kilometres, without a path weight
+}
+
 /// Reusable routing state: both trees, the heap and the path stream.
 #[derive(Default)]
 pub struct Router {
@@ -135,23 +146,136 @@ pub struct Router {
     pub intact: Tree,
     heap: BinaryHeap<Queued>,
     pub paths: Paths,
+    // Second search (`halo`)
+    missing: Vec<bool>, // nodes that the first search leaves out
+    back: Vec<Back>,    // links back to those, by coarser node
+    widest: Vec<f32>,   // widest passage of any route to each node
+}
+
+/// Links back from node `u`
+fn links_back(back: &[Back], u: u32) -> &[Back] {
+    let links = &back[back.partition_point(|b| b.from < u)..];
+    &links[..links.partition_point(|b| b.from == u)]
+}
+
+/// Continues a finished search to the `missing` nodes, also by the links `back`, whose length is weighted
+/// by the node that they lead to (`weight`). The other nodes keep their lengths. Fails as `dijkstra`
+/// does.
+fn fill(
+    csr: &Csr,
+    back: &[Back],
+    missing: &[bool],
+    weight: &[f32],
+    tree: &mut Tree,
+    heap: &mut BinaryHeap<Queued>,
+    length: impl Fn(&Edge) -> f32,
+) -> Result<()> {
+    let reached = tree.order.len();
+    heap.clear();
+    for k in 0.. {
+        // The nodes reached before, then the nearest of the others in turn
+        let index = if k < reached {
+            tree.order[k]
+        } else {
+            let Some(Queued { cost, index }) = heap.pop() else { break };
+            if cost > tree.cost[index as usize] {
+                continue;
+            }
+            tree.order.push(index);
+            index
+        };
+        let u = index as usize;
+        let ahead = csr.edges[csr.offsets[u] as usize..csr.offsets[u + 1] as usize].iter();
+        let ahead = ahead.map(|e| (e.to as usize, length(e) as f64));
+        let behind = links_back(back, index).iter().map(|b| (b.to as usize, b.length as f64 * weight[b.to as usize] as f64));
+        for (to, step) in ahead.chain(behind).filter(|&(to, _)| missing[to]) {
+            let cost = tree.cost[u] + step;
+            if !(cost <= f32::MAX as f64) {
+                bail!(OVERFLOW);
+            }
+            if tree.parent[to] == NONE || cost < tree.cost[to] {
+                tree.parent[to] = index;
+                tree.cost[to] = cost;
+                heap.push(Queued { cost, index: to as u32 });
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Router {
     /// Adjusted and intact searches over the same CSR from `source`; fails when a path length is not
     /// a finite f32.
     pub fn route(&mut self, csr: &Csr, source: u32) -> Result<()> {
-        dijkstra(csr, source, &mut self.altered, &mut self.heap, |e| e.adj)?;
-        dijkstra(csr, source, &mut self.intact, &mut self.heap, |e| e.geo)?;
+        self.search(csr, source, |_| true)
+    }
 
+    /// `route` inside the window, whose halo is in the graph too. The nodes that it leaves out then get
+    /// the lengths of routes through the halo and back to finer levels, which leave the others as they are,
+    /// and their areas are scaled by the widest passage of any route to them (`halo`).
+    pub fn route_far(&mut self, csr: &Csr, nodes: &mut Nodes, source: u32) -> Result<()> {
+        self.search(csr, source, |v| nodes.frac[v] > 0.0)?;
+        self.missing.clear();
+        self.missing.extend(self.altered.parent.iter().map(|&p| p == NONE));
+        self.back.clear();
+        for u in (0..nodes.len()).filter(|&u| self.missing[u]) {
+            for link in csr.above(u) {
+                let length = link.geo / nodes.reference[link.to as usize];
+                self.back.push(Back { from: link.to, to: u as u32, length });
+            }
+        }
+        self.back.sort_unstable_by_key(|b| (b.from, b.to));
+
+        let reached = self.altered.order.len();
+        fill(csr, &self.back, &self.missing, &nodes.weight, &mut self.altered, &mut self.heap, |e| e.adj)?;
+        fill(csr, &self.back, &self.missing, &nodes.reference, &mut self.intact, &mut self.heap, |e| e.geo)?;
+        self.stream(reached);
+        self.grade(csr, nodes);
+        Ok(())
+    }
+
+    fn search(&mut self, csr: &Csr, source: u32, open: impl Fn(usize) -> bool) -> Result<()> {
+        dijkstra(csr, source, &mut self.altered, &mut self.heap, |e| e.adj, &open)?;
+        dijkstra(csr, source, &mut self.intact, &mut self.heap, |e| e.geo, &open)?;
         self.paths.clear();
-        // The source settles first
-        for &v in &self.altered.order[1..] {
+        self.stream(1); // the source settles first
+        Ok(())
+    }
+
+    /// Adds the destinations settled from position `from` on to the path stream.
+    fn stream(&mut self, from: usize) {
+        for &v in &self.altered.order[from..] {
             self.paths.node.push(v);
             self.paths.adj.push(self.altered.cost[v as usize] as f32);
             self.paths.geo.push(self.intact.cost[v as usize] as f32);
         }
-        Ok(())
+    }
+
+    /// Scales the areas of the `missing` nodes by the widest passage of any route to them, which is the
+    /// least passage of the halo cells it goes through.
+    fn grade(&mut self, csr: &Csr, nodes: &mut Nodes) {
+        let Self { heap, missing, back, widest, .. } = self;
+        widest.clear();
+        widest.extend(missing.iter().map(|&m| if m { 0.0 } else { 1.0 }));
+        heap.clear(); // widest first: the cost is 1 less the passage
+        heap.extend((0..nodes.len()).filter(|&u| !missing[u]).map(|u| Queued { cost: 0.0, index: u as u32 }));
+        while let Some(Queued { cost, index }) = heap.pop() {
+            let u = index as usize;
+            if cost > 1.0 - widest[u] as f64 {
+                continue;
+            }
+            let through = if nodes.frac[u] < 0.0 { widest[u].min(-nodes.frac[u]) } else { widest[u] };
+            let ahead = csr.edges[csr.offsets[u] as usize..csr.offsets[u + 1] as usize].iter().map(|e| e.to);
+            for to in ahead.chain(links_back(back, index).iter().map(|b| b.to)) {
+                if through > widest[to as usize] {
+                    widest[to as usize] = through;
+                    heap.push(Queued { cost: 1.0 - through as f64, index: to });
+                }
+            }
+        }
+        for (count, &widest) in nodes.count.iter_mut().zip(widest.iter()) {
+            *count *= widest;
+        }
     }
 
     /// No destinations: an empty graph or a source outside its window
@@ -166,6 +290,9 @@ impl Router {
             + self.intact.bytes()
             + self.heap.capacity() * std::mem::size_of::<Queued>()
             + 4 * (self.paths.node.capacity() + self.paths.adj.capacity() + self.paths.geo.capacity())
+            + self.missing.capacity()
+            + self.back.capacity() * std::mem::size_of::<Back>()
+            + self.widest.capacity() * 4
     }
 }
 
@@ -300,6 +427,38 @@ mod tests {
         }
         let graph = csr(&[vec![(1, 3.0e38)], vec![(2, 1.0)], vec![]]);
         assert!(Router::default().route(&graph, 0).is_ok());
+    }
+
+    // Source, a halo cell of passage 0.25, a coarse cell and a finer one that only links up to it: the last
+    // two are found through the halo, the finer one by its link back, whose length its own weight sets
+    #[test]
+    fn routes_through_halo() {
+        let mut nodes = Nodes::default();
+        for (frac, weight) in [(1.0, 1.0), (-0.25, 1.0), (1.0, 2.0), (1.0, 3.0)] {
+            nodes.frac.push(frac);
+            nodes.cond.push(1.0);
+            nodes.weight.push(weight);
+            nodes.reference.push(1.0);
+            nodes.count.push(4.0 * f32::max(frac, 0.0));
+        }
+        let graph = |last: f32| {
+            let mut csr = Csr::default();
+            csr.clear();
+            for (u, edges) in [vec![(1, 1.0, 1.0)], vec![(2, 2.0, 5.0)], vec![], vec![(2, 2.0, last)]].iter().enumerate() {
+                let first = csr.edges.len() as u32;
+                csr.edges.extend(edges.iter().map(|&(to, w, dist)| Edge::new(to, w, 1.0, dist)));
+                csr.links.push(if u == 3 { first } else { csr.edges.len() as u32 });
+                csr.close();
+            }
+            csr
+        };
+        let mut router = Router::default();
+        router.route_far(&graph(7.0), &mut nodes, 0).unwrap();
+        assert_eq!(router.paths.node, vec![1, 2, 3]);
+        assert_eq!((&router.paths.adj, &router.paths.geo), (&vec![1.0, 11.0, 32.0], &vec![1.0, 6.0, 13.0]));
+        assert_eq!(nodes.count, vec![4.0, 0.0, 1.0, 1.0]);
+        let error = router.route_far(&graph(1.6e38), &mut nodes, 0).unwrap_err();
+        assert_eq!(error.to_string(), OVERFLOW);
     }
 
     #[test]

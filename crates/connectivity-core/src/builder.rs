@@ -4,6 +4,7 @@ use crate::climate::{part_sims, Climate};
 use crate::crossing::{land_weight, mixed_weight, reference_weight, Part};
 use crate::distances;
 use crate::gate::{Gate, MIXED};
+use crate::halo::Halo;
 use crate::strict::{Strict, MULTI};
 use crate::graph::{Csr, Edge, Nodes, COLS, NONE, ROWS};
 use crate::metrics;
@@ -43,6 +44,7 @@ pub struct Context<'a> {
     pub lambdas: &'a [f32],
     pub gate: Option<Gate>,     // NoData crossing mode 1 (landmass)
     pub strict: Option<Strict>, // NoData crossing mode 2 (strict gap width)
+    pub halo: Option<Halo>,     // routes beyond the window, under mode 2
 }
 
 /// Crossable NoData of the crossing modes
@@ -84,10 +86,15 @@ impl Context<'_> {
         self.cond.iter().zip(&self.templates.shapes).map(|(cond, shape)| shape.len().min(cond.len())).sum()
     }
 
+    /// Window at level index l, with its halo if the call has one.
+    pub fn widest(&self, l: usize) -> &Shape {
+        &self.halo.as_ref().map_or(&self.templates, |halo| &halo.templates).shapes[l]
+    }
+
     /// Most rows and columns of the tile's grid of level index l in the box around the windows of a block
     /// of focal cells.
     fn block_box(&self, l: usize) -> (usize, usize) {
-        let ((height, width), side) = (self.cond[l].dim(), self.templates.shapes[l].side);
+        let ((height, width), side) = (self.cond[l].dim(), self.widest(l).side);
         let spread = (SIDE - 1).div_ceil(self.levels[l] as usize);
         (height.min(side.0 as usize + spread), width.min(side.1 as usize + spread))
     }
@@ -103,20 +110,27 @@ impl Context<'_> {
         ((self.offsets.0 as i32).div_euclid(self.levels[l]), (self.offsets.1 as i32).div_euclid(self.levels[l]))
     }
 
-    /// Focal cell `base`'s window at level index l. Where it depends on the focal row, `rows` keeps its
-    /// shape and geometry.
+    /// Focal cell `base`'s window at level index l, `far`: with its halo. Where it depends on the focal
+    /// row, `rows` keeps its shape and geometry.
     #[inline]
-    pub fn window<'s>(&'s self, rows: &'s mut [RowShape], l: usize, base: (i32, i32)) -> Window<'s> {
+    pub fn window<'s>(&'s self, rows: &'s mut [RowShape], l: usize, base: (i32, i32), far: bool) -> Window<'s> {
         let level = self.levels[l]; // a power of two
         let global = (self.offsets.0 as i32 + base.0, self.offsets.1 as i32 + base.1);
         let phase = (global.0 & (level - 1), global.1 & (level - 1));
-        let (shape, cached) = match &self.outer {
-            Some(outer) if l + 1 == self.levels.len() && outer.by_row() => {
-                rows[base.0 as usize % SIDE].at(self.mode, base, phase, || {
-                    self.templates.shapes[l].stretched(outer.stretch[base.0 as usize], self.cond[l].ncols())
+        let coarsest = l + 1 == self.levels.len();
+        let halo = self.halo.as_ref().filter(|_| far && coarsest);
+        let (outer, templates) = match halo {
+            Some(halo) => (Some(&halo.outer), &halo.templates),
+            None => (self.outer.as_ref(), &self.templates),
+        };
+        let (shape, cached) = match outer {
+            Some(outer) if coarsest && outer.by_row() => {
+                let slot = base.0 as usize % SIDE + if halo.is_some() { SIDE } else { 0 };
+                rows[slot].at(self.mode, base, phase, || {
+                    templates.shapes[l].stretched(outer.stretch[base.0 as usize], self.cond[l].ncols())
                 })
             }
-            _ => (&self.templates.shapes[l], self.templates.geom(l, phase)),
+            _ => (&templates.shapes[l], templates.geom(l, phase)),
         };
         let (origin, shift) = (self.origin(l), level.trailing_zeros());
         let source = ((global.0 >> shift) - origin.0, (global.1 >> shift) - origin.1);
@@ -199,7 +213,7 @@ impl Window<'_> {
         ((i - self.first.0) * self.shape.side.1 + j - self.first.1) as usize
     }
 
-    /// Area fraction and outer-edge flag of cell (i, j) of `cells`.
+    /// Area fraction and outer-edge flag of cell (i, j) of `cells` (`Shape::footprint`).
     #[inline]
     fn geom(&self, ctx: &Context, l: usize, i: i32, j: i32) -> (f32, bool) {
         let (clip, (height, width)) = (ctx.clip[l], ctx.cond[l].dim());
@@ -365,7 +379,9 @@ pub struct Scratch {
     pub pieces: Vec<u16>, // pieces in each node's cell under mode 2
     multi: Vec<u32>,      // `Strict::multi_id` of each node's cell under mode 2
     linked: Vec<u16>,     // mode 2: pieces of a neighbouring cell linked to one node
-    pub rows: Vec<RowShape>, // coarsest level's window where it depends on the focal row, for `SIDE` rows
+    // Coarsest level's window where it depends on the focal row, for `SIDE` rows, then with its halo
+    pub rows: Vec<RowShape>,
+    pub far: bool,           // windows have their halo, during the second search (`halo`)
     pub lanes: Lanes,        // focal cells searched together
     pub alone: u64,          // focal cells of blocks that were evaluated alone
 }
@@ -413,7 +429,11 @@ impl Scratch {
         scratch.numerator.reserve(ctx.n_scen());
         scratch.lanes.reserve(ctx, nodes);
         if ctx.outer.as_ref().is_some_and(Outer::by_row) {
-            scratch.rows.resize_with(SIDE, || RowShape::new(&ctx.templates.shapes[n_levels - 1], ctx.cond[0].ncols()));
+            let row = |templates: &Templates| RowShape::new(&templates.shapes[n_levels - 1], ctx.cond[0].ncols());
+            scratch.rows.resize_with(SIDE, || row(&ctx.templates));
+            if let Some(halo) = &ctx.halo {
+                scratch.rows.resize_with(2 * SIDE, || row(&halo.templates));
+            }
         }
         scratch
     }
@@ -440,6 +460,13 @@ impl Scratch {
     pub fn eval(&mut self, ctx: &Context, i: usize, j: usize) -> Result<f32> {
         self.build(ctx, i, j);
         self.route(ctx)?;
+        if self.misses(ctx, i, j) {
+            self.far = true;
+            self.build(ctx, i, j);
+            let routed = self.route(ctx);
+            self.far = false;
+            routed?;
+        }
         self.score(ctx)
     }
 
@@ -451,12 +478,25 @@ impl Scratch {
         self.connect(ctx, i, j);
     }
 
-    /// Both searches from the focal cell, or none when it has no destinations.
+    /// Whether the search missed land in the window that touching traversable cells link to focal cell ij.
+    fn misses(&self, ctx: &Context, i: usize, j: usize) -> bool {
+        let Some(halo) = &ctx.halo else { return false };
+        let (nodes, tree, own) = (&self.nodes, &self.router.altered, halo.own((i, j)));
+        !tree.order.is_empty()
+            && (0..nodes.len()).any(|u| {
+                tree.parent[u] == NONE && nodes.count[u] > 0.0 && halo.linked(own, nodes.level[u] as usize, nodes.cell[u])
+            })
+    }
+
+    /// Both searches from the focal cell, or none when it has no destinations. With the halo, what they
+    /// miss is then looked for beyond the window, and its area scaled by its passage (`halo`).
     pub(crate) fn route(&mut self, ctx: &Context) -> Result<()> {
         if self.source == NONE || (self.isolated && ctx.pa_to_pa) {
             // No destinations: the legacy graph searched from a phantom node, or was emptied
             self.router.clear();
             Ok(())
+        } else if self.far {
+            self.router.route_far(&self.csr, &mut self.nodes, self.source)
         } else {
             self.router.route(&self.csr, self.source)
         }
@@ -480,7 +520,7 @@ impl Scratch {
         }
         let mut rows = std::mem::take(&mut self.rows);
         for l in 0..ctx.levels.len() {
-            self.admit(ctx, l, &ctx.window(&mut rows, l, (i as i32, j as i32)));
+            self.admit(ctx, l, &ctx.window(&mut rows, l, (i as i32, j as i32), self.far));
         }
         self.rows = rows;
     }
@@ -547,7 +587,7 @@ impl Scratch {
         for i in rows {
             for j in cols.clone() {
                 let (fraction, rim) = window.geom(ctx, l, i, j);
-                if fraction <= 0.0 {
+                if fraction == 0.0 {
                     continue;
                 }
                 let node = self.nodes.len() as u32;
@@ -706,7 +746,7 @@ impl Scratch {
         n.trav.push(t);
         n.weight.push(mixed_weight(t, x, ctx.factor, ctx.cost));
         n.reference.push(reference_weight(x, ctx.cost));
-        n.count.push(w * fraction);
+        n.count.push(w * fraction.max(0.0));
         n.pa.push(pa);
         n.rim.push(rim);
     }

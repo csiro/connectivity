@@ -11,7 +11,8 @@ use crate::climate::Climate;
 use crate::crossing::{self, Base};
 #[cfg(test)]
 use crate::gate::GateStats;
-use crate::gate::Gate;
+use crate::gate::{Gate, Groups};
+use crate::halo::Halo;
 use crate::strict::Strict;
 #[cfg(test)]
 use crate::strict::StrictStats;
@@ -105,7 +106,7 @@ pub fn prepare_cross<'a>(inputs: &Inputs<'a>, config: &Config<'a>, cross: &Cross
         CrossingMode::Strict => {
             let mut st = Strict::build(&base)?;
             st.relax = relax;
-            (None, Some(st))
+            (None, Some((st, Groups::new(&base))))
         }
     };
     drop(base);
@@ -119,7 +120,11 @@ pub fn prepare_cross<'a>(inputs: &Inputs<'a>, config: &Config<'a>, cross: &Cross
     let mut ctx = prepare_with(inputs, config, true, trav, cells)?;
     ctx.cost = cross.cost;
     ctx.gate = gate;
-    ctx.strict = strict;
+    if let Some((strict, groups)) = strict {
+        let budget = CACHE_BUDGET.saturating_sub(ctx.tables.bytes + ctx.templates.bytes);
+        ctx.halo = Some(Halo::new(inputs, config, &ctx.levels, groups, budget)?);
+        ctx.strict = Some(strict);
+    }
     Ok(ctx)
 }
 
@@ -172,14 +177,15 @@ fn run(inputs: &Inputs, ctx: Context, start: Instant) -> Result<(Array2<f32>, St
         stretches.try_for_each(|(c, out)| evaluate(out, (r * SIDE, c * STRETCH)))
     })?;
 
+    let halo = ctx.halo.as_ref().map(|h| &h.templates);
     let stats = Stats {
         scratch: scratch
             .iter()
             .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner).bytes())
             .collect(),
-        cache_bytes: ctx.templates.bytes + ctx.tables.bytes,
-        cache_peak: ctx.templates.peak + ctx.tables.bytes,
-        cache_fixed: ctx.templates.fixed + ctx.tables.fixed,
+        cache_bytes: ctx.templates.bytes + ctx.tables.bytes + halo.map_or(0, |t| t.bytes),
+        cache_peak: ctx.tables.bytes + ctx.templates.peak.max(halo.map_or(0, |t| ctx.templates.bytes + t.peak)),
+        cache_fixed: ctx.templates.fixed + ctx.tables.fixed + halo.map_or(0, |t| t.fixed),
         table_bytes: ctx.tables.bytes,
         climate_bytes: ctx.climate.as_ref().map_or(0, |c| c.bytes),
         cached: ctx.templates.cached.to_vec(),
@@ -310,7 +316,7 @@ const RADIUS_MARGIN: f64 = 1.0e-6;
 /// Outer boundary of the coarsest level's window under `Config::radius_km` or
 /// `Config::lat_correction`, or `None` for the usual window. Reaches are measured along rows and
 /// columns; on geographic grids the reach along columns is that of the focal cell's latitude.
-fn outer_edge(inputs: &Inputs, config: &Config) -> Result<Option<Outer>> {
+pub fn outer_edge(inputs: &Inputs, config: &Config) -> Result<Option<Outer>> {
     let correct = config.lat_correction && config.is_geo;
     if config.radius_km.is_none() && !correct {
         return Ok(None);
@@ -382,7 +388,7 @@ fn outer_edge(inputs: &Inputs, config: &Config) -> Result<Option<Outer>> {
         None => top as f64 * config.outer_window.max(window) as f64,
     };
     if !config.is_geo {
-        return Ok(Some(Outer { rows, stretch: vec![dy / dx] }));
+        return Ok(Some(Outer { rows, stretch: vec![dy / dx], land: None }));
     }
 
     // Per focal row, from the f32 cosines of the area weights: latitudes derived from a tile's
@@ -393,7 +399,7 @@ fn outer_edge(inputs: &Inputs, config: &Config) -> Result<Option<Outer>> {
         let ratio = dy / (dx * cosines[i] as f64);
         stretch[i] = if config.radius_km.is_some() { ratio } else { ratio.max(1.0) }; // only ever widened
     }
-    Ok(Some(Outer { rows, stretch }))
+    Ok(Some(Outer { rows, stretch, land: None }))
 }
 
 /// Crossing settings, and a base grid on which gap widths can be measured (`crossing::cell_km`).
@@ -640,6 +646,7 @@ fn prepare_with<'a>(
         lambdas,
         gate: None,
         strict: None,
+        halo: None,
     })
 }
 

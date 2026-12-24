@@ -16,12 +16,12 @@ pub const NO_SIM: f32 = f32::NAN;
 pub struct Nodes {
     pub level: Vec<u8>,        // level index
     pub cell: Vec<(i32, i32)>, // tile-local row and column at that level
-    pub frac: Vec<f32>,        // area fraction of the cell inside the window
+    pub frac: Vec<f32>,        // area fraction of the cell inside the window, or minus its passage in the halo
     pub cond: Vec<f32>,        // condition
     pub trav: Vec<f32>,        // traversal value (condition when no traversal raster)
     pub weight: Vec<f32>,      // path weight: crossing::land_weight, or crossing::mixed_weight
     pub reference: Vec<f32>,   // intact reference path weight: 1, or crossing::reference_weight
-    pub count: Vec<f32>,       // cell count or area weight times the fraction
+    pub count: Vec<f32>,       // cell count or area weight times the fraction, 0 in the halo
     pub pa: Vec<f32>,          // protected fraction (1.0 when pa_to_pa is off)
     pub rim: Vec<bool>,        // geometric outer-edge flag (circular windows)
     pub sims: Vec<f32>,        // similarity per scenario; NO_SIM for missing
@@ -122,6 +122,18 @@ impl Csr {
     #[inline]
     pub fn close(&mut self) {
         self.offsets.push(self.edges.len() as u32);
+    }
+
+    /// Edges of node u to nodes of its own level
+    #[inline]
+    pub fn beside(&self, u: usize) -> &[Edge] {
+        &self.edges[self.offsets[u] as usize..self.links[u] as usize]
+    }
+
+    /// Its links to the next level
+    #[inline]
+    pub fn above(&self, u: usize) -> &[Edge] {
+        &self.edges[self.links[u] as usize..self.offsets[u + 1] as usize]
     }
 
     pub fn bytes(&self) -> usize {

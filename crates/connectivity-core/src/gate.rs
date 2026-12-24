@@ -22,13 +22,18 @@ pub struct GateStats {
     pub bytes: usize, // retained by the gate: group arrays and the mixed table
 }
 
-pub struct Gate {
+/// Groups of touching traversable cells
+pub struct Groups {
     /// Group, MIXED or 0 of each frame cell, per level (ascending from 1). Level 1 holds each
     /// base cell's group, 0 off the domain.
     levels: Vec<Array2<u32>>,
+    shift: Vec<(usize, usize)>, // frame offset of the tile's cells, per level
+}
+
+pub struct Gate {
+    groups: Groups,
     /// Values of each group of a mixed cell, keyed by level index and frame cell
     mixed: HashMap<(u8, u32, u32), Vec<(u32, Part)>>,
-    shift: Vec<(usize, usize)>, // frame offset of the tile's cells, per level
     #[cfg(test)]
     pub stats: GateStats,
 }
@@ -111,17 +116,34 @@ fn coarsen(prev: &Array2<u32>) -> Array2<u32> {
     })
 }
 
+impl Groups {
+    pub fn new(base: &Base) -> Self {
+        let mut levels = vec![label(&base.domain).0];
+        for l in 1..base.levels.len() {
+            let next = coarsen(&levels[l - 1]);
+            levels.push(next);
+        }
+        Self { levels, shift: (0..base.levels.len()).map(|l| base.shift(l)).collect() }
+    }
+
+    /// Group, MIXED or 0 of the tile's cell `at` at level index `l`.
+    #[inline]
+    pub fn group(&self, l: usize, at: [usize; 2]) -> u32 {
+        let s = self.shift[l];
+        self.levels[l][[at[0] + s.0, at[1] + s.1]]
+    }
+}
+
 impl Gate {
     /// Group arrays for every level and per-group values of every mixed coarse cell.
     pub fn build(base: &Base) -> Self {
-        let (labels, _groups) = label(&base.domain);
-        let mut arrays = vec![labels];
+        let groups = Groups::new(base);
+        let arrays = &groups.levels;
         let mut mixed = HashMap::new();
         for l in 1..base.levels.len() {
-            let next = coarsen(&arrays[l - 1]);
             let size = base.levels[l] as usize;
             let cells: Vec<(usize, usize)> =
-                next.indexed_iter().filter(|(_, &g)| g == MIXED).map(|(ij, _)| ij).collect();
+                arrays[l].indexed_iter().filter(|(_, &g)| g == MIXED).map(|(ij, _)| ij).collect();
             let found: Vec<_> = cells
                 .par_iter()
                 .map(|&(i, j)| {
@@ -148,21 +170,18 @@ impl Gate {
                 })
                 .collect();
             mixed.extend(found);
-            arrays.push(next);
         }
         #[cfg(test)]
         let stats = GateStats {
             crossable: base.crossable,
-            groups: _groups,
+            groups: arrays[0].iter().max().map_or(0, |&n| n as usize),
             mixed: mixed.len(),
             bytes: arrays.iter().map(|a| a.len() * 4).sum::<usize>()
                 + mixed.values().map(|v| 48 + v.iter().map(|(_, p)| 4 + p.bytes()).sum::<usize>()).sum::<usize>(),
         };
-        let shift = (0..base.levels.len()).map(|l| base.shift(l)).collect();
         Self {
-            levels: arrays,
+            groups,
             mixed,
-            shift,
             #[cfg(test)]
             stats,
         }
@@ -171,14 +190,13 @@ impl Gate {
     /// Group, MIXED or 0 of the tile's cell `at` at level index `l`.
     #[inline]
     pub fn group(&self, l: usize, at: [usize; 2]) -> u32 {
-        let s = self.shift[l];
-        self.levels[l][[at[0] + s.0, at[1] + s.1]]
+        self.groups.group(l, at)
     }
 
     /// Values of `group` in the tile's mixed cell `at` at level index `l`.
     #[inline]
     pub fn part(&self, l: usize, at: [usize; 2], group: u32) -> Option<&Part> {
-        let s = self.shift[l];
+        let s = self.groups.shift[l];
         let key = (l as u8, (at[0] + s.0) as u32, (at[1] + s.1) as u32);
         self.mixed[&key].iter().find(|p| p.0 == group).map(|p| &p.1)
     }

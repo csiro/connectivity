@@ -16,7 +16,7 @@ import pyproj
 import rasterio
 import geopandas as gpd
 from rasterio.errors import CRSError
-from rust_conn import pixel_coverage as _rust_pixel_coverage
+from rust_conn import ROUTING_REACH, pixel_coverage as _rust_pixel_coverage
 from .utils import _affine_product, _check_correction, _check_radius, _check_scale, _normalise_levels
 
 # Kilometres per degree of latitude on the engine's sphere, of radius 6371 km
@@ -304,10 +304,18 @@ def _outer_reach(
     return levels, lat_correction, (math.ceil(rows), math.ceil(cols))
 
 
+def _routed_reach(reach, nodata_crossing):
+    """Coarsest-level cells that routes reach along rows and columns, for a window's `reach`: farther than
+    the window under "strict" crossing."""
+    if nodata_crossing != "strict":
+        return reach
+    return tuple(math.ceil(ROUTING_REACH * cells) for cells in reach)
+
+
 # Planning estimates for raster inputs and results (excluding climate), and for a worker's
-# graph with one node per cell. Neither predicts peak memory.
+# graph with one node per cell, which strict crossing searches twice. Neither predicts peak memory.
 _MEMORY_GB = 8.0
-_READ_BYTES, _GRAPH_BYTES = 40, 520
+_READ_BYTES, _GRAPH_BYTES, _STRICT_BYTES = 40, 520, 680
 _BLOCK_SIDE = 8  # connectivity-core block::SIDE
 
 
@@ -330,8 +338,8 @@ def _graph_cells(read, levels, reach, window_size):
 def _memory_notice(file_path, polygon, levels, reach, pad, window_size, n_threads, nodata_crossing) -> None:
     """Warn before reading rasters when the ordinary estimate or strict-mode screen exceeds the threshold.
 
-    `reach` and `pad` are cells of the coarsest level along rows and columns: those the window
-    reaches, and those read around `polygon`.
+    `reach` and `pad` are cells of the coarsest level along rows and columns: those that routes
+    reach, and those read around `polygon`.
     """
     top = levels[-1]
     threads = (os.cpu_count() or 1) if n_threads is None else max(1, int(n_threads))
@@ -348,9 +356,10 @@ def _memory_notice(file_path, polygon, levels, reach, pad, window_size, n_thread
     cells, pieces = _graph_cells(read, levels, reach, window_size)
     fragmented = nodata_crossing == "strict" and pieces > cells
     rasters = math.prod(read) * _READ_BYTES
-    worker = cells * _GRAPH_BYTES
+    node = _STRICT_BYTES if nodata_crossing == "strict" else _GRAPH_BYTES
+    worker = cells * node
     # The extreme case only triggers a warning. Actual fragmentation is unknown before the read.
-    screen = pieces * _GRAPH_BYTES if fragmented else worker
+    screen = pieces * node if fragmented else worker
     if rasters + threads * screen <= _MEMORY_GB * 1e9:
         return
     extra = (
