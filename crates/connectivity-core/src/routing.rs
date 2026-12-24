@@ -44,12 +44,6 @@ pub struct Tree {
 }
 
 impl Tree {
-    fn reserve(&mut self, nodes: usize) {
-        self.parent.reserve(nodes);
-        self.cost.reserve(nodes);
-        self.order.reserve(nodes);
-    }
-
     fn bytes(&self) -> usize {
         4 * (self.parent.capacity() + self.order.capacity()) + 8 * self.cost.capacity()
     }
@@ -158,16 +152,6 @@ impl Router {
             self.paths.geo.push(self.intact.cost[v as usize] as f32);
         }
         Ok(())
-    }
-
-    /// Capacity for graphs of up to `nodes` nodes and `edges` edges
-    pub fn reserve(&mut self, nodes: usize, edges: usize) {
-        self.altered.reserve(nodes);
-        self.intact.reserve(nodes);
-        self.heap.reserve(edges + 1);
-        self.paths.node.reserve(nodes);
-        self.paths.adj.reserve(nodes);
-        self.paths.geo.reserve(nodes);
     }
 
     /// No destinations: an empty graph or a source outside its window

@@ -13,7 +13,11 @@
   `window_size` reaches it or spans the raster. Every tile of a raster uses the same levels.
 - `resolution_info()` takes `radius_km`, `lat_correction` and `window_size`, and then shows the
   distances each level would cover as the coarsest and about how many cells that takes.
-- A run with a radius or a corrected window that needs more than about 8 GB of memory says so.
+- `connectedness()` and `beri()` now share graphs across 8 × 8 blocks and run up to eight searches
+  together, preserving scores and path overflow checks. Each worker caches at most 1 MiB of
+  intact denominators.
+- Memory notices now cover fixed windows as well as radii and latitude correction. They show the
+  ordinary graph estimate per thread and flag possible high use on fragmented land in strict mode.
 - Runs with a radius or a corrected window are logged in format 3, with the levels used. Studio 0.2
   refuses such logs instead of restoring another window. Other runs keep format 2.
 

@@ -6,6 +6,8 @@
 - These are off by default, and do not affect results when they are not used.
 
 ## Changed
+- Nearby focal cells share graph construction in 8 × 8 blocks and run up to eight searches together. Each search keeps its own permitted paths and window. Costs near overflow use the original single-cell check.
+- Each worker caches at most 1 MiB of intact denominators and skips the cache when sharing is unavailable. Wide windows and highly fragmented strict-mode landscapes can require substantially more graph memory per thread.
 - Breaking: `Config` has three new fields, `radius_km`, `lat_correction` and `pa_mask`; code that builds `Config` without `..Config::default()` must set them.
 - Input values that gave scores without meaning, or panics, now return errors before any work: condition and traversal values outside [0, 1], non-finite or non-positive `lambdas`, a `max_cost` that is not a finite number of at least 1, levels too large for the window to be indexed, and windows that can hold more cells than a graph can index.
 

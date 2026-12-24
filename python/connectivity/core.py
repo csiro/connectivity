@@ -243,8 +243,9 @@ def connectedness(
         whole-raster run gives them.
     {crossing}
     n_threads : int, optional
-        The number of CPU cores for parallel processing in Rust connectivity.
-        Default is None (all available cores).
+        Worker threads, default None (all available cores). Each thread needs its own
+        graph. Use fewer threads for wide windows or highly fragmented land in strict
+        mode, where memory per thread can greatly exceed the estimate.
     filename : str, optional
         Path to save the output file as a GeoTIFF. If empty, the result is not written to disk.
         Default is "".
@@ -330,8 +331,8 @@ def connectedness(
     if pad_size and nodata_crossing is not None:
         gap = _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
         pad_size = (reach[0] + gap, reach[1] + gap)
-    if radius_km is not None or lat_correction:
-        _memory_notice(condition_file, polygon_mask, levels, reach, pad_size or (0, 0), window_size, n_threads)
+    _memory_notice(condition_file, polygon_mask, levels, reach, pad_size or (0, 0), window_size, n_threads,
+                   nodata_crossing)
 
     # Read condition raster overviews; this checks levels as well
     cond_array, mask_array, affine_dict, _, tile_row0, tile_col0 = read_raster(
@@ -575,8 +576,9 @@ def beri(
         whole-raster run gives them.
     {crossing}
     n_threads : int, optional
-        The number of CPU cores for parallel processing in Rust connectivity.
-        Default is None (all available cores).
+        Worker threads, default None (all available cores). Each thread needs its own
+        graph. Use fewer threads for wide windows or highly fragmented land in strict
+        mode, where memory per thread can greatly exceed the estimate.
     filename : str, optional
         Path to save the resulting BERI raster as a GeoTIFF. If empty, the output is not written
         to disk. Default is "".
@@ -656,8 +658,8 @@ def beri(
     if pad_size and nodata_crossing is not None:
         gap = _crossing_pad(condition_file, crossing_width, is_geo, metres, max(levels))
         pad_size = (reach[0] + gap, reach[1] + gap)
-    if radius_km is not None or lat_correction:
-        _memory_notice(condition_file, polygon_mask, levels, reach, pad_size or (0, 0), window_size, n_threads)
+    _memory_notice(condition_file, polygon_mask, levels, reach, pad_size or (0, 0), window_size, n_threads,
+                   nodata_crossing)
 
     # Read raster overview as a dictionary; this checks levels as well.
     cond_array, mask_array, affine_dict, _, tile_row0, tile_col0  = read_raster(

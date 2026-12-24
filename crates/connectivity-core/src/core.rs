@@ -1,11 +1,12 @@
 use anyhow::{bail, ensure, Result};
 use ndarray::parallel::prelude::*;
-use ndarray::{Array2, ArrayView2, Axis, CowArray, Ix2};
+use ndarray::{Array2, ArrayView2, ArrayViewMut2, Axis, CowArray, Ix2};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 // local modules
 use crate::affine;
-use crate::builder::{Context, Scratch, MAX_CELLS};
+use crate::block::{intact_fits, SIDE};
+use crate::builder::{Context, Cross, Scratch, MAX_CELLS};
 use crate::climate::Climate;
 use crate::crossing::{self, Base};
 #[cfg(test)]
@@ -33,8 +34,8 @@ pub struct Stats {
     pub table_bytes: usize,  // distance tables alone
     pub climate_bytes: usize, // BERI climate held by the call: coarse means and any layout copies
     pub cached: Vec<usize>,  // template phases cached per level
-    pub linked: Vec<bool>,   // levels with cached links
-    pub edges: [u64; STATUSES], // edges by distance-table status (hits, then fallback reasons)
+    pub edges: [u64; STATUSES], // edges of all graphs by distance-table status (hits, then fallback reasons)
+    pub alone: u64,          // focal cells evaluated alone rather than with their block
     pub setup_s: f64,        // overviews, templates, contexts and scratch
     pub process_s: f64,      // focal-cell loop
     #[cfg(test)]
@@ -42,6 +43,9 @@ pub struct Stats {
     #[cfg(test)]
     pub strict: Option<StrictStats>, // crossing mode 2 diagnostics
 }
+
+/// Columns of the focal cells that one thread evaluates at a time, `SIDE` rows of them
+const STRETCH: usize = 8 * SIDE;
 
 /// Core connectivity function (`crate::connectivity`)
 /// # Returns
@@ -92,26 +96,10 @@ pub fn prepare_cross<'a>(inputs: &Inputs<'a>, config: &Config<'a>, cross: &Cross
         Array2::from_shape_fn(cond.dim(), |ij| if cond[ij].is_finite() { t[ij] } else { f32::NAN })
     });
     let trav = confined.as_ref().or(traversal);
-    // Crossable NoData costs `cross.cost` in place of a traversal value: its share among each
-    // cell's cells with a path weight (1 on crossable NoData, 0 on land with a traversal value,
-    // NaN elsewhere) mixes the two weights (`crossing::mixed_weight`). Without crossable cells
-    // no share is built and the weights are those of land, as without a crossing mode.
-    let share = cells.iter().any(|&c| c).then(|| {
-        Array2::from_shape_fn(cond.dim(), |ij| {
-            if cells[ij] {
-                1.0
-            } else if cond[ij].is_finite() && trav.map_or(cond[ij], |t| t[ij]).is_finite() {
-                0.0
-            } else {
-                f32::NAN
-            }
-        })
-    });
     let areas = config.is_geo.then(|| overview::row_areas(&base_tr, cond.nrows()));
     let mask = config.pa_to_pa.then_some(config.pa_mask.unwrap_or(inputs.mask));
     let trans = inputs.transgrids.unwrap_or_default();
     let base = Base::new(&cells, cond, trav.unwrap_or(cond), &sorted, config.offsets, areas, mask, trans);
-    drop(cells);
     let (gate, strict) = match cross.mode {
         CrossingMode::Landmass => (Some(Gate::build(&base)), None),
         CrossingMode::Strict => {
@@ -126,7 +114,9 @@ pub fn prepare_cross<'a>(inputs: &Inputs<'a>, config: &Config<'a>, cross: &Cross
         Some(owned) => Some(CowArray::from(owned)),
         None => traversal.map(|t| CowArray::from(t.view())),
     };
-    let mut ctx = prepare_with(inputs, config, true, trav, share)?;
+    // Without crossable cells the weights are those of land, as without a crossing mode
+    let cells = cells.iter().any(|&c| c).then_some(cells);
+    let mut ctx = prepare_with(inputs, config, true, trav, cells)?;
     ctx.cost = cross.cost;
     ctx.gate = gate;
     ctx.strict = strict;
@@ -142,34 +132,45 @@ fn run(inputs: &Inputs, ctx: Context, start: Instant) -> Result<(Array2<f32>, St
          levels or a smaller window or radius"
     );
 
-    // One scratch per pool thread, sized up front; a row borrows its thread's scratch, so
-    // focal cells only allocate if a window outgrows the initial capacity.
+    // One scratch per pool thread, sized up front for blocks; a stretch of blocks borrows its thread's.
+    // Only cells in several pieces and focal cells evaluated alone still allocate, until the buffers
+    // they use have grown.
     let threads = rayon::current_num_threads();
     let scratch: Vec<Mutex<Scratch>> =
         (0..threads).map(|_| Mutex::new(Scratch::new(&ctx))).collect();
     let setup_s = start.elapsed().as_secs_f64();
 
     // Initialize output with NaNs so masked cells keep the previous output semantics.
-    let ncols = cond_base.ncols();
     let mut outarray = Array2::<f32>::from_elem(cond_base.dim(), f32::NAN);
-    // A path-cost overflow on any worker stops the loop and is returned
-    outarray
-        .axis_iter_mut(Axis(0))
-        .into_par_iter()
-        .enumerate()
-        .try_for_each(|(i, mut row_result)| -> Result<()> {
-            let slot = rayon::current_thread_index().unwrap_or(0) % threads;
-            // A panicking cell poisons its scratch, but every cell resets what it uses
-            let mut scratch = scratch[slot].lock().unwrap_or_else(PoisonError::into_inner);
-            for j in 0..ncols {
-                // Skip masked areas
-                if mask_array[[i, j]] {
-                    continue;
+    // Focal cells of one block share a graph, under crossing mode 1 those of one group
+    let evaluate = |mut out: ArrayViewMut2<f32>, first: (usize, usize)| -> Result<()> {
+        let slot = rayon::current_thread_index().unwrap_or(0) % threads;
+        // A panicking cell poisons its scratch, but every block resets what it uses
+        let mut scratch = scratch[slot].lock().unwrap_or_else(PoisonError::into_inner);
+        let group = |&(i, j): &(usize, usize)| ctx.gate.as_ref().map_or(0, |gate| gate.group(0, [i, j]));
+        let mut cells = Vec::with_capacity(SIDE * SIDE);
+        for left in (0..out.ncols()).step_by(SIDE) {
+            cells.clear();
+            for i in 0..out.nrows() {
+                for j in left..out.ncols().min(left + SIDE) {
+                    let cell = (first.0 + i, first.1 + j);
+                    if !mask_array[cell] {
+                        cells.push(cell);
+                    }
                 }
-                row_result[j] = scratch.eval(&ctx, i, j)?;
             }
-            Ok(())
-        })?;
+            cells.sort_by_key(group); // stable
+            for cells in cells.chunk_by(|a, b| group(a) == group(b)) {
+                scratch.eval_block(&ctx, cells, |(i, j), value| out[[i - first.0, j - first.1]] = value)?;
+            }
+        }
+        Ok(())
+    };
+    // A path-cost overflow on any worker stops the loop and is returned
+    outarray.axis_chunks_iter_mut(Axis(0), SIDE).into_par_iter().enumerate().try_for_each(|(r, mut rows)| {
+        let stretches = rows.axis_chunks_iter_mut(Axis(1), STRETCH).into_par_iter().enumerate();
+        stretches.try_for_each(|(c, out)| evaluate(out, (r * SIDE, c * STRETCH)))
+    })?;
 
     let stats = Stats {
         scratch: scratch
@@ -182,12 +183,12 @@ fn run(inputs: &Inputs, ctx: Context, start: Instant) -> Result<(Array2<f32>, St
         table_bytes: ctx.tables.bytes,
         climate_bytes: ctx.climate.as_ref().map_or(0, |c| c.bytes),
         cached: ctx.templates.cached.to_vec(),
-        linked: ctx.templates.linked.to_vec(),
         edges: scratch.iter().fold([0; STATUSES], |mut acc, s| {
             let s = s.lock().unwrap_or_else(PoisonError::into_inner);
             acc.iter_mut().zip(s.counts).for_each(|(a, c)| *a += c);
             acc
         }),
+        alone: scratch.iter().map(|s| s.lock().unwrap_or_else(PoisonError::into_inner).alone).sum(),
         setup_s,
         process_s: start.elapsed().as_secs_f64() - setup_s,
         #[cfg(test)]
@@ -440,7 +441,7 @@ pub fn prepare<'a>(inputs: &Inputs<'a>, config: &Config<'a>) -> Result<Context<'
 /// means use their land (finite condition) cells only, as the crossing modes' parts do, so a cell
 /// holding one part gets that part's climate and land that cannot be reached never changes it.
 /// `trav` is the traversal used for path weights (a crossing mode can confine one to land), replacing
-/// `inputs.traversal`, and `share` the base level of crossable NoData's share of path weights
+/// `inputs.traversal`, and `crossable` the base cells of NoData that paths may cross
 /// (crossing modes).
 ///
 /// Ownership: the base level of condition, traversal and transgrids is borrowed from the caller
@@ -452,7 +453,7 @@ fn prepare_with<'a>(
     config: &Config<'a>,
     land_climate: bool,
     trav: Option<CowArray<'a, f32, Ix2>>,
-    share: Option<Array2<f32>>,
+    crossable: Option<Array2<bool>>,
 ) -> Result<Context<'a>> {
     let Inputs {
         condition: cond_base,
@@ -486,17 +487,18 @@ fn prepare_with<'a>(
     let overviews = |base: ArrayView2<f32>, method: Resampling, areas: Option<&[f32]>| -> Vec<Array2<f32>> {
         coarse.iter().map(|&l| overview::coarse_level(base, l as usize, offsets, method, areas)).collect()
     };
+    // The coarse levels' overviews, after an empty one for the base level
+    let above = |levels: Vec<Array2<f32>>| std::iter::once(Array2::default((0, 0))).chain(levels).collect();
 
     // Condition: the caller's base level, then averages
     let cond: Vec<CowArray<f32, Ix2>> = std::iter::once(CowArray::from(cond_base.view()))
         .chain(overviews(cond_base.view(), Resampling::Average, None).into_iter().map(CowArray::from))
         .collect();
-    // Habitat area weights: valid-cell counts, or cos-latitude areas on geographic grids
+    // Habitat area weights: valid-cell counts, or cos-latitude areas on geographic grids. Those of the
+    // base level follow from the condition
     let weight_method = if is_geo { Resampling::Area } else { Resampling::Count };
     let areas = overview::area_rows(weight_method, transform_map.get(&1), nrows)?;
-    let weight: Vec<Array2<f32>> = std::iter::once(overview::base_weights(cond_base.view(), weight_method, areas.as_deref()))
-        .chain(overviews(cond_base.view(), weight_method, areas.as_deref()))
-        .collect();
+    let weight: Vec<Array2<f32>> = above(overviews(cond_base.view(), weight_method, areas.as_deref()));
 
     // PARC target-gating: build a PA-membership overview from `pa_mask`, or the mask without one.
     // Each cell holds the fraction of its condition-valid sub-cells that fall on a protected area.
@@ -527,10 +529,17 @@ fn prepare_with<'a>(
         let rest = overviews(base.view(), Resampling::Average, None);
         std::iter::once(base).chain(rest.into_iter().map(CowArray::from)).collect()
     });
-    // Crossing modes: crossable NoData's share of each cell's path weights, averaged as traversal
-    let cross: Option<Vec<Array2<f32>>> = share.map(|base| {
-        let rest = overviews(base.view(), Resampling::Average, None);
-        std::iter::once(base).chain(rest).collect()
+    // Crossing modes: crossable NoData costs `Crossing::cost` in place of a traversal value. Its share
+    // among each cell's cells with a path weight (1 on crossable NoData, 0 on land with a traversal
+    // value, NaN elsewhere) mixes the two weights (`crossing::mixed_weight`)
+    let cross = crossable.map(|cells| {
+        let weighted = |ij| cond_base[ij].is_finite() && trav.as_ref().is_none_or(|t| t[0][ij].is_finite());
+        let base = Array2::from_shape_fn(cond_base.dim(), |ij| match cells[ij] {
+            true => 1.0,
+            false if weighted(ij) => 0.0,
+            false => f32::NAN,
+        });
+        Cross { share: above(overviews(base.view(), Resampling::Average, None)), cells }
     });
 
     // BERI climate: every scenario's base level (borrowed in standard layout) and band means
@@ -581,16 +590,42 @@ fn prepare_with<'a>(
         None,
     );
 
+    // Sharing needs full coarsest cells and room for a repeated column phase. Skip both
+    // the land map and worker caches where we can already rule it out.
+    let last = sorted_levels.len() - 1;
+    let top = sorted_levels[last] as usize;
+    let (rows, cols) = templates.shapes[last].side;
+    let can_share = climate.is_none()
+        && intact_fits(top, lambdas.len())
+        && nrows / top >= rows as usize
+        && ncols > top
+        && (edge.as_ref().is_some_and(Outer::by_row) || ncols / top >= cols as usize)
+        && mask_array.iter().filter(|&&masked| !masked).nth(1).is_some();
+    let whole = can_share
+        .then(|| {
+            let full = |count| count == (top * top) as f32;
+            if top == 1 {
+                cond_base.mapv(f32::is_finite)
+            } else if !is_geo {
+                weight[last].mapv(full) // projected weights already count the land cells
+            } else {
+                overview::coarse_level(cond_base.view(), top, offsets, Resampling::Count, None).mapv(full)
+            }
+        })
+        .filter(|map| map.iter().any(|&full| full));
+
     Ok(Context {
         levels: sorted_levels,
         cond,
         weight,
+        areas,
         pa,
         trav,
         cross,
         climate,
         transforms,
         fringe,
+        whole,
         clip,
         outer: edge,
         templates,

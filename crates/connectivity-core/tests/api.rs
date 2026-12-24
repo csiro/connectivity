@@ -572,6 +572,26 @@ fn cost_overflow() {
     }
 }
 
+// On an 11-cell line Dijkstra checks the step back from the far end, even though
+// it cannot improve the path. The f32 quotient rounds up, so that step overflows.
+#[test]
+fn block_overflow_at_rounded_limit() {
+    let condition = Array2::ones((1, 11));
+    let traversal = Array2::zeros(condition.dim());
+    let mask = Array2::from_shape_fn(condition.dim(), |(_, j)| j >= 2);
+    let transforms = level_transforms((1000., 0., 0., 0., -1000., 0.), &[1], (0, 0));
+    let inputs = Inputs { condition: &condition, mask: &mask, traversal: Some(&traversal), transgrids: None, transforms: &transforms };
+    let max_cost = f32::MAX / 11.0;
+    assert!(11.0 * max_cost as f64 > f32::MAX as f64);
+    let config = Config { levels: &[1], outer_window: 11, max_cost, ..Config::default() };
+    for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let run = |cost| pool.install(|| connectivity(&inputs, &Config { max_cost: cost, ..config }));
+        assert_eq!(run(max_cost).unwrap_err().to_string(), "Path cost overflow; check max_cost and resistance scaling!");
+        assert!(run(max_cost.next_down()).is_ok());
+    }
+}
+
 #[test]
 fn coverage_fractions() {
     // 10 m pixels from (1000, 2000); pixel (row 1, col 2) spans x 1020..1030, y 1980..1990

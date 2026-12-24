@@ -1125,9 +1125,35 @@ def test_memory_notice(tmp_path, capsys, monkeypatch):
     river = write_river(tmp_path / "river.tif")
     settings = dict(option=1, window_size=3, n_threads=2, levels="auto", radius_km=20)
     quiet = cn.connectedness(river, **settings)
+    cn.connectedness(river, **RIVER)
     assert "GB" not in capsys.readouterr().out
     monkeypatch.setattr(rastio, "_MEMORY_GB", 0.0)
     np.testing.assert_array_equal(bits(cn.connectedness(river, **settings)), bits(quiet))
-    assert "graphs of 2 threads, up to" in capsys.readouterr().out
+    notice = capsys.readouterr().out
+    assert "2 threads" in notice and "Peak use can be higher" in notice
     cn.connectedness(river, **RIVER)
+    assert "highly fragmented" in capsys.readouterr().out
+    cn.beri(river, current_file=river, nodata_crossing=None, **SHORT)
+    notice = capsys.readouterr().out
+    assert "excludes climate layers" in notice and "fragmented" not in notice
+
+
+def test_memory_wide_and_fragmented(tmp_path, capsys):
+    # Only metadata is needed. Keep the raster empty and never allocate these graphs.
+    path = tmp_path / "large.tif"
+    with rasterio.open(path, "w", driver="GTiff", width=4096, height=4096, count=1, dtype="uint8",
+                       transform=Affine(1000, 0, 1000000, 0, -1000, -4000000), sparse_ok=True):
+        pass
+    cells, pieces = rastio._graph_cells((4096, 4096), [1], (301, 301), 5)
+    assert cells == pieces == (2 * 301 + 1 + 7) ** 2
+    rastio._memory_notice(path, None, [1], (301, 301), (0, 0), 5, 40, "strict")
+    notice = capsys.readouterr().out
+    assert "193 MB per thread" in notice and "fragmented" not in notice
+
+    levels = [1, 2, 4, 8, 16, 32, 64, 128]
+    args = (path, None, levels, (9, 9), (0, 0), 5, 12)
+    rastio._memory_notice(*args, "landmass")
     assert "GB" not in capsys.readouterr().out
+    rastio._memory_notice(*args, "strict")
+    notice = capsys.readouterr().out
+    assert "highly fragmented" in notice and "one node per cell" in notice

@@ -11,7 +11,7 @@ use crate::routing::Paths;
 
 /// Denominators below this are computed again with rescaled weights. f32 weights keep their full
 /// precision down to 1.2e-38, so those that matter to a larger denominator are not affected.
-const TINY: f64 = 1.0e-20;
+pub const TINY: f64 = 1.0e-20;
 
 /// BERI's Gaussian kernel is `exp(-(x / lambda)^2 / DENOM_VAL)`: 5.785 * (50 - 1)
 const DENOM_VAL: f32 = 283.465;
@@ -21,6 +21,19 @@ const DENOM_VAL: f32 = 283.465;
 pub const OVERFLOW: &str = "BERI score too large to represent: the destinations with a current climate are \
                             far beyond the lambdas, while nearer ones have only future climates";
 
+/// Connectedness kernel of a path of `distance` km.
+#[inline(always)]
+pub fn decay(distance: f32, lambda: f32) -> f32 {
+    (-(distance / lambda)).exp()
+}
+
+/// BERI kernel of a path of `distance` km.
+#[inline(always)]
+pub fn gaussian(distance: f32, inv_lambda: f32) -> f32 {
+    let t = distance * inv_lambda;
+    (-((t * t) / DENOM_VAL)).exp()
+}
+
 /// Connectedness for one lambda, 0 without destinations that have habitat area.
 pub fn connectedness(paths: &Paths, nodes: &Nodes, lambda: f32) -> f64 {
     let (mut numerator, mut denominator) = (0.0f64, 0.0f64);
@@ -29,8 +42,8 @@ pub fn connectedness(paths: &Paths, nodes: &Nodes, lambda: f32) -> f64 {
         let area = nodes.count[v];
         // `pa` is the destination's protected fraction (1.0 when pa_to_pa is off), applied to
         // the numerator only so the denominator keeps the full reachable area in both cases.
-        numerator += ((-(paths.adj[k] / lambda)).exp() * nodes.cond[v] * nodes.pa[v] * area) as f64;
-        denominator += ((-(paths.geo[k] / lambda)).exp() * area) as f64;
+        numerator += (decay(paths.adj[k], lambda) * nodes.cond[v] * nodes.pa[v] * area) as f64;
+        denominator += (decay(paths.geo[k], lambda) * area) as f64;
     }
     if denominator < TINY {
         return rescaled_connectedness(paths, nodes, lambda as f64);
@@ -56,7 +69,7 @@ fn rescaled_connectedness(paths: &Paths, nodes: &Nodes, lambda: f64) -> f64 {
 
 /// Aggregate the scenarios: halfway between their mean and their minimum.
 #[inline]
-fn minimax(x: &[f64]) -> f64 {
+pub fn minimax(x: &[f64]) -> f64 {
     let mean = x.iter().sum::<f64>() / x.len() as f64;
     let min = x.iter().fold(f64::INFINITY, |acc, &val| acc.min(val));
     0.5 * (mean + min)
@@ -64,7 +77,7 @@ fn minimax(x: &[f64]) -> f64 {
 
 /// A missing similarity (NO_SIM) counts as 0.
 #[inline]
-fn known(sim: f32) -> f32 {
+pub fn known(sim: f32) -> f32 {
     if sim.is_nan() {
         0.0
     } else {
@@ -83,16 +96,12 @@ pub fn beri_score(paths: &Paths, nodes: &Nodes, n_scenario: usize, lambda: f32, 
     numerator.resize(n_scenario, 0.0);
     let mut denominator = 0.0f64;
     let inv_lambda: f32 = 1.0 / lambda;
-    let kernel = |distance: f32| {
-        let t = distance * inv_lambda;
-        (-((t * t) / DENOM_VAL)).exp()
-    };
 
     for k in 0..paths.len() {
         let v = paths.node[k] as usize;
         let area = nodes.count[v];
-        let weight_num = kernel(paths.adj[k]) * nodes.cond[v] * area;
-        let weight_denom = kernel(paths.geo[k]) * area;
+        let weight_num = gaussian(paths.adj[k], inv_lambda) * nodes.cond[v] * area;
+        let weight_denom = gaussian(paths.geo[k], inv_lambda) * area;
 
         let sims = &nodes.sims[v * n_scenario..(v + 1) * n_scenario];
         for (sum, &sim) in numerator.iter_mut().zip(sims) {

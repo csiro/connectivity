@@ -17,7 +17,7 @@
 //! Around a focal pixel, every level contributes the overview cells of an annulus (see
 //! [`Config::window_size`]), so detail is kept near the cell and distant areas are coarse.
 //! These cells form a graph with queen-neighbour edges within a level and links from the rim
-//! of each level to the next coarser one. Two Dijkstra searches from the focal cell give, for
+//! of each level to the next coarser one. Two least-cost searches from the focal cell give, for
 //! every reached cell `v`, the condition-adjusted path length `a_v` and the intact path length
 //! `g_v` in kilometres: an edge into `v` of length `d` costs `w_v * d` and `d`, with
 //! `w_v = 1 + (max_cost - 1) * (1 - t_v)` for traversal value `t_v` (crossable NoData costs
@@ -80,10 +80,10 @@
 //!
 //! The modes cost extra setup and memory: group labels for the cells of every level (about
 //! 5.3 bytes per base cell) in landmass mode, three bytes per coarse cell plus a table of cells
-//! holding several pieces in strict mode, and with permitted gaps an overview of each cell's share
-//! of crossable NoData (four bytes per base cell, and a third as much for the coarse levels).
+//! holding several pieces in strict mode, and with permitted gaps the crossable cells and their share
+//! of each coarse cell (one byte per base cell, 1.3 for the coarse levels, and four more during setup).
 //! Strict mode also builds graphs more slowly: whole connectedness runs on a 450 m test raster
-//! (levels 1 to 32, window size 5, 8 threads) took about 1.5 to 1.65 times as long as without a
+//! (levels 1 to 32, window size 5, 8 threads) took about 1.15 to 1.25 times as long as without a
 //! mode at widths of 0 to 1.8 km, and landmass mode about 1.1 times.
 //!
 //! # Inputs
@@ -146,12 +146,17 @@
 //! Work runs on the current [Rayon](https://docs.rs/rayon) thread pool: the global pool, or
 //! the pool of an enclosing `ThreadPool::install`, which is how the Python binding applies
 //! `n_threads`. Outputs are identical for any thread count on the same build and
-//! platform. Besides the overviews and the output, a call keeps a shared cache of window
-//! templates and distance tables of at most 128 MiB and one scratch buffer per pool thread;
-//! focal cells reuse those buffers. A buffer takes about 430 bytes for each cell that a window can
-//! hold: little for windows of a few cells per level, but gigabytes per thread where few levels cover
-//! a long reach with millions of cells. With [`Config::lat_correction`] on a geographic grid, each
-//! buffer also keeps up to 8 MiB of the coarsest level's area fractions for its current row.
+//! platform. Each pool thread reuses a graph buffer. For planning, allow about 520 bytes per
+//! cell in the box enclosing an 8 × 8 block's windows at each level, summed across levels.
+//! This assumes one node per cell. In highly fragmented [`CrossingMode::Strict`] landscapes,
+//! separate pieces within a coarse cell can require many nodes, increasing both per-thread
+//! buffers and shared connectivity tables. Wide windows can take gigabytes per thread even on
+//! continuous land. Use fewer threads to reduce graph memory and smaller tiles to reduce raster
+//! memory. These estimates do not bound peak use.
+//!
+//! Besides inputs, overviews and outputs, allow up to 128 MiB for shared window templates and
+//! distance tables. Each thread may cache up to 1 MiB of intact denominators and, with
+//! [`Config::lat_correction`] on a geographic grid, up to 8 MiB of area fractions.
 //!
 //! # Example
 //! ```
@@ -177,6 +182,7 @@
 //! assert!(out.iter().all(|v| (0.0..=1.0).contains(v)));
 //! ```
 mod affine;
+mod block;
 mod builder;
 mod climate;
 mod core;

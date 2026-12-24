@@ -95,10 +95,12 @@ impl Edge {
     }
 }
 
-/// Outgoing edges in compressed sparse row form: node u owns edges[offsets[u]..offsets[u + 1]].
+/// Outgoing edges in compressed sparse row form: node u owns edges[offsets[u]..offsets[u + 1]], of
+/// which those from links[u] on lead to the next level.
 #[derive(Default)]
 pub struct Csr {
     pub offsets: Vec<u32>,
+    pub links: Vec<u32>,
     pub edges: Vec<Edge>,
 }
 
@@ -106,7 +108,14 @@ impl Csr {
     pub fn clear(&mut self) {
         self.offsets.clear();
         self.offsets.push(0);
+        self.links.clear();
         self.edges.clear();
+    }
+
+    /// The current node's edges from here on are links to the next level.
+    #[inline]
+    pub fn turn(&mut self) {
+        self.links.push(self.edges.len() as u32);
     }
 
     /// Close the current node's edge list.
@@ -116,14 +125,16 @@ impl Csr {
     }
 
     pub fn bytes(&self) -> usize {
-        self.offsets.capacity() * 4 + self.edges.capacity() * std::mem::size_of::<Edge>()
+        (self.offsets.capacity() + self.links.capacity()) * 4 + self.edges.capacity() * std::mem::size_of::<Edge>()
     }
 }
 
 /// Get possible higher-level cells for a current-level edge cell.
 ///
 /// Fractional annulus windows can overlap the higher-level cell containing the
-/// current edge cell at the rim, so include it alongside adjacent cells.
+/// current edge cell at the rim, so include it alongside adjacent cells. The reference for
+/// `template::links`.
+#[cfg(test)]
 pub fn get_edge_neighbours(
     i: i32,
     j: i32,

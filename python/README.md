@@ -176,8 +176,7 @@ connd = connectedness(
   latitudes, use a raster in a suitable projection, such as a polar one.
 - `levels="auto"` uses levels 1, 2, 4, ... up to the first whose window of `window_size` reaches
   the radius, or spans the raster. They follow from the raster alone, so tiles of one raster use
-  the same levels. Levels are never added otherwise: with few levels, a large radius needs many
-  cells, which is slow, and a notice says when it also needs much memory.
+  the same levels. With few levels, a large radius needs many cells and can be slow and memory intensive.
 - The levels decide how distant land is aggregated, so a radius that adds a level changes scores
   in a step: by up to 0.005 in a cell, and 0.0001 on average, for plain connectedness on the
   bundled Tasmania raster. To compare radii, give the same `levels` to each run.
@@ -430,6 +429,19 @@ call, or set the environment variable `CONNECTIVITY_SAVE_LOG=0` (or `false`,
 logs too. An existing run log is replaced, but another file of that name is
 kept, with a warning.
 
+
+## Planning memory
+
+Each thread needs its own graph. For wide windows, reduce `n_threads` first. With level 1 alone
+and `outer_window=301`, allow roughly 193 MB per thread for the graph on a large raster.
+Smaller tiles reduce raster memory but still need the full search window around each focal cell.
+
+Python prints a notice when the raster and graph estimate exceeds 8 GB or when extreme fragmentation
+could push a strict-mode run past that threshold. The estimate assumes one node per cell across the
+windows of an 8 × 8 block. Highly fragmented land can require many nodes per coarse cell in strict
+mode, increasing both graph memory and shared tables. Climate layers and caches are extra. Peak use
+can exceed the estimate even without a notice. For global runs, check memory on a representative
+fragmented tile before increasing the thread count.
 
 ## Running Analysis with Tiles
 

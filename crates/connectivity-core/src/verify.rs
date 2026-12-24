@@ -249,7 +249,7 @@ fn resource_report() {
             report,
             "{name}: {} scratch instances, max {:.0} KiB each, {:.2} MiB in all; cache retained \
              {:.3} MiB measured (= reported), peak {:.3} MiB measured ({:.3} reported bound), \
-             fixed {} B, tables {:.3} MiB, phases {:?}, links {:?}; climate {:.3} MiB; setup {:.4}s, process {:.3}s; \
+             fixed {} B, tables {:.3} MiB, phases {:?}; climate {:.3} MiB; setup {:.4}s, process {:.3}s; \
              {} cells: {growth} first-pass growth allocations, {steady} steady-state",
             stats.scratch.len(),
             max as f64 / 1024.0,
@@ -260,7 +260,6 @@ fn resource_report() {
             stats.cache_fixed,
             stats.table_bytes as f64 / 1048576.0,
             stats.cached,
-            stats.linked,
             stats.climate_bytes as f64 / 1048576.0,
             stats.setup_s,
             stats.process_s,

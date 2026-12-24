@@ -304,36 +304,66 @@ def _outer_reach(
     return levels, lat_correction, (math.ceil(rows), math.ceil(cols))
 
 
-# Memory above which a run with its own reach says how much it needs, and the bytes behind the
-# estimate: of the rasters and results per cell read, without climate, and of a thread's graph per cell
+# Planning estimates for raster inputs and results (excluding climate), and for a worker's
+# graph with one node per cell. Neither predicts peak memory.
 _MEMORY_GB = 8.0
-_READ_BYTES, _GRAPH_BYTES = 40, 430
+_READ_BYTES, _GRAPH_BYTES = 40, 520
+_BLOCK_SIDE = 8  # connectivity-core block::SIDE
 
 
-def _memory_notice(file_path, polygon, levels, reach, pad, window_size, n_threads) -> None:
-    """Says how much memory a run needs where a long reach, or few levels for it, make that large.
+def _graph_cells(read, levels, reach, window_size):
+    """Cells reserved per worker, and a separate screen for extreme strict-mode fragmentation."""
+    cells = pieces = 0
+    for level in levels:
+        # Context::block_box encloses the windows of all focal cells in one block.
+        spread = math.ceil((_BLOCK_SIDE - 1) / level)
+        box = reach if level == levels[-1] else (window_size, window_size)
+        count = math.prod(min(2 * int(r) + 1 + spread, math.ceil(n / level)) for r, n in zip(box, read))
+        cells += count
+        # Under eight-way connectivity each 2 x 2 patch holds at most one separate
+        # piece. Limit by the tile dimensions and strict::MAX_PIECES per coarse cell.
+        per_cell = math.prod((min(level, n) + 1) // 2 for n in read)
+        pieces += count * min(per_cell, 65534)
+    return cells, pieces
+
+
+def _memory_notice(file_path, polygon, levels, reach, pad, window_size, n_threads, nodata_crossing) -> None:
+    """Warn before reading rasters when the ordinary estimate or strict-mode screen exceeds the threshold.
 
     `reach` and `pad` are cells of the coarsest level along rows and columns: those the window
     reaches, and those read around `polygon`.
     """
-    top, threads = max(levels), n_threads or os.cpu_count() or 1
+    top = levels[-1]
+    threads = (os.cpu_count() or 1) if n_threads is None else max(1, int(n_threads))
     with rasterio.open(file_path) as src:
-        size, t = (src.height, src.width), src.transform
+        size, resolution = (src.height, src.width), src.res
     read = list(size)
     if polygon is not None:
         west, south, east, north = polygon.total_bounds
-        for k, span in enumerate(((north - south) / math.hypot(t.b, t.e), (east - west) / math.hypot(t.a, t.d))):
-            read[k] = min(size[k], math.ceil(span) + 2 * pad[k] * top)
-    # A level's cells within its search box, for its window at most
-    boxes = [(reach if level == top else (window_size, window_size), level) for level in levels]
-    cells = sum(math.prod(min(2 * r + 1, n // level + 2) for r, n in zip(box, read)) for box, level in boxes)
-    rasters, graphs = math.prod(read) * _READ_BYTES / 1e9, threads * cells * _GRAPH_BYTES / 1e9
-    if rasters + graphs > _MEMORY_GB:
-        print(
-            f"Notice: this run needs about {rasters + graphs:,.0f} GB of memory: {rasters:,.1f} GB for the "
-            f"{read[0]:,} x {read[1]:,} cells it reads, without climate layers, and {graphs:,.1f} GB for the "
-            f"graphs of {threads} threads, up to {cells:,} cells each."
-        )
+        for k, span in enumerate((north - south, east - west)):
+            # Include read_raster's buffer in map units and allow for snapping on both sides.
+            buffer = ((pad[k] + 3) * top + 0.5) * max(resolution) if any(pad) else 0
+            snap = 2 * (top - 1) if any(pad) else 0
+            read[k] = min(size[k], math.ceil((span + 2 * buffer) / resolution[1 - k]) + 1 + snap)
+    cells, pieces = _graph_cells(read, levels, reach, window_size)
+    fragmented = nodata_crossing == "strict" and pieces > cells
+    rasters = math.prod(read) * _READ_BYTES
+    worker = cells * _GRAPH_BYTES
+    # The extreme case only triggers a warning. Actual fragmentation is unknown before the read.
+    screen = pieces * _GRAPH_BYTES if fragmented else worker
+    if rasters + threads * screen <= _MEMORY_GB * 1e9:
+        return
+    extra = (
+        " In strict mode, highly fragmented land can add many nodes per coarse cell"
+        " and greatly increase both per-thread and shared memory."
+        if fragmented else ""
+    )
+    print(
+        f"Estimated memory with one node per cell is {(rasters + threads * worker) / 1e9:,.3g} GB "
+        f"({rasters / 1e9:,.3g} GB for rasters plus {worker / 1e6:,.3g} MB per thread for graphs "
+        f"across {threads} threads). This excludes climate layers and caches. Peak use can be higher."
+        f"{extra} Reduce n_threads for wide windows and use smaller tiles for large rasters."
+    )
 
 
 # reading full or masked raster

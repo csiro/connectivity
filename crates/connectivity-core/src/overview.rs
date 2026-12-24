@@ -99,6 +99,7 @@ pub fn area_rows(method: Resampling, base_transform: Option<&Affine>, rows: usiz
 
 /// Level-1 weights of `base`: 1 (Count) or the row's area factor (Area) where `base` is finite,
 /// else NaN.
+#[cfg(test)]
 pub fn base_weights(base: ArrayView2<f32>, method: Resampling, areas: Option<&[f32]>) -> Array2<f32> {
     Array2::from_shape_fn(base.dim(), |(r, c)| {
         if !base[[r, c]].is_finite() {
