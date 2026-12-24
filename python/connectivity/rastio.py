@@ -701,10 +701,17 @@ def _format_compact(value: float) -> str:
     return f"{value:.4g}"
 
 
+_METRE_UNITS = {"metre", "meter", "metres", "meters", "m"}
+_KM_UNITS = {"kilometre", "kilometer", "kilometres", "kilometers", "km"}
+
+
 def _format_resolution(x_res: float, y_res: float, unit: str) -> str:
-    if np.isclose(x_res, y_res):
-        return f"{_format_compact(x_res)} {unit}"
-    return f"{_format_compact(x_res)} x {_format_compact(y_res)} {unit}"
+    axes = [x_res] if np.isclose(x_res, y_res) else [x_res, y_res]
+    if unit.lower() in _METRE_UNITS or unit.lower() in _KM_UNITS:
+        metres = 1000 if unit.lower() in _KM_UNITS else 1
+        scale, unit = (1000, "km") if max(axes) * metres >= 1000 else (1, "m")
+        return " x ".join(f"{v * metres / scale:g}" for v in axes) + f" {unit}"
+    return " x ".join(map(_format_compact, axes)) + f" {unit}"
 
 
 def _raster_unit(crs) -> str:
@@ -729,9 +736,9 @@ def _linear_unit_km_factor(crs):
             pass
 
     unit = (_raster_unit(crs) or "").lower()
-    if unit in {"metre", "meter", "metres", "meters", "m"}:
+    if unit in _METRE_UNITS:
         return 0.001
-    if unit in {"kilometre", "kilometer", "kilometres", "kilometers", "km"}:
+    if unit in _KM_UNITS:
         return 1.0
     if unit in {"foot", "feet", "ft", "us survey foot", "us survey feet"}:
         return 0.0003048
@@ -844,31 +851,36 @@ def resolution_info(
         if km_note is not None:
             print(f"Distance note: {km_note}")
 
-        print("\nCandidate internally generated levels" + (", each as the coarsest:" if outer else ":"))
-        print(
-            f"{'Level':>7} {'Width':>8} {'Height':>8} {'Cells':>10} "
-            f"{'% base':>8} {'Resolution':>20} "
-            + (f"{'Band N-S km':>15} {'Band E-W km':>15} {'Band cells':>10}" if outer
-               else f"{'Reach':>16} {'Reach km':>12}")
-            + "  Note"
-        )
+        title = "Candidate coarsest levels" if outer else "Candidate levels"
+        if auto:
+            title += f' (levels="auto" selects {auto[-1]})'
+        print(f"\n{title}:")
+        single_band = outer and not is_geo and np.isclose(x_res, y_res)
+        headers = ["Level", "Width", "Height", "Cells", "% base", "Resolution"]
+        if outer:
+            headers.extend(["Outer band (km)"] if single_band else ["Band N-S km", "Band E-W km"])
+            headers.append("Band cells")
+        else:
+            headers.extend(["Reach", "Reach km"])
+        table = [headers + ["Note"]]
         for level in levels:
             width = (base_width + level - 1) // level
             height = (base_height + level - 1) // level
             cells = width * height
             pct_base = 100.0 * cells / base_cells if base_cells else 0.0
             level_res = _format_resolution(x_res * level, y_res * level, unit)
-            reach_native = _format_compact(outer_window * level * max(x_res, y_res))
-            if x_res_km is None or y_res_km is None:
-                reach_km = "-"
-            else:
-                reach_km = f"{_format_compact(outer_window * level * max(x_res_km, y_res_km))} km"
             note = "small grid; review" if min(width, height) < min_dimension else ""
-            reach = f"{reach_native + ' ' + unit:>16} {reach_km:>12}"
-            if auto and level > fits:
-                reach = f"{'-':>15} {'-':>15} {'-':>10}"
+            if not outer:
+                native = outer_window * level * max(x_res, y_res)
+                reach_native = f"{native:g} m" if unit.lower() in _METRE_UNITS else f"{_format_compact(native)} {unit}"
+                reach_km = "-"
+                if x_res_km is not None and y_res_km is not None:
+                    reach_km = f"{_format_compact(outer_window * level * max(x_res_km, y_res_km))} km"
+                reach = [reach_native, reach_km]
+            elif auto and level > fits:
+                reach = ["-"] * (2 if single_band else 3)
                 note = "too coarse for the radius"
-            elif outer:
+            else:
                 # The level's part of the window starts where that of the level before it ends
                 start = 0.0 if level == 1 else level * window_size / 2
                 rows = radius_km or level * outer_window * height_km
@@ -878,14 +890,16 @@ def resolution_info(
                     f"{_format_compact(start * cell)}-{_format_compact(end)}"
                     for cell, end in ((height_km, rows), (least_km, cols))
                 ]
-                reach = f"{spans[0]:>15} {spans[1]:>15} {_format_compact(round(band)):>10}"
+                reach = (spans[:1] if single_band else spans) + [_format_compact(round(band))]
                 if auto and level == auto[-1]:
-                    note = "; ".join(filter(None, ("coarsest of levels='auto'", note)))
-            print(
-                f"{level:>7} {width:>8} {height:>8} "
-                f"{_format_compact(cells):>10} {pct_base:>7.3f}% "
-                f"{level_res:>20} {reach}  {note}"
-            )
+                    note = "; ".join(filter(None, ("auto", note)))
+            table.append([str(level), str(width), str(height), _format_compact(cells),
+                          f"{pct_base:.3f}%", level_res, *reach, note])
+
+        widths = [max(map(len, column)) for column in zip(*table)]
+        for row in table:
+            values = " ".join(value.rjust(width) for value, width in zip(row[:-1], widths))
+            print(f"{values} {row[-1]}".rstrip())
 
 
 def overview_info(

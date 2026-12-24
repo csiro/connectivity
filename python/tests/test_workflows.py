@@ -855,7 +855,7 @@ def test_resolution_info(tmp_path, capsys):
     def rows(path=COND, **settings):
         cn.resolution_info(path, **settings)
         text = capsys.readouterr().out
-        table = text[text.index("  Level"):].splitlines()[1:]
+        table = text[text.index("Level "):].splitlines()[1:]
         return text, {int(line.split()[0]): line.split() for line in table}
 
     text, table = rows(outer_window=9)
@@ -866,7 +866,9 @@ def test_resolution_info(tmp_path, capsys):
     with rasterio.open(COND) as src:
         narrow = cell * np.cos(np.radians(max(abs(src.bounds.top), abs(src.bounds.bottom))))
     cells = np.pi * (140**2 / (cell * narrow) - 80**2) / 32**2
-    assert table[32][7:] == [f"{80 * cell:.4g}-140", f"{80 * narrow:.4g}-140", f"{cells:.0f}", "coarsest", "of", "levels='auto'"]
+    assert 'Candidate coarsest levels (levels="auto" selects 32)' in text
+    assert "Band N-S km" in text and "Band E-W km" in text
+    assert table[32][7:] == [f"{80 * cell:.4g}-140", f"{80 * narrow:.4g}-140", f"{cells:.0f}", "auto"]
     assert "Outer window: radius of 140 km, corrected for latitude\n" in text
     assert table[64][7:] == ["-", "-", "-", "too", "coarse", "for", "the", "radius"]
     assert list(rows(levels="auto", radius_km=140, lat_correction=True)[1]) == [1, 2, 4, 8, 16, 32]
@@ -876,7 +878,18 @@ def test_resolution_info(tmp_path, capsys):
     # but on projected rasters each axis keeps its own reach
     tall = write_grid(tmp_path / "tall.tif", "EPSG:3577", Affine(1000, 0, 1e6, 0, -2000, -4e6))
     row = rows(tall, outer_window=9, lat_correction=True)[1][4]
-    assert row[row.index("metre") + 1:][:2] == ["20-72", "10-36"]
+    assert row[5:11] == ["4", "x", "8", "km", "20-72", "10-36"]
+    text, table = rows(tall, levels=[4], radius_km=60)
+    assert table[4][9:11] == ["20-60", "10-60"]
+    assert 'levels="auto" selects 8' in text and "auto" not in table[4]
+    square = write_grid(tmp_path / "square.tif", "EPSG:3577", Affine(90, 0, 1e6, 0, -90, -4e6))
+    text, table = rows(square)
+    assert "Base resolution: 90 m" in text and "Reach km" in text and "Band cells" not in text
+    assert [table[i][5:7] for i in (8, 16, 64)] == [["720", "m"], ["1.44", "km"], ["5.76", "km"]]
+    text, table = rows(square, radius_km=14)
+    assert "Outer band (km)" in text and "Band N-S" not in text and "Band E-W" not in text
+    assert table[32][7:] == ["7.2-14", "55", "auto"]
+    assert table[64][7:10] == ["-", "-", "too"]
     for bad, message in ((dict(radius_km=140), "radius_km needs lat_correction=True"), (dict(radius_km=0), "radius_km must"),
                          (dict(levels="auto"), "levels='auto' needs radius_km")):
         with pytest.raises(ValueError, match=message):
@@ -977,7 +990,7 @@ def test_rect_cells(tmp_path, capsys):
             cn.connectedness(grid, levels=[2, 4], radius_km=radius, polygon_mask=polygon, **settings)
     cn.resolution_info(grid, levels=[1, 2, 4], window_size=3, radius_km=radius, lat_correction=True)
     text = capsys.readouterr().out
-    assert "coarsest of levels='auto'" in text and "too coarse for the radius" in text
+    assert 'levels="auto" selects 2' in text and "too coarse for the radius" in text
 
 
 # Automatic levels stop once a window spans the raster, however large the radius, with the output of

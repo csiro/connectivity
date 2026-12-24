@@ -189,8 +189,8 @@ Outer window: 9
 Small-dimension warning threshold: < 16 cells
 Distance note: approximate km values use centre latitude -41.550
 
-Candidate internally generated levels:
-Level Width Height   Cells   % base       Resolution         Reach Reach km               Note
+Candidate levels:
+Level Width Height   Cells   % base       Resolution         Reach Reach km Note
     1   588    516 303.41K 100.000% 0.008333 degrees 0.075 degrees  8.34 km
     2   294    258  75.85K  25.000%  0.01667 degrees  0.15 degrees 16.68 km
     4   147    129  18.96K   6.250%  0.03333 degrees   0.3 degrees 33.36 km
@@ -263,14 +263,14 @@ Outer window: radius of 140 km, corrected for latitude
 Window size: 5
 Distance note: east-west distances and band cells are at 43.7 degrees latitude, where windows are widest
 
-Candidate internally generated levels, each as the coarsest:
-Level Width Height   Cells   % base       Resolution Band N-S km Band E-W km Band cells                        Note
+Candidate coarsest levels (levels="auto" selects 32):
+Level Width Height   Cells   % base       Resolution Band N-S km Band E-W km Band cells Note
     1   588    516 303.41K 100.000% 0.008333 degrees       0-140       0-140     99.19K
     2   294    258  75.85K  25.000%  0.01667 degrees   4.633-140    3.35-140     24.78K
     4   147    129  18.96K   6.250%  0.03333 degrees   9.266-140   6.699-140      6.18K
     8    74     65   4.81K   1.585%  0.06667 degrees   18.53-140    13.4-140      1.53K
    16    37     33   1.22K   0.402%   0.1333 degrees   37.06-140    26.8-140        368
-   32    19     17     323   0.106%   0.2667 degrees   74.13-140   53.59-140         77 coarsest of levels = "auto"
+   32    19     17     323   0.106%   0.2667 degrees   74.13-140   53.59-140         77 auto
 ```
 
 #### Window mode

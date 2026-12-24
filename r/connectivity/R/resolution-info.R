@@ -111,32 +111,42 @@ resolution_info <- function(file_path, levels = NULL, min_dimension = 16L,
         if (!is.null(outer)) paste0("\nWindow size: ", window_size),
         "\nSmall-dimension warning threshold: < ", min_dimension, " cells\n", sep = "")
     if (!is.null(distances$note)) cat("Distance note: ", distances$note, "\n", sep = "")
-    cat("\nCandidate internally generated levels", if (!is.null(outer)) ", each as the coarsest",
+    cat(if (is.null(outer)) "\nCandidate levels" else "\nCandidate coarsest levels",
+        if (length(outer$auto)) paste0(' (levels="auto" selects ', max(outer$auto), ')'),
         ":\n", sep = "")
     display <- data.frame(
         Level = levels, Width = width, Height = height,
         Cells = .format_compact(cells),
         `% base` = sprintf("%.3f%%", plan$percent_base),
         Resolution = .format_resolution(plan$x_resolution, plan$y_resolution, distances$unit),
-        Reach = paste(.format_compact(plan$reach), distances$unit),
-        `Reach km` = ifelse(is.na(plan$reach_km), "-", paste(.format_compact(plan$reach_km), "km")),
-        Note = plan$note, check.names = FALSE
+        check.names = FALSE
     )
-    if (!is.null(outer)) {
+    if (is.null(outer)) {
+        display$Reach <- if (tolower(distances$unit) %in% .METRE_UNITS) {
+            sprintf("%g m", plan$reach)
+        } else {
+            paste(.format_compact(plan$reach), distances$unit)
+        }
+        display[["Reach km"]] <- ifelse(is.na(plan$reach_km), "-", paste(.format_compact(plan$reach_km), "km"))
+    } else {
         span <- function(start, end) {
             return(ifelse(is.na(start), "-", paste0(.format_compact(start), "-",
                                                     .format_compact(end))))
         }
-        display <- cbind(
-            display[1:6], `Band N-S km` = span(plan$start_ns_km, plan$reach_km),
-            `Band E-W km` = span(plan$start_ew_km, plan$reach_ew_km),
-            `Band cells` = .format_compact(round(plan$band_cells)), Note = plan$note
-        )
+        ns <- span(plan$start_ns_km, plan$reach_km)
+        if (!outer$is_geo && .square_cells(resolution[1], resolution[2])) {
+            display[["Outer band (km)"]] <- ns
+        } else {
+            display[["Band N-S km"]] <- ns
+            display[["Band E-W km"]] <- span(plan$start_ew_km, plan$reach_ew_km)
+        }
+        display[["Band cells"]] <- .format_compact(round(plan$band_cells))
     }
     columns <- lapply(names(display), function(name) {
         return(format(c(name, as.character(display[[name]])), justify = "right"))
     })
-    cat(do.call(paste, c(columns, sep = " ")), sep = "\n")
+    notes <- sub('^coarsest of levels = "auto"', "auto", plan$note)
+    cat(trimws(paste(do.call(paste, columns), c("Note", notes)), which = "right"), sep = "\n")
     return(invisible(plan))
 }
 
@@ -241,8 +251,20 @@ resolution_info <- function(file_path, levels = NULL, min_dimension = 16L,
     }, character(1), USE.NAMES = FALSE))
 }
 
+.METRE_UNITS <- c("metre", "meter", "metres", "meters", "m")
+.KM_UNITS <- c("kilometre", "kilometer", "kilometres", "kilometers", "km")
+
+.square_cells <- function(x, y) abs(x - y) <= 1e-8 + 1e-5 * abs(y)
+
 .format_resolution <- function(x, y, unit) {
-    equal <- abs(x - y) <= 1e-8 + 1e-5 * abs(y)
+    equal <- .square_cells(x, y)
+    if (tolower(unit) %in% c(.METRE_UNITS, .KM_UNITS)) {
+        metres <- if (tolower(unit) %in% .KM_UNITS) 1000 else 1
+        km <- ifelse(equal, x, pmax(x, y)) * metres >= 1000
+        scale <- metres / ifelse(km, 1000, 1)
+        return(paste(ifelse(equal, sprintf("%g", x * scale),
+                            sprintf("%g x %g", x * scale, y * scale)), ifelse(km, "km", "m")))
+    }
     return(paste(ifelse(equal, .format_compact(x),
                         paste(.format_compact(x), "x", .format_compact(y))), unit))
 }

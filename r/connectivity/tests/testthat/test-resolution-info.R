@@ -17,8 +17,28 @@ test_that("resolution planning matches Python dimensions, spans and thresholds",
     expect_equal(plan$reach_km, c(1.4, 2.8, 4.2, 5.6))
     expect_equal(plan$note, c("", "", "small grid; review", "small grid; review"))
     expect_equal(attr(plan, "unit"), "metre")
-    expect_match(paste(output, collapse = "\n"), "100 x 200 metre", fixed = TRUE)
+    expect_match(paste(output, collapse = "\n"), "100 x 200 m\n", fixed = TRUE)
     expect_match(paste(output, collapse = "\n"), "Reach km", fixed = TRUE)
+})
+
+test_that("square projected cells show a single outer band and metric resolutions", {
+    grid <- terra::rast(nrows = 516, ncols = 588, xmin = 0, xmax = 588 * 90,
+                        ymin = 0, ymax = 516 * 90, crs = "EPSG:3577")
+    output <- capture.output(resolution_info(grid))
+    expect_true("Base resolution: 90 m" %in% output)
+    expect_match(output, "Reach km", all = FALSE)
+    expect_false(any(grepl("Band cells", output)))
+    for (label in c("720 m", "1.44 km", "5.76 km")) {
+        expect_match(output, label, fixed = TRUE, all = FALSE)
+    }
+    output <- capture.output(plan <- resolution_info(grid, radius_km = 14))
+    expect_match(output, "Outer band (km)", fixed = TRUE, all = FALSE)
+    expect_false(any(grepl("Band N-S|Band E-W", output)))
+    expect_match(output, "7[.]2-14 +55 auto$", all = FALSE)
+    expect_match(output, "5[.]76 km +- +- too coarse", all = FALSE)
+    expect_identical(plan$start_ns_km, plan$start_ew_km)
+    expect_identical(plan$reach_km, plan$reach_ew_km)
+    expect_identical(attr(plan, "unit"), "metre")
 })
 
 test_that("geographic reach uses the raster centre latitude", {
@@ -94,7 +114,9 @@ test_that("a radius or a corrected window shows each level's band as in Python",
     expect_equal(plan$note, rep(c("", "coarsest of levels = \"auto\"", "too coarse for the radius"),
                                 c(5, 1, 4)))
     expect_match(output, "Outer window: radius of 140 km, corrected for latitude", fixed = TRUE, all = FALSE)
-    expect_match(output, "74.13-140 +53.59-140 +77 coarsest of levels", all = FALSE)
+    expect_match(output, 'Candidate coarsest levels (levels="auto" selects 32)', fixed = TRUE, all = FALSE)
+    expect_match(output, "Band N-S km +Band E-W km", all = FALSE)
+    expect_match(output, "74.13-140 +53.59-140 +77 auto$", all = FALSE)
     capture.output(auto <- resolution_info(grid, levels = "auto", radius_km = 140, lat_correction = TRUE))
     expect_equal(auto$level, 2^(0:5))
     # A corrected window reaches as far east-west as north-south
@@ -108,6 +130,10 @@ test_that("a radius or a corrected window shows each level's band as in Python",
                                                      lat_correction = TRUE))
     expect_match(output, "20-72 +10-36", all = FALSE)
     expect_equal(c(plan$reach_km, plan$reach_ew_km), c(72, 36))
+    output <- capture.output(resolution_info(tall, levels = 4, radius_km = 60))
+    expect_match(output, 'levels="auto" selects 8', fixed = TRUE, all = FALSE)
+    expect_match(output, "4 x 8 km +20-60 +10-60", all = FALSE)
+    expect_false(any(grepl(" auto$", output)))
     expect_error(resolution_info(grid, radius_km = 140), "needs lat_correction = TRUE")
     expect_error(resolution_info(grid, radius_km = 0), "radius_km must be")
     expect_error(resolution_info(grid, levels = "auto"), "needs radius_km")
